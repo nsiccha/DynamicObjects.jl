@@ -16,7 +16,7 @@ end
 mutable struct _ComputeScope
     # Each claim goes directly into its last target's bucket. Finishing a
     # target never scans the other targets' intermediates.
-    entries::Dict{Int,Base.IdSet{Any}}
+    entries::Dict{Int,OrderedDict{UInt,Any}}
     lifetimes::Union{Nothing,_TargetLifetimes}
     target::Int
     parent::Union{Nothing,_ComputeScope}  # executing queued/deferred job inside a scope
@@ -32,16 +32,21 @@ const _SCOPE_LOCK = ReentrantLock()
 const _OPEN_SCOPE_COUNT = Threads.Atomic{Int}(0)
 
 mutable struct _ScopeEntry
-    slot::_MemSlot
+    storage::WeakRef
     name::Symbol
     owners::IdDict{_ComputeScope,Int}
     pending_result::Union{Nothing,Base.RefValue{Any}}
     worker_result::Union{Nothing,_WorkerResultPin}
-    memo::Union{Nothing,_RetainedMemo}
     adopted::Bool
 end
 
-const _SCOPE_SLOTS = IdDict{Any,Dict{Any,_ScopeEntry}}()
+# Only the physical cache owns its slot, key and retained value. Scope entries
+# can outlive that cache, but must not keep it alive (even via a key or a memo).
+mutable struct _ScopeStorage
+    slot::_MemSlot
+    memo::Union{Nothing,_RetainedMemo}
+    entry::_ScopeEntry
+end
 
 _scope_dict(d, key) = d
 _scope_dict(d::MountedDict, key) = _scope_dict(_mounted_dict(d, key), key)
@@ -49,13 +54,14 @@ _scope_dict(d::_TaintingDict, key) = d.inner
 
 # Called under _SCOPE_LOCK. The cache lock guards its physical dictionary.
 function _scope_entry(c, key)
-    entries = get(_SCOPE_SLOTS, _scope_dict(c.cache, key), nothing)
-    entries === nothing ? nothing : get(entries, key, nothing)
+    entries = _scope_dict(c.cache, key).scopes
+    storage = entries === nothing ? nothing : get(entries, key, nothing)
+    storage === nothing ? nothing : storage.entry
 end
 
 function _new_compute_scope(lifetimes=nothing, target=1; parent=nothing)
     protected = parent === nothing ? IdDict{Type,Set{Symbol}}() : parent.protected_names
-    scope = _ComputeScope(Dict{Int,Base.IdSet{Any}}(), lifetimes, target, parent,
+    scope = _ComputeScope(Dict{Int,OrderedDict{UInt,Any}}(), lifetimes, target, parent,
                           protected, IdDict{Any,Any}(), Tuple{_WorkerResultPin,Bool}[], false, ReentrantLock())
     Threads.atomic_add!(_OPEN_SCOPE_COUNT, 1)
     scope
@@ -68,16 +74,53 @@ function _forget_scope_entry!(entry; adopt=false, releasing=nothing)
         push!(owner.releases, (entry.worker_result, adopt))
         entry.worker_result = nothing
     end
-    adopt && entry.memo !== nothing && _register_memo!(entry.memo)
-    slot = entry.slot
-    entries = _SCOPE_SLOTS[slot.cache]
-    delete!(entries, slot.key)
-    isempty(entries) && delete!(_SCOPE_SLOTS, slot.cache)
+    storage = entry.storage.value
+    if storage !== nothing
+        adopt && storage.memo !== nothing && _register_memo!(storage.memo)
+        slot = storage.slot
+        entries = slot.cache.scopes
+        if entries !== nothing && get(entries, slot.key, nothing) === storage
+            delete!(entries, slot.key)
+            isempty(entries) && (slot.cache.scopes = nothing)
+        end
+    end
     for (owner, deadline) in entry.owners
-        delete!(owner.entries[deadline], entry)
+        delete!(owner.entries[deadline], objectid(entry))
     end
     empty!(entry.owners)
     nothing
+end
+
+# Cache removals also retire their claim. This drops indexed keys and obsolete
+# memo generations immediately, and queues any worker release for the boundary.
+function _forget_scope_slot!(store, key)
+    store.scopes === nothing && return
+    lock(_SCOPE_LOCK) do
+        storage = store.scopes === nothing ? nothing : get(store.scopes, key, nothing)
+        storage === nothing || _forget_scope_entry!(storage.entry)
+    end
+    nothing
+end
+function _forget_scope_slots!(store)
+    store.scopes === nothing && return
+    lock(_SCOPE_LOCK) do
+        store.scopes === nothing && return
+        foreach(s -> _forget_scope_entry!(s.entry), collect(values(store.scopes)))
+    end
+    nothing
+end
+
+# Visit a bounded number on each claim so a long report does not accumulate
+# dead bookkeeping. All owners share the entry and retire it together.
+function _sweep_scope_entries!(bucket)
+    for _ in 1:min(2, length(bucket))
+        id, entry = popfirst!(bucket)
+        if entry.storage.value === nothing
+            _forget_scope_entry!(entry)
+        else
+            bucket[id] = entry
+        end
+    end
 end
 
 function _claim_scope_entry!(entry, scope)
@@ -98,8 +141,9 @@ function _claim_scope_entry!(entry, scope)
             deadline = plan === nothing ? 0 :
                 max(scope.target, plan.uncertain_until, get(plan.last_use, entry.name, 0))
             entry.owners[scope] = deadline
-            bucket = get!(() -> Base.IdSet{Any}(), scope.entries, deadline)
-            push!(bucket, entry)
+            bucket = get!(() -> OrderedDict{UInt,Any}(), scope.entries, deadline)
+            _sweep_scope_entries!(bucket)
+            bucket[objectid(entry)] = entry
         end
         scope = scope.parent
     end
@@ -153,10 +197,8 @@ end
 
 function _record_scope_generation!(c, key, f)
     scope = _COMPUTE_SCOPE[]
-    cache = _scope_dict(c.cache, key)
     lock(_SCOPE_LOCK) do
-        entries = get(_SCOPE_SLOTS, cache, nothing)
-        old = entries === nothing ? nothing : get(entries, key, nothing)
+        old = _scope_entry(c, key)
         old === nothing || _forget_scope_entry!(old)
         scope !== nothing && !scope.closed && _eligible_memo(scope.protected_names, f, key) || return
         entry = _new_scope_entry!(c, key, f.name, nothing, false)
@@ -166,10 +208,15 @@ end
 
 function _new_scope_entry!(c, key, name, memo, adopted)
     store = _scope_dict(c.cache, key)
-    entries = get!(() -> Dict{Any,_ScopeEntry}(), _SCOPE_SLOTS, store)
+    entries = store.scopes
+    if entries === nothing
+        entries = store.scopes = empty(store.raw, keytype(store), Any)
+    end
     slot = _MemSlot(c.lock, store, _scope_dict(c.computing, key), _scope_dict(c.status, key), key)
-    entry = _ScopeEntry(slot, name, IdDict{_ComputeScope,Int}(), nothing, nothing, memo, adopted)
-    entries[key] = entry
+    entry = _ScopeEntry(WeakRef(nothing), name, IdDict{_ComputeScope,Int}(), nothing, nothing, adopted)
+    storage = _ScopeStorage(slot, memo, entry)
+    entry.storage = WeakRef(storage)
+    entries[key] = storage
     entry
 end
 
@@ -199,12 +246,17 @@ function _scope_resolver(retry, c, key)
 end
 
 function _release_scope_entry!(scope, entry)
-    slot = entry.slot
+    storage = entry.storage.value
+    if storage === nothing
+        lock(() -> _forget_scope_entry!(entry; releasing=scope), _SCOPE_LOCK)
+        return
+    end
+    slot = storage.slot
     lock(slot.lock) do
         lock(_SCOPE_LOCK) do
             deadline = get(entry.owners, scope, nothing)
             deadline === nothing && return
-            delete!(scope.entries[deadline], entry)
+            delete!(scope.entries[deadline], objectid(entry))
             delete!(entry.owners, scope)
             isempty(entry.owners) || return
             # An escaped computation still owns its latch and must publish for its callers.
@@ -225,7 +277,7 @@ end
 function _close_compute_scope!(scope)
     entries = lock(_SCOPE_LOCK) do
         scope.closed = true
-        [entry for bucket in values(scope.entries) for entry in bucket]
+        [entry for bucket in values(scope.entries) for entry in values(bucket)]
     end
     try
         foreach(entry -> _release_scope_entry!(scope, entry), entries)
@@ -251,6 +303,7 @@ exception, release this scope's entries in each process. Other open scopes keep
 entries they have read until their own last use. A reader outside a scope adopts
 an entry into the ordinary cache. Pre-existing cache entries, inputs, state,
 disk files and the values returned to callers keep their usual lifetime.
+The scope does not keep otherwise unreachable objects or their caches alive.
 
 Use one scope around targets which might reuse a result, such as the table and
 figure in a report. A nested scope marks a known earlier last use. Join tasks
@@ -319,7 +372,7 @@ function _target_delivered!(scope)
     step, entries = lock(_SCOPE_LOCK) do
         step = scope.target
         scope.target += 1
-        (step, collect(get(scope.entries, step, ())))
+        (step, collect(values(get(scope.entries, step, (;)))))
     end
     foreach(entry -> _release_scope_entry!(scope, entry), entries)
     lock(() -> delete!(scope.entries, step), _SCOPE_LOCK)

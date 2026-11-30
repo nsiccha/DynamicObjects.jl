@@ -14,6 +14,15 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.45
+
+- Open computation scopes no longer keep otherwise unreachable objects,
+  their cache keys, inputs or memoized values alive. This also applies inside
+  queued worker jobs and with heap-hint retention enabled. Reachable objects
+  still share their scoped results until their last reader finishes. Cache
+  ownership records follow the cache's lifetime, and scopes discard dead
+  records incrementally during continued work.
+
 ## 0.5.44
 
 - `mem_cache_entries` lists the entries of an indexed property that a

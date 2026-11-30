@@ -284,8 +284,20 @@ end
     @queued @fresh census() = buffer_census(__self__)
     @queued fit(i::Int) = computed!(:scoped_fit)
     @queued @fresh plot_fit(i::Int) = fit(i)
+    @queued @fresh throwaway_census(n::Int) = count_throwaway_buffers(n)
 end
 
 buffer_census(o) = sum((sizeof(e.value) for e in mem_cache_entries(o) if e.property === :buffer); init=0)
+
+@noinline function throwaway_buffer(i)
+    o = ScopedReport(i; __status__=nothing)
+    value = o.buffer(i)
+    (WeakRef(getfield(o, :cache).cache.cache), WeakRef(value))
+end
+function count_throwaway_buffers(n)
+    refs = [throwaway_buffer(i) for i in 1:n]
+    GC.gc(true); GC.gc(true)
+    (count(r -> r[1].value !== nothing, refs), count(r -> r[2].value !== nothing, refs))
+end
 
 end

@@ -1,5 +1,24 @@
 using TestItemRunner
 
+@testitem "an open scope does not retain unreachable caches" tags=[:core] begin
+    script = joinpath(@__DIR__, "fixtures", "scope_collectability.jl")
+    for flags in (String[], ["--heap-size-hint=8G"])
+        cmd = `$(first(Base.julia_cmd().exec)) --startup-file=no --project=$(Base.active_project()) $flags $script`
+        @test success(pipeline(addenv(cmd, "DYNAMICOBJECTS_PROCESS_BUDGET_BYTES" => "0"); stdout, stderr))
+    end
+end
+
+@testitem "worker scopes collect throwaway objects before the report ends" setup=[WorkerFixtures] tags=[:core,:workers] begin
+    using DynamicObjects, WorkerToy
+    with_worker() do
+        report = WorkerToy.ScopedReport(17)
+        with_compute_scope() do
+            @test report.throwaway_census(8) == (0, 0)
+            @test report.throwaway_census(8) == (0, 0)
+        end
+    end
+end
+
 @testitem "scoped cache entries follow their readers" tags=[:core] begin
 using DynamicObjects
 @dynamicstruct struct Sample
