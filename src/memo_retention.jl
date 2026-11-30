@@ -109,8 +109,12 @@ mutable struct _ProcessTrimRetry
     settled_at::UInt64 # when that relief can be read
     unreleased::Int # estimated bytes an interrupted sized batch still releases; 0 for none
     decided::Int # the excess that batch was decided on
+    published::Int # _MEMO_PUBLISHED when a sized batch was decided; -1 for an unsized one
 end
-const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0, 0, 0)
+const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0, 0, 0, -1)
+# Estimated bytes of every eligible publication so far, under _MEMO_LOCK. A
+# sized batch's relief is judged net of what was published while it ran.
+const _MEMO_PUBLISHED = Ref(0)
 _memo_retention_enabled() = _HEAP_HINT[] != 0 || _PROCESS_BUDGET[] != 0
 
 # Julia's heap estimate includes allocations since its last collection. A
@@ -158,6 +162,7 @@ function _register_memo!(m)
         ref = WeakRef(m)
         _MEMO_RECENT[m.ticket] = _MEMO_SWEEP[m.ticket] = ref
         m.disk && (_MEMO_DISK[m.ticket] = ref)
+        _MEMO_PUBLISHED[] += _memo_estimate(m)
         remaining = _PROCESS_RETRY.bytes_until_retry
         if remaining > 0
             m.latch.mapped || (remaining -= min(remaining, _memo_bytes(m.value)))
@@ -560,7 +565,14 @@ function _record_process_relief!(excess, after, budget, now)
     # as well as the drop within this batch.
     reference = retry.last_excess == 0 ? excess : min(retry.last_excess, excess)
     remaining = after === nothing ? reference : _memo_excess(after, budget)
-    if remaining == 0 || reference - remaining >= cld(reference, 20)
+    # Results that other tasks published while a sized batch ran also show in
+    # the reading after it; they say nothing about what the release freed.
+    # An unsized batch, which a cache that cannot reach the target releases,
+    # is judged on the reading alone.
+    published = retry.published < 0 ? 0 :
+        max(0, lock(() -> _MEMO_PUBLISHED[], _MEMO_LOCK) - retry.published)
+    retry.published = -1
+    if remaining == 0 || reference - remaining + published >= cld(reference, 20)
         _reset_process_retry!()
     else
         retry.delay_ns = clamp(2 * retry.delay_ns, UInt64(5_000_000_000), UInt64(300_000_000_000))
@@ -680,6 +692,9 @@ function _check_memo_pressure!(large_store=false)
         m = _HEAP_MEASURE
         retry = _PROCESS_RETRY
         limit = _process_batch(process_excess)
+        if process_excess > 0 && retry.decided == 0
+            retry.published = limit > _HEAP_BATCH ? lock(() -> _MEMO_PUBLISHED[], _MEMO_LOCK) : -1
+        end
         released, busy, left = _trim_batch!(heap_excess, process_excess; batch=m.batch, process_batch=limit)
         # A sized footprint batch that a busy entry stopped is finished at the
         # next check; its collection and relief wait until it is complete.

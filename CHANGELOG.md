@@ -26,6 +26,11 @@ failing or silently behaving differently at run time.
   still interrupted is finished at the next check and judged only once
   complete, against the excess it was decided on; a heap batch interrupted
   that way releases the rest at the next check instead of backing off.
+- A footprint batch sized to the excess is judged net of what other tasks
+  published while it ran: their results also show in the reading after it, so
+  during a burst of computations a release that worked read as ineffective
+  and backed off. A batch of at most 16 results, released where the cold
+  cache cannot cover the excess, is still judged on the reading alone.
 - On Linux with glibc, a footprint-driven batch is decided on the footprint
   that a full collection and `malloc_trim(0)` leave, no longer on a reading
   taken between collections. Between collections the footprint also holds

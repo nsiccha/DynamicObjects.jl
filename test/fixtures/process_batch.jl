@@ -189,6 +189,26 @@ end
     DO._NEXT_PROCESS_CHECK[] = typemax(UInt64)
 end
 
+# Results that other tasks publish while a sized batch runs show in the reading
+# after it. They say nothing about what the release freed, so its relief is
+# judged net of them. An unsized batch, which a cache that cannot reach the
+# target releases, is judged on the reading alone and backs off.
+@testset "a sized batch's relief is judged net of concurrent publications" begin
+    retry = DO._PROCESS_RETRY
+    DO._reset_process_retry!()
+    # 60 MiB over the target; 70 MiB published meanwhile left the reading at
+    # 70 MiB over it, though the batch freed its 60 MiB.
+    retry.published = DO._MEMO_PUBLISHED[]
+    DO._MEMO_PUBLISHED[] += 70MiB
+    DO._record_process_relief!(60MiB, 150MiB, 100MiB, time_ns())
+    @test retry.delay_ns == 0 && retry.published == -1
+    DO._reset_process_retry!()
+    DO._MEMO_PUBLISHED[] += 70MiB
+    DO._record_process_relief!(60MiB, 150MiB, 100MiB, time_ns())
+    @test retry.delay_ns == 5_000_000_000
+    DO._reset_process_retry!()
+end
+
 # Where freed pages leave some seconds after the collection (macOS), a batch is
 # decided on the sample, and its relief is read on the first sample once it
 # has settled. No footprint batch starts meanwhile.
