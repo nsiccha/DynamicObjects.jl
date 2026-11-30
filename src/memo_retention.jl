@@ -96,15 +96,17 @@ const _HEAP_HINT = Ref(UInt64(0))
 const _PROCESS_BUDGET = Ref(0)
 const _NEXT_PROCESS_CHECK = Ref(UInt64(0)) # only the sampler writes this
 
-# Only the task holding _TRIMMING_MEMOS updates the retry schedule. New
-# eligible publications can earn an earlier attempt under _MEMO_LOCK.
+# Only the task holding _TRIMMING_MEMOS updates the retry schedule and the
+# measured footprint. New eligible publications can earn an earlier attempt
+# under _MEMO_LOCK.
 mutable struct _ProcessTrimRetry
     last_excess::Int
     delay_ns::UInt64
     retry_at::UInt64
     bytes_until_retry::Int
+    measured::Int # footprint after the last full collection and page return; 0 for none
 end
-const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0)
+const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0)
 _memo_retention_enabled() = _HEAP_HINT[] != 0 || _PROCESS_BUDGET[] != 0
 
 # Julia's heap estimate includes allocations since its last collection. A
@@ -472,7 +474,26 @@ function _reset_process_retry!()
     end
 end
 
-function _sample_process_excess!(budget, now)
+# Between collections the footprint also holds garbage, and pages the allocator
+# kept, often more than the whole cache. Where freed pages return to the system,
+# a footprint batch is therefore decided on the footprint that a full collection
+# and the page return leave. That reading stands while the footprint stays
+# within a tenth of the budget of it, so measuring costs at most one collection
+# per tenth of the budget the footprint moves. A heap measurement taken in the
+# same check serves as the collection.
+function _measured_footprint!(footprint, budget, collected)
+    retry = _PROCESS_RETRY
+    if retry.measured != 0 && abs(footprint - retry.measured) < max(1, budget ÷ 10)
+        return min(footprint, retry.measured)
+    end
+    collected || _measure_heap!()
+    _return_free_memory!()
+    measured = _process_memory_bytes()
+    retry.measured = something(measured, 0)
+    measured
+end
+
+function _sample_process_excess!(budget, now, collected=false)
     (budget == 0 || now < _NEXT_PROCESS_CHECK[]) && return 0
     _NEXT_PROCESS_CHECK[] = now + 250_000_000
     footprint = _process_memory_bytes()
@@ -481,9 +502,15 @@ function _sample_process_excess!(budget, now)
     retry = _PROCESS_RETRY
     if excess == 0
         retry.last_excess == 0 || _reset_process_retry!()
+        return 0
     elseif now < retry.retry_at && lock(() -> retry.bytes_until_retry > 0, _MEMO_LOCK)
         return 0
     end
+    _footprint_follows_releases() || return excess
+    footprint = _measured_footprint!(footprint, budget, collected)
+    footprint === nothing && return 0
+    excess = _memo_excess(footprint, budget)
+    excess == 0 && retry.last_excess != 0 && _reset_process_retry!()
     excess
 end
 
@@ -598,9 +625,10 @@ function _check_memo_pressure!(large_store=false)
     Threads.atomic_cas!(_TRIMMING_MEMOS, false, true) && return
     try
         hint = _HEAP_HINT[]
+        collections = _FULL_COLLECTIONS[]
         heap_excess = _sample_heap_excess!(hint, now)
         budget = _PROCESS_BUDGET[]
-        process_excess = _sample_process_excess!(budget, now)
+        process_excess = _sample_process_excess!(budget, now, _FULL_COLLECTIONS[] != collections)
         max(heap_excess, process_excess) > 0 || return
         m = _HEAP_MEASURE
         released = _trim_memos!(heap_excess, process_excess; batch=m.batch, process_batch=_process_batch(process_excess))
@@ -613,6 +641,7 @@ function _check_memo_pressure!(large_store=false)
         if process_excess > 0 && released > 0
             _return_free_memory!()
             after = _process_memory_bytes()
+            _PROCESS_RETRY.measured = something(after, 0)
             _record_process_relief!(process_excess, after, budget, time_ns())
         end
     finally

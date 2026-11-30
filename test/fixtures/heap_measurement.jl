@@ -11,6 +11,9 @@ const footprints = Union{Int,Nothing}[]
 @eval DO _gc_activity() = (Main.counts[], Main.allocated[])
 @eval DO _collected_heap_bytes() = popfirst!(Main.estimates)
 @eval DO _process_memory_bytes() = popfirst!(Main.footprints)
+# Footprint batches here are decided on the sample, one collection each, as
+# where freed pages are not known to return (process_batch.jl covers the rest).
+@eval DO _footprint_follows_releases() = false
 
 mutable struct HeapResult
     data::Vector{UInt8}
