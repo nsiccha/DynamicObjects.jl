@@ -6,6 +6,10 @@ const MiB = 1024^2
 # Each release that forces a collection consumes a second footprint reading.
 const readings = Union{Int,Nothing}[]
 @eval DO _process_memory_bytes() = popfirst!(Main.readings)
+# The backoff schedule, with batches decided on the sample as where freed pages
+# are not known to return. Batches decided on a measuring collection, and that
+# backoff skips them, are process_batch.jl's.
+@eval DO _footprint_follows_releases() = false
 
 @dynamicstruct struct RetryStore
     item(i, bytes) = zeros(UInt8, bytes)

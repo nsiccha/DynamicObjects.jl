@@ -65,5 +65,8 @@ function _return_free_memory!()
     nothing
 end
 # Where freed pages are returned, the footprint read after a collection shows
-# what a release freed. Elsewhere (macOS) that is not measured yet.
+# what a release freed. On macOS (26.6, libmalloc's defaults) freed arrays leave
+# the footprint 2-10 s after the collection and Julia's small-object pages stay,
+# and `malloc_zone_pressure_relief` returns nothing, so a reading right after
+# the collection does not show it (test/diagnostics/macos_footprint_*.sh).
 _footprint_follows_releases() = _MALLOC_TRIM[] != C_NULL

@@ -14,6 +14,34 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.48
+
+- A release batch no longer ends at the first cold result whose cache lock
+  another task holds. Every result of a cache shares that lock, so under
+  concurrent reads and publications a footprint batch sized to the excess
+  often stopped after a few results; those few were judged against the whole
+  excess, read as ineffective and started the 5-second backoff, and a process
+  could stay far over its budget. A release now waits out such a hold for at
+  most 10 ms, yielding and never blocking. A sized footprint batch that is
+  still interrupted is finished at the next check and judged only once
+  complete, against the excess it was decided on; a heap batch interrupted
+  that way releases the rest at the next check instead of backing off.
+- A footprint batch sized to the excess is judged net of what other tasks
+  published while it ran: their results also show in the reading after it, so
+  during a burst of computations a release that worked read as ineffective
+  and backed off. A batch of at most 16 results, released where the cold
+  cache cannot cover the excess, is still judged on the reading alone.
+- On Linux with glibc, a footprint-driven batch is decided on the footprint
+  that a full collection and `malloc_trim(0)` leave, no longer on a reading
+  taken between collections. Between collections the footprint also holds
+  garbage and pages the allocator kept, often more than the whole cache, so
+  the cold results' size estimates rarely covered the excess and batches
+  stayed at 16 results. Such a reading, and the one after each batch, stands
+  while the footprint stays within a tenth of the budget of it, so a process
+  runs at most one extra full collection per tenth of its budget that its
+  footprint moves; `full_collections` counts them. A heap measurement in the
+  same check serves as that collection.
+
 ## 0.5.47
 
 - `DynamicObjects.observe_waits!(f)` registers a process-wide observer that is

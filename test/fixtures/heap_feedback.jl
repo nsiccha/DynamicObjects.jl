@@ -25,10 +25,29 @@ end
     trigger = live - 16MiB
     DO._HEAP_HINT[] = fld(10 * trigger, 9)
     before = memo_retention_stats()
-    @test timedwait(20; pollint=0.07) do
+    # Hosted CI (Julia 1.13.4) has stopped after the first 16-entry probe, which
+    # 90 local runs did not reproduce (todo 1igpjv0): keep the release state as
+    # it changes, and print it if the wait times out.
+    m = DO._HEAP_MEASURE
+    trace = String[]
+    function observe!()
+        n = Base.gc_num()
+        state = string("live=", m.live, " pending=", m.pending, " batch=", m.batch, " delay_ns=", m.delay_ns,
+                       " waiting=", m.check_after > time_ns(), " released=", DO._MEMO_EVICTED[].memory - before.memory,
+                       " do_collections=", DO._FULL_COLLECTIONS[], " gc_pause=", n.pause, " gc_full=", n.full_sweep,
+                       " trimming=", DO._TRIMMING_MEMOS[])
+        isempty(trace) || last(trace) != state || return
+        length(trace) < 80 && push!(trace, state)
+    end
+    result = timedwait(20; pollint=0.07) do
         item(512)
+        observe!()
         DO._collected_heap_bytes() < trigger
-    end == :ok
+    end
+    result == :ok || @info("Heap release stalled; its state at each change", trigger, hint = DO._HEAP_HINT[],
+                           collected = DO._collected_heap_bytes(), threads = Threads.nthreads(),
+                           trace = Text(join(trace, "\n")))
+    @test result == :ok
     @test item(512) === hot
     after = memo_retention_stats()
     @test after.memory - before.memory > 16
