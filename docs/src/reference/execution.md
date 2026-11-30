@@ -78,6 +78,13 @@ DynamicObjects.on_requester_message!
 DynamicObjects.send_to_requester
 ```
 
+## Wait observers
+
+```@docs
+DynamicObjects.observe_waits!
+DynamicObjects.unobserve_waits!
+```
+
 ## Computation traces
 
 ```@docs

@@ -457,19 +457,19 @@ function _capture_worker_scopes!(packages)
     end
 end
 
-function _with_worker_scopes(f, values)
+# The `variable => value` pairs that bind the carried `values` in this process.
+function _worker_scope_pairs(values)
     bindings = lock(_WORKER_SCOPES_LOCK) do
         map(values) do (key, _)
             get(_WORKER_SCOPES, key, nothing)
         end
     end
-    scoped = map(zip(values, bindings)) do ((key, value), binding)
+    map(zip(values, bindings)) do ((key, value), binding)
         binding === nothing && throw(ArgumentError(
             "DynamicObjects worker: $(_worker_scope_name(key)) is not registered; " *
             "call carry_to_worker! in the owning package's __init__"))
         binding.variable => binding.unwire(value)
     end
-    ScopedValues.with(f, scoped...)
 end
 
 # A remote scope belongs to a particular worker process. Its token is allocated by
@@ -832,14 +832,18 @@ function _worker_control(::Val{:submit}, id::Int, address, name::Symbol, args, k
     logger = _ForwardLogger(id, Base.CoreLogging.LogLevel(min_level))
     pinned = _kept_keys(address)
     _pin!(_W_OBJECTS, pinned, 1)
+    received = _wait_clock()
+    carried = ()
     started = try
-        _with_worker_scopes(scopes) do
+        carried = _worker_scope_pairs(scopes)
+        ScopedValues.with(carried...) do
             ScopedValues.with_logger(logger) do
                 ScopedValues.with(_WORKER_REQUEST => id, _COMPUTE_SCOPE => scope) do
                     o = _resolve(address, _W_OBJECTS)
                     sync!(_retained_object(_root_of(o)))
                     args = _unwire(args, _W_OBJECTS)
                     kwargs = _unwire(kwargs, _W_OBJECTS)
+                    received == 0 || _observe_wait!(:worker_send, received)
                     ip = getproperty(o, name)
                     if is_fresh
                         # A fresh call has no cache cell to hold its node: it gets one here, as a
@@ -863,7 +867,9 @@ function _worker_control(::Val{:submit}, id::Int, address, name::Symbol, args, k
     end
     o, handle, node, mirror = started
     node === nothing || lock(() -> _W_NODES[id] = (node, mirror), _W_NODES_LOCK)
-    ScopedValues.with(_COMPUTE_SCOPE => scope) do
+    # The carried values stay bound while the result is awaited and sent back, so wait
+    # observers record that time in the request's scope.
+    ScopedValues.with(carried..., _COMPUTE_SCOPE => scope) do
         errormonitor(Threads.@spawn Base.invokelatest(_worker_finish, id, o, name, args, kwargs,
                                                       is_fresh, handle, mirror, pinned, call, warn_bytes))
     end
@@ -897,11 +903,13 @@ end
 
 function _worker_finish(id, o, name, args, kwargs, is_fresh, handle, mirror, pinned, call, warn_bytes)
     result_pinned = false
+    replying = 0.0
     try
         succeeded = false
         scope = _COMPUTE_SCOPE[]
         payload = try
             result = handle isa Union{Pending,Task} ? fetch(handle) : handle
+            replying = _wait_clock()
             value = is_fresh ? _wire_result(result) : _result_payload(o, name, args, kwargs, result)
             result_pinned = scope !== nothing && !is_fresh &&
                 _pin_worker_result!(id, scope, o, name, args, kwargs, result)
@@ -916,6 +924,7 @@ function _worker_finish(id, o, name, args, kwargs, is_fresh, handle, mirror, pin
             scope === nothing || _close_compute_scope!(scope)
         end
         _push_event!(id, result_pinned ? :pinned_result : :done, payload, call, warn_bytes)
+        replying == 0 || _observe_wait!(:worker_reply, replying)
     catch err
         result_pinned && _release_worker_results!(((id, false),))
         _push_event!(id, :failed, _remote_failure(err, catch_backtrace()))
@@ -1487,13 +1496,15 @@ function _deliver_worker_events!(conn, w, batch)
 end
 
 # Assemble on the requesting task. Allocating a large value can fail there
-# without stopping the shared pump or disturbing another request.
-function _take_worker_event(events)
+# without stopping the shared pump or disturbing another request. `arrived`, when given,
+# is set to the `time()` the returned event's first piece was taken.
+function _take_worker_event(events, arrived::Union{Nothing,Base.RefValue{Float64}}=nothing)
     partial = nothing
     while true
         kind, payload = take!(events)
         kind === :abandoned && return kind, payload
         offset, total, bytes = payload
+        offset == 0 && arrived !== nothing && (arrived[] = time())
         length(bytes) == total && return kind, bytes
         offset == 0 && (partial = Vector{UInt8}(undef, total))
         copyto!(partial, offset + 1, bytes, 1, length(bytes))
@@ -1613,12 +1624,45 @@ end
 # are. The replica of the worker's tree leaves it in place (it rebuilds only the children that
 # come from the worker). Its words are a note from `progress_notes`, so each page writes them
 # in its own language; a page renders a leaf node's note exactly as it renders a label.
+#
+# While a computation's send is observed (`_WORKER_SEND`), the wait is reported as
+# `:worker_start` and kept out of the send's own stretches (`_SendClock`).
 function _waiting_phase(f, status, note::Symbol; values...)
+    clock = _WAITS_OBSERVED[] ? _WORKER_SEND[] : nothing
+    clock === nothing && return _show_waiting_phase(f, status, note; values...)
+    started = time()
+    clock.waited == 0 && (clock.waited = started)
+    try
+        _show_waiting_phase(f, status, note; values...)
+    finally
+        ended = time()
+        _observe_wait!(:worker_start, started, ended)
+        clock.resumed = ended
+    end
+end
+function _show_waiting_phase(f, status, note::Symbol; values...)
     status isa Treebars.ProgressNode || return f()
     Treebars.with_progress(status; description="") do phase
         Treebars.update_progress!(phase, progress_notes(note; values...))
         f()
     end
+end
+
+# The observed send of a computation to a worker that the current task is making (`nothing`
+# when its send is not observed): it began at `started`; a wait for the worker to start or
+# load packages (`_waiting_phase`) first began at `waited` (0.0 for none), and the last one
+# ended at `resumed`. Its `:worker_send` stretches are the time before and after those waits.
+mutable struct _SendClock
+    const started::Float64
+    waited::Float64
+    resumed::Float64
+end
+_SendClock(started::Float64) = _SendClock(started, 0.0, started)
+const _WORKER_SEND = ScopedValues.ScopedValue{Union{Nothing,_SendClock}}(nothing)
+
+function _report_send!(clock::_SendClock)
+    clock.waited == 0 || _observe_wait!(:worker_send, clock.started, clock.waited)
+    _observe_wait!(:worker_send, clock.resumed)
 end
 
 # Whether this process sends `item`'s work to the worker of `q`.
@@ -1729,6 +1773,7 @@ function _worker_call(o, name, args, kwargs)
 end
 
 function _compute_in_worker(f::_WorkerCompute, o, name::Symbol, args::Tuple, kwargs::NamedTuple, status)
+    sending = _wait_clock()
     q, is_fresh = f.queue, f.is_fresh
     guard = _COMPUTE_SCOPE[] === nothing || is_fresh ? nothing : _publish_guard()
     address, wired_args, wired_kwargs = try
@@ -1750,10 +1795,15 @@ function _compute_in_worker(f::_WorkerCompute, o, name::Symbol, args::Tuple, kwa
     call = _worker_call(o, name, args, kwargs)
     conn, req, warn_bytes = _reserve_worker!(q, root, call)
     interrupter = nothing
+    # Observed (`observe_waits!`): the send's clock, and when the reply's first piece arrived.
+    send = sending == 0 ? nothing : _SendClock(sending)
+    reply = sending == 0 ? nothing : Ref(0.0)
     try
-        w, pid = _submit!(q, conn, req, root, o, name, args, kwargs, packages,
-                          (req.id, address, name, wired_args, wired_kwargs, is_fresh, min_level,
-                           _mirrorable(status), scopes, call, warn_bytes), status)
+        submit() = _submit!(q, conn, req, root, o, name, args, kwargs, packages,
+                            (req.id, address, name, wired_args, wired_kwargs, is_fresh, min_level,
+                             _mirrorable(status), scopes, call, warn_bytes), status)
+        w, pid = send === nothing ? submit() : ScopedValues.with(submit, _WORKER_SEND => send)
+        send === nothing || _report_send!(send)
         lock(conn.lock) do
             if conn.worker === w
                 filter!(!isequal(root), conn.recent_roots)
@@ -1764,7 +1814,7 @@ function _compute_in_worker(f::_WorkerCompute, o, name::Symbol, args::Tuple, kwa
         replica = _replica(status, conn, w, req.id)
         interrupter = replica === nothing ? _forward_interrupts(conn, w, req.id, status) : replica
         while true
-            kind, payload = _take_worker_event(req.events)
+            kind, payload = _take_worker_event(req.events, reply)
             if kind === :progress
                 replica === nothing || Treebars.apply_frame!(replica, _deserialized(payload))
             elseif kind === :progress_closed
@@ -1778,12 +1828,13 @@ function _compute_in_worker(f::_WorkerCompute, o, name::Symbol, args::Tuple, kwa
             elseif kind === :done || kind === :pinned_result
                 value = try
                     wire = _deserialized(payload)
+                    wire isa _Address && (wire = _resolve(wire, _requester_objects(o)))
+                    # A published entry is loaded next, reported as a disk load of its own.
+                    reply === nothing || _observe_wait!(:worker_reply, reply[])
                     if wire isa _OnDisk
                         result = _load_published(o, name, args, kwargs, status, wire.path)
                         _memo_retention_enabled() && _record_memo_disk!(_publish_guard(), o, name, args, kwargs, wire.path)
                         result
-                    elseif wire isa _Address
-                        _resolve(wire, _requester_objects(o))
                     else
                         wire
                     end
@@ -1921,14 +1972,19 @@ end
 # The worker published `name`'s disk entry: load it here, as the disk branch of
 # `_computeproperty` would.
 function _load_published(o, name::Symbol, args, kwargs, status, worker_path::String)
+    loading = _wait_clock()
     vname = Val(name)
-    path = get_cache_path(o, name, args...; kwargs...)
-    path == worker_path || error("the worker published `$(name)` at $(worker_path), but this " *
-        "process reads it at $(path): the two processes do not agree on the cache location")
-    get_cache_status(path) === :ready || error("the worker published `$(name)` at $(path), " *
-        "but the entry is gone (invalidated meanwhile?)")
-    _report_disk_load!(status, path, filesize(path))
-    value = load(_disk_format(o, vname), path, _disk_eltype(o, vname))
+    value = try
+        path = get_cache_path(o, name, args...; kwargs...)
+        path == worker_path || error("the worker published `$(name)` at $(worker_path), but this " *
+            "process reads it at $(path): the two processes do not agree on the cache location")
+        get_cache_status(path) === :ready || error("the worker published `$(name)` at $(path), " *
+            "but the entry is gone (invalidated meanwhile?)")
+        _report_disk_load!(status, path, filesize(path))
+        load(_disk_format(o, vname), path, _disk_eltype(o, vname))
+    finally
+        loading == 0 || _observe_wait!(:disk_load, loading)
+    end
     isempty(args) || _record_accessed_key(o, name, args, kwargs)
     value
 end

@@ -1,0 +1,6 @@
+name = "WaitRecorder"
+uuid = "98db6ff3-0601-45e8-94f3-70848075f36d"
+version = "0.1.0"
+
+[deps]
+DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"

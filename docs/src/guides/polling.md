@@ -199,6 +199,14 @@ Worker computations can send messages through
 [`send_to_requester`](@ref DynamicObjects.send_to_requester) to a handler
 registered with [`on_requester_message!`](@ref DynamicObjects.on_requester_message!).
 
+To account for time a long run spends waiting rather than computing, a
+package registers [`observe_waits!`](@ref DynamicObjects.observe_waits!) in its
+`__init__`. Its observer hears of each join of another read's computation,
+queue wait, worker startup, transfer to or from a worker, and disk read or
+write, with only the outcome and the start and end time, under the scoped
+values of the code it was spent for. A worker that loads the package reports
+its own part too.
+
 ## Executors and errors
 
 Framework code can supply a [`Deferred`](@ref) executor, with

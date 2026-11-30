@@ -1768,7 +1768,7 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
         # Poller, compute already in flight elsewhere — hand back a cheap Pending, no spawn.
         !isnothing(s) && _finalize_substatus!(s)
         t0 == 0 || _trace_read!(f, Val(:pending), t0)
-        return fetch(Pending(c, key, nothing, executor, _resolver(f, c, key, fetch, substatus, retry_failed), action[2]))
+        return fetch(Pending(c, key, nothing, executor, _resolver(f, c, key, fetch, substatus, retry_failed), action[2], true))
     end
     if kind === :inline
         # Blocking first-arriver: compute on THIS thread (no spawn), publish, return value.
@@ -1784,9 +1784,10 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
     # instead.
     cnd = action[2]::_MemoLatch
     _start_compute(executor, DeferredCompute(c, key, cnd, f, s))
-    # A blocking caller waits for the compute it started, as for one already in flight.
+    # A blocking caller waits for the compute it started, as for one already in flight, but
+    # that wait is the computation's own time, not a wait for another read's (`joined`).
     sync && return _linked(link, s) do
-        _await_cache_value!(c, key, cnd, f; fetch, substatus, retry_failed, link)
+        _await_cache_value!(c, key, cnd, f; fetch, substatus, retry_failed, link, joined=false)
     end
     p = Pending(c, key, nothing, executor, _resolver(f, c, key, fetch, substatus, retry_failed), cnd)
     # An executor may have run the compute synchronously: hand back the value.
@@ -1846,8 +1847,13 @@ mutable struct _RequesterRun
     work::Any     # what `run!` runs; set when it runs
     holder::Any   # the running task's queue slot; read when it runs
 end
+# A queued computation that waited for its slot reports that wait here, in its requester's
+# scope, before it starts (`_report_queue_wait`).
 (r::_RequesterRun)() =
-    _in_logger(() -> ScopedValues.with(() -> _in_compute_work(r.work), _QUEUE_HOLDER => r.holder), r.logger)
+    _in_logger(() -> ScopedValues.with(_QUEUE_HOLDER => r.holder) do
+        _report_queue_wait(r.holder)
+        _in_compute_work(r.work)
+    end, r.logger)
 
 struct _Requester
     run::_RequesterRun
@@ -2158,6 +2164,7 @@ _start_compute(executor, d::DeferredCompute) = (executor(d); nothing)
 struct _Missing end
 const _missing_sentinel = _Missing()
 
+include("wait_observers.jl")
 include("compute_trace.jl")
 
 include("job_queue.jl")
@@ -3305,6 +3312,21 @@ end
 _save_if_publishable!(guard, fmt::Val, path::AbstractString, value) =
     _publishable(guard) && _atomic_save(fmt, path, value, guard)
 
+# Store a computed `rv` as its `@cached`/`@mmap` entry unless the computation was retracted;
+# return `rv`, or for `@mmap` the stored entry mapped back. A write is reported to wait
+# observers as `:disk_save`.
+function _save_entry(guard, o, vname::Val, cache_path::AbstractString, rv)
+    saving = _wait_clock()
+    saved = false
+    try
+        fmt = _disk_format(o, vname)
+        saved = _save_if_publishable!(guard, fmt, cache_path, rv)
+        saved && fmt == Val(:mmap) ? load(Val(:mmap), cache_path, _disk_eltype(o, vname)) : rv
+    finally
+        saving == 0 || !saved || _observe_wait!(:disk_save, saving)
+    end
+end
+
 # Every computation of a property goes through here: memoized, fresh, or loaded from disk.
 # Under an active compute trace it runs as a traced computation (`_traced_compute`); a
 # publish guard on this task means a memoized computation.
@@ -3323,6 +3345,7 @@ _computeproperty_body(o, name, indices...; __status__=nothing, kwargs...) = begi
     _status_kw = is_generated_property(o, name) ? (; __status__) : (;)
     try
         if iscached(o, vname, indices...; kwargs...) && !_remount_invalidated(o, name)
+            loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
             cache_path = get_cache_path(o, name, indices...; kwargs...)
             mkpath(dirname(cache_path))
             _prune_stale_versions!(o)   # @versioned "hold only the most recent" (no-op for non-versioned types)
@@ -3385,6 +3408,8 @@ $_cache_context""")
                             @warn "Cache read failed for $cache_path — deleting it and recomputing.\n$_load_fail_context" exception=e
                             rm(cache_path; force=true)
                             nothing
+                        finally
+                            loading == 0 || _observe_wait!(:disk_load, loading)
                         end
                     else
                         cache_status == :started && @warn "Cache file $cache_path exists but has size 0 — assuming an interrupted write (e.g. the disk filled). Recomputing.\n$_load_fail_context"
@@ -3394,10 +3419,7 @@ $_cache_context""")
                         @debug "Generating $cache_path...\n$_cache_context"
                         _trace_disk!(o, name, false)
                         rv = compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                        if _save_if_publishable!(guard, _disk_format(o, vname), cache_path, rv) &&
-                                _disk_format(o, vname) == Val(:mmap)
-                            rv = load(Val(:mmap), cache_path, _disk_eltype(o, vname))
-                        end
+                        rv = _save_entry(guard, o, vname, cache_path, rv)
                     end
                     rv
                 finally
@@ -3417,6 +3439,8 @@ $_cache_context""")
                         cache_status = :unstarted
                         touch(cache_path)
                         nothing
+                    finally
+                        loading == 0 || _observe_wait!(:disk_load, loading)
                     end
                 else
                     if cache_status == :started
@@ -3429,10 +3453,7 @@ $_cache_context""")
                     @debug "Generating $cache_path...\n$_cache_context"
                     _trace_disk!(o, name, false)
                     rv = compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                    if _save_if_publishable!(guard, _disk_format(o, vname), cache_path, rv) &&
-                            _disk_format(o, vname) == Val(:mmap)
-                        rv = load(Val(:mmap), cache_path, _disk_eltype(o, vname))
-                    end
+                    rv = _save_entry(guard, o, vname, cache_path, rv)
                 end
                 rv
             end
@@ -7742,6 +7763,7 @@ end
 
 function _load_automatic_materialization!(owner, target, name, descriptor,
         args, kwargs::NamedTuple)
+    loading = _wait_clock()   # a read's time includes naming its entry
     cache_path = get_cache_path(target, name, args...; kwargs...)
     _automatic_materialization_allowed(
         owner, target, name, descriptor, cache_path) || return nothing
@@ -7751,7 +7773,11 @@ function _load_automatic_materialization!(owner, target, name, descriptor,
         metadata = _automatic_materialization_metadata(cache_path)
         metadata === nothing && return nothing
         get_cache_status(cache_path) === :ready || return nothing
-        read = _read_automatic_materialization!(metadata, cache_path)
+        read = try
+            _read_automatic_materialization!(metadata, cache_path)
+        finally
+            loading == 0 || _observe_wait!(:disk_load, loading)
+        end
         read === nothing && return nothing
         value = something(read)
         _set_automatic_materialization_cache!(
@@ -7795,7 +7821,13 @@ function _persist_automatic_materialization!(owner, root, target, name,
     lock(path_lock) do
         existing = _automatic_materialization_metadata(cache_path)
         if existing !== nothing && get_cache_status(cache_path) === :ready
-            read = _read_automatic_materialization!(existing, cache_path)
+            # Another writer stored it meanwhile: read that entry instead.
+            loading = _wait_clock()
+            read = try
+                _read_automatic_materialization!(existing, cache_path)
+            finally
+                loading == 0 || _observe_wait!(:disk_load, loading)
+            end
             if read !== nothing
                 if existing.format === :mmap
                     stored = something(read)
@@ -7810,8 +7842,10 @@ function _persist_automatic_materialization!(owner, root, target, name,
         end
 
         metadata_path = _automatic_materialization_path(cache_path)
+        saving = 0.0
         try
             holds() || return value
+            saving = _wait_clock()
             mkpath(dirname(cache_path))
             format = choice.format
             stored = nothing
@@ -7836,6 +7870,8 @@ function _persist_automatic_materialization!(owner, root, target, name,
                 value_type=typeof(value),
             )
             _atomic_save(Val(:serial), metadata_path, metadata)
+            saving == 0 || _observe_wait!(:disk_save, saving)
+            saving = 0.0
             # Invalidated while saving: the entry would outlive the invalidation.
             if !_swap_automatic_slot!(target, name, descriptor, args, kwargs, value,
                     format === :mmap ? stored : _missing_sentinel)
@@ -7845,6 +7881,7 @@ function _persist_automatic_materialization!(owner, root, target, name,
             end
             format === :mmap && return stored
         catch e
+            saving == 0 || _observe_wait!(:disk_save, saving)
             _drop_automatic_materialization!(cache_path)
             @warn "Automatic materialization persistence failed; keeping the computed value in memory" cache_path exception=e
         end

@@ -511,13 +511,20 @@ end
 # Blocking waiter: block on `cnd` until the value lands (return it) or the compute fails
 # (rethrow the recorded exception). If the computer vanished with neither (evicted mid
 # flight), recompute from scratch OUTSIDE the lock. With an executor the blocking part
-# runs inside `await_deferred`.
-function _await_cache_value!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f; fetch=Base.fetch, substatus=nothing, retry_failed=true, link=nothing)
+# runs inside `await_deferred`. `joined`: the computation was started by another read, so a
+# wait for it is reported to wait observers; a caller waiting for the computation it started
+# through an executor passes `false`.
+function _await_cache_value!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f; fetch=Base.fetch, substatus=nothing, retry_failed=true, link=nothing, joined::Bool=true)
     t0 = _trace_clock()
     outcome = _latch_outcome(c, key, cnd, false)
     if outcome[1] === :pending
-        outcome = _blocking(_selector_executor(fetch)) do
-            _latch_outcome(c, key, cnd, true)
+        waited = joined ? _wait_clock() : 0.0
+        try
+            outcome = _blocking(_selector_executor(fetch)) do
+                _latch_outcome(c, key, cnd, true)
+            end
+        finally
+            waited == 0 || _observe_wait!(:wait, waited)
         end
     end
     t0 == 0 || _trace_read!(f, Val(:wait), t0)
@@ -603,7 +610,10 @@ struct Pending{C<:AbstractThreadsafeDict, K, S, E, R}
     executor::E   # the executor a blocking `fetch` waits through; `nothing` for none
     resolve::R    # re-runs the access once its computation was retracted; `nothing` for none
     delivery::Union{Nothing,_MemoLatch}
+    joined::Bool  # a poll got it for a computation another read started (`observe_waits!`)
 end
+Pending(cache, key, slot, executor, resolve, delivery) =
+    Pending(cache, key, slot, executor, resolve, delivery, false)
 Pending(cache, key, slot, executor, resolve) = Pending(cache, key, slot, executor, resolve, nothing)
 _delivered(p) = p.delivery === nothing ? _missing_sentinel : p.delivery.saved
 Pending(cache, key, slot) = Pending(cache, key, slot, nothing, nothing)
@@ -626,8 +636,19 @@ end
 
 # Block until the value lands (return it) or the compute fails (rethrow). Mirrors
 # `fetch(::Task)` so `fetch=Base.fetch` and an explicit `fetch(::Pending)` behave alike.
-Base.fetch(p::Pending) = p.executor === nothing || _settled(p) ? _fetch_pending(p) :
+# A poll's handle for a computation another read started reports the wait, if it waits.
+Base.fetch(p::Pending) = p.joined && _WAITS_OBSERVED[] ? _observed_fetch(p) : _fetch_through(p)
+_fetch_through(p::Pending) = p.executor === nothing || _settled(p) ? _fetch_pending(p) :
     await_deferred(() -> _fetch_pending(p), p.executor)
+function _observed_fetch(p::Pending)
+    _settled(p) && return _fetch_pending(p)
+    waited = time()
+    try
+        _fetch_through(p)
+    finally
+        _observe_wait!(:wait, waited)
+    end
+end
 
 function _fetch_pending(p::Pending)
     c = p.cache

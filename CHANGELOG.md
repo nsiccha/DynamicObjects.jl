@@ -14,6 +14,25 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.47
+
+- `DynamicObjects.observe_waits!(f)` registers a process-wide observer that is
+  called as `f(outcome, started, ended)` (Unix seconds) for each stretch a task
+  spends inside DynamicObjects on something other than its own code: `:wait`
+  (a read joined a computation another read started, including a blocking
+  `fetch` of a polling read's `Pending` for it), `:queue` (a `@queued`
+  computation waited for a slot), `:worker_start`, `:worker_send` and
+  `:worker_reply` (a queue worker's startup and the transfer of a computation
+  and its result, reported by each process for its own part), and
+  `:disk_load` / `:disk_save` (reading or writing a stored entry, naming it
+  included). It runs with the requesting code's `ScopedValue`s in force, in a
+  queue worker the carried ones, and receives no object, property, argument
+  or value. Registered in a package's `__init__`, it is active in each worker
+  that loads the package. With nothing registered a report site costs one
+  atomic load; `DynamicObjects.unobserve_waits!(f)` removes it.
+- A queue worker now keeps the carried `ScopedValue`s bound while it waits for
+  a computation's result and sends it back, not only while it computes.
+
 ## 0.5.46
 
 - A call form can be declared without a body: `transform(i)` or
