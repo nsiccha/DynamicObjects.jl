@@ -9,6 +9,11 @@
 #
 #   julia -t 4 macos_footprint_release.jl <DynamicObjects src dir> <class> [total MiB]
 #   julia macos_footprint_release.jl <DynamicObjects src dir> summary <results file>
+#
+# `macos_footprint_followup.sh` adds readings at delays after the collection
+# (`delayed <class> <total MiB>`), the time each libmalloc switch costs
+# (`churn <rounds>`, `temporaries <n>`) and their summary
+# (`followup <results file> <repeats>`).
 const MiB = 1024^2
 # The reader the budget uses, from the same commit as this probe.
 include(joinpath(ARGS[1], "process_memory.jl"))
@@ -111,6 +116,56 @@ function probe(class, total)
     collect_all!()
     report(class, "gc100")
     report(class, "relief100", "relief_returned=$(relieve!())")
+end
+
+# How long freed memory takes to leave the footprint, and whether what stays
+# is bounded: readings at fixed delays after the collection.
+const DELAYS = Tuple(parse.(Int, split(get(ENV, "PROBE_DELAYS", "0,1,2,5,10,30"), ',')))
+function delayed(class, total)
+    sizes = class_sizes(class, total)
+    warm = allocate(sizes[1:min(end, 4)])
+    drop!(warm, 0)
+    collect_all!()
+    report(class, "base", "arrays=$(length(sizes)) bytes=$(sum(sizes)) threads=$(Threads.nthreads())")
+    chunks = allocate(sizes)
+    report(class, "peak")
+    for (keep, label) in ((10, "gc90"), (0, "gc100"))
+        drop!(chunks, keep)
+        collect_all!()
+        t0 = time()
+        for d in DELAYS
+            sleep(max(0, t0 + d - time()))
+            report(class, "$(label)_$(d)s")
+        end
+    end
+end
+
+# What a switch costs: allocation churn of mixed 64 KiB-8 MiB arrays on four
+# threads, collected by Julia as it goes, and short-lived temporaries of a
+# numerical loop.
+function churn(rounds)
+    sizes = class_sizes("mixed", 512MiB)
+    allocate(sizes[1:4]); collect_all!()
+    g0 = Base.gc_num()
+    t = @elapsed for _ in 1:rounds
+        chunks = allocate(sizes)
+        drop!(chunks, 0)
+    end
+    g1 = Base.gc_num()
+    report("churn", "end", "seconds=$(round(t; digits=3)) gc_seconds=$(round((g1.total_time - g0.total_time) / 1e9; digits=3)) rounds=$rounds")
+end
+function temporaries(n)
+    s = Threads.Atomic{Float64}(0.0)
+    t = @elapsed Threads.@threads :static for k in 1:4
+        acc = 0.0
+        for i in 1:n
+            x = fill(Float64(i), 8192 << (i % 6))  # 64 KiB to 2 MiB
+            y = x .* 2.0
+            acc += y[end]
+        end
+        Threads.atomic_add!(s, acc)
+    end
+    report("temporaries", "end", "seconds=$(round(t; digits=3)) n=$n checksum=$(s[])")
 end
 
 const PROT_RW = Cint(3)
@@ -236,8 +291,74 @@ function summary(path)
     ok
 end
 
+median(xs) = (s = sort(xs); n = length(s); isodd(n) ? s[(n + 1) ÷ 2] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2)
+
+function followup_summary(path, repeats)
+    runs = Dict{Tuple{String,String},Dict{String,Int}}()
+    order = Tuple{String,String}[]
+    costs = Dict{Tuple{String,String},Vector{Tuple{Float64,Float64}}}()
+    cost_envs = String[]
+    for line in eachline(path)
+        startswith(line, "RESULT\t") || continue
+        f = split(line, '\t')
+        k = (String(f[2]), String(f[3]))
+        if k[1] in ("churn", "temporaries")
+            kv = Dict(split(x, '=')[1] => split(x, '=')[2] for x in split(f[9]))
+            k[2] in cost_envs || push!(cost_envs, k[2])
+            push!(get!(costs, k, Tuple{Float64,Float64}[]),
+                  (parse(Float64, kv["seconds"]), parse(Float64, get(kv, "gc_seconds", "NaN"))))
+            continue
+        end
+        haskey(runs, k) || (runs[k] = Dict{String,Int}(); push!(order, k))
+        runs[k][f[4]] = parse(Int, f[5])
+    end
+    ok = true
+    fail(msg) = (ok = false; println("CHECK FAILED: ", msg))
+    phases = ["base"; "peak"; ["$(l)_$(d)s" for l in ("gc90", "gc100") for d in DELAYS]]
+    println("\nFootprint above baseline, MiB, at seconds after the collection:\n")
+    println("| class | env | peak | ", join(("90 % dropped, $(d) s" for d in DELAYS), " | "), " | ",
+            join(("all dropped, $(d) s" for d in DELAYS), " | "), " |")
+    println("|---|---|---|", repeat("---|", 2length(DELAYS)))
+    for k in order
+        r = runs[k]
+        missing_phases = [p for p in phases if !haskey(r, p)]
+        isempty(missing_phases) || (fail("$k lacks $(join(missing_phases, ", "))"); continue)
+        println("| ", join([k...; [mib(r[p] - r["base"]) for p in phases[2:end]]], " | "), " |")
+        println("RETAINED\t", k[1], "\t", k[2], "\tpeak=", mib(r["peak"] - r["base"]),
+                "\tafter_all_$(last(DELAYS))s=", mib(r["gc100_$(last(DELAYS))s"] - r["base"]))
+    end
+    println("\nCost of each switch (median of $repeats runs, seconds; garbage-collection seconds in parentheses):\n")
+    println("| env | churn: rounds of 512 MiB of mixed arrays | temporaries: 4 threads of 64 KiB–2 MiB arrays |")
+    println("|---|---|---|")
+    for env in cost_envs
+        cells = String[env]
+        for w in ("churn", "temporaries")
+            xs = get(costs, (w, env), Tuple{Float64,Float64}[])
+            length(xs) == repeats || fail("$w under $env ran $(length(xs)) of $repeats times")
+            isempty(xs) && (push!(cells, "-"); continue)
+            gc = median(last.(xs))
+            push!(cells, string(round(median(first.(xs)); digits=2), isnan(gc) ? "" : " ($(round(gc; digits=2)))",
+                                " [", join((round(x; digits=2) for x in first.(xs)), ", "), "]"))
+        end
+        println("| ", join(cells, " | "), " |")
+    end
+    isempty(order) && fail("no delayed run")
+    isempty(costs) && fail("no cost run")
+    println(ok ? "\nCHECK ok: every delayed run read every delay, and every cost workload ran $repeats times" :
+                 "\nCHECK FAILED: see above")
+    ok
+end
+
 if ARGS[2] == "summary"
     summary(ARGS[3]) || exit(1)
+elseif ARGS[2] == "followup"
+    followup_summary(ARGS[3], parse(Int, ARGS[4])) || exit(1)
+elseif ARGS[2] == "delayed"
+    delayed(ARGS[3], parse(Int, ARGS[4]) * MiB)
+elseif ARGS[2] == "churn"
+    churn(parse(Int, ARGS[3]))
+elseif ARGS[2] == "temporaries"
+    temporaries(parse(Int, ARGS[3]))
 elseif ARGS[2] == "control"
     control()
 else
