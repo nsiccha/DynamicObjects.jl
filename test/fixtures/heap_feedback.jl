@@ -56,6 +56,34 @@ end
     @test after.unknown_native_slots > before.unknown_native_slots
 end
 
+# Hosted CI on Julia 1.13.4 (run 46477021927) stalled with the last
+# measurement above the trigger: the fixture's own full collection had been
+# taken as a measurement under the earlier, larger hint, and the rule "wait
+# until the estimate is a tenth of the hint above the last measurement" held
+# every probe while nothing grew. That rule is for a measurement that found no
+# pressure; one above the trigger is measured again.
+@testset "a last measurement above the trigger does not hold the next probe" begin
+    DO._PROCESS_BUDGET[] = 0
+    DO._HEAP_HINT[] = 16 * 1024MiB
+    store = BufferStore()
+    item = store.item
+    foreach(item, 1:512)
+    item(512)
+    GC.gc(true)
+    live = DO._collected_heap_bytes()
+    trigger = live - 16MiB
+    DO._HEAP_HINT[] = fld(10 * trigger, 9)
+    m = DO._HEAP_MEASURE
+    m.live, m.pending, m.check_after, m.delay_ns = live, nothing, 0, 0
+    before = memo_retention_stats()
+    @test timedwait(20; pollint=0.07) do
+        item(512)
+        DO._collected_heap_bytes() < trigger
+    end == :ok
+    @test memo_retention_stats().memory - before.memory > 16
+end
+DO._HEAP_HINT[] = 0
+
 @testset "a skipped collection supplies no heap measurement" begin
     before = DO._FULL_COLLECTIONS[]
     enabled = GC.enable(false)
