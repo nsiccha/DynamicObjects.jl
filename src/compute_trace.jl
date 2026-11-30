@@ -493,6 +493,7 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
         published = existing === _missing_sentinel
         if published
             c.cache[key] = v
+            _record_publication_site!(f, key, v)
             _memo_retention_enabled() && _register_publication!(c, key, cnd, f, v, native_bytes)
             existing = v
         else
