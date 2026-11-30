@@ -1,9 +1,6 @@
 using Test, DynamicObjects
 const DO = DynamicObjects
 const MiB = 1024^2
-# Each check reads a batch's relief at once, also on macOS, where freed pages
-# leave the footprint seconds later (process_batch.jl covers that wait).
-@eval DO _footprint_settle_ns() = UInt64(0)
 const freed = Threads.Atomic{Int}(0)
 
 mutable struct NativeBuffer

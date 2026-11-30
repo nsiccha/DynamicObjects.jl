@@ -13,9 +13,6 @@ const readings = Union{Int,Nothing}[]
 # glibc returns freed pages; nothing real is freed to return here.
 @eval DO _footprint_follows_releases() = true
 @eval DO _return_free_memory!() = nothing
-# Readings show a release at once, as after glibc's trim; the last testsets
-# cover pages that leave late, as on macOS.
-@eval DO _footprint_settle_ns() = UInt64(0)
 
 # A rebuildable native result whose size its producer does not know.
 mutable struct Opaque end
@@ -209,52 +206,6 @@ end
     DO._reset_process_retry!()
 end
 
-# Where freed pages leave some seconds after the collection (macOS), a batch is
-# decided on the sample, and its relief is read on the first sample once it
-# has settled. No footprint batch starts meanwhile.
-@eval DO _footprint_settle_ns() = UInt64(10_000_000_000)
-@testset "where freed pages leave late, a batch's relief is read once it settles" begin
-    DO._PROCESS_BUDGET[] = 100MiB
-    store = BatchStore()
-    for i in 1:200
-        store.item(i)
-    end
-    hit() = store.item(200)
-    retry = DO._PROCESS_RETRY
-    retry.measured = 0
-
-    # No collection decides the batch, and none follows it but its own.
-    before, n = releases(), collections()
-    check!(hit, 140MiB)
-    @test releases() - before == 60
-    @test collections() - n == 1
-    @test retry.settling == 60MiB
-
-    # While it settles, samples start no batch.
-    check!(hit, 140MiB)
-    @test releases() - before == 60 && collections() - n == 1
-
-    # Settled: the reading shows 45 of the 60 MiB freed, and the remaining
-    # 15 MiB over the target decide the next batch.
-    retry.settled_at = 0
-    check!(hit, 95MiB)
-    @test releases() - before == 75
-    @test retry.delay_ns == 0 && retry.settling == 15MiB
-
-    # A settled reading that shows no relief backs off.
-    retry.settled_at = 0
-    check!(hit, 95MiB)
-    @test releases() - before == 75
-    @test retry.delay_ns == 5_000_000_000 && retry.settling == 0
-
-    # Dropping below the trigger ends the episode, also while a batch settles.
-    check!(hit, 85MiB)
-    @test retry.delay_ns == 0
-    retry.settling, retry.settled_at = 1, typemax(UInt64)
-    check!(hit, 85MiB)
-    @test retry.settling == 0
-end
-@eval DO _footprint_settle_ns() = UInt64(0)
 
 # Where the reading after a collection is not known to show what a release
 # freed, a coverable excess keeps the 16-result batch, decided on the sample.

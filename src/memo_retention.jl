@@ -105,13 +105,11 @@ mutable struct _ProcessTrimRetry
     retry_at::UInt64
     bytes_until_retry::Int
     measured::Int # footprint after the last full collection and page return; 0 for none
-    settling::Int # excess a batch released toward while its relief settles; 0 for none
-    settled_at::UInt64 # when that relief can be read
     unreleased::Int # estimated bytes an interrupted sized batch still releases; 0 for none
     decided::Int # the excess that batch was decided on
     published::Int # _MEMO_PUBLISHED when a sized batch was decided; -1 for an unsized one
 end
-const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0, 0, 0, -1)
+const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0, -1)
 # Estimated bytes of every eligible publication so far, under _MEMO_LOCK. A
 # sized batch's relief is judged net of what was published while it ran.
 const _MEMO_PUBLISHED = Ref(0)
@@ -497,7 +495,7 @@ end
 
 function _reset_process_retry!()
     retry = _PROCESS_RETRY
-    retry.last_excess = retry.delay_ns = retry.retry_at = retry.settling = 0
+    retry.last_excess = retry.delay_ns = retry.retry_at = 0
     lock(_MEMO_LOCK) do
         retry.bytes_until_retry = 0
     end
@@ -506,8 +504,7 @@ end
 # Between collections the footprint also holds garbage, and pages the allocator
 # kept, often more than the whole cache. Where freed pages return at once, a
 # footprint batch is therefore decided on the footprint that a full collection
-# and the page return leave. That reading, or a settled one after a batch,
-# stands while the footprint stays within a tenth of the budget of it, so
+# and the page return leave. That reading, or the one after a batch, stands while the footprint stays within a tenth of the budget of it, so
 # measuring costs at most one collection per tenth of the budget the footprint
 # moves. A heap measurement taken in the same check serves as the collection.
 function _measured_footprint!(footprint, budget, collected)
@@ -515,9 +512,6 @@ function _measured_footprint!(footprint, budget, collected)
     if retry.measured != 0 && abs(footprint - retry.measured) < max(1, budget ÷ 10)
         return min(footprint, retry.measured)
     end
-    # Where freed pages leave late, a reading right after a collection cannot
-    # show what it freed: decide on the sample.
-    _footprint_settle_ns() == 0 || return footprint
     collected || _measure_heap!()
     _return_free_memory!()
     measured = _process_memory_bytes()
@@ -537,15 +531,8 @@ function _sample_process_excess!(budget, now, collected=false)
         excess == 0 || return retry.unreleased
         retry.unreleased = retry.decided = 0
     end
-    if retry.settling != 0 && excess != 0
-        # No footprint batch until the last one's relief can be read.
-        now < retry.settled_at && return 0
-        retry.measured = footprint
-        settled, retry.settling = retry.settling, 0
-        _record_process_relief!(settled, footprint, budget, now)
-    end
     if excess == 0
-        retry.last_excess == 0 && retry.settling == 0 || _reset_process_retry!()
+        retry.last_excess == 0 || _reset_process_retry!()
         return 0
     elseif now < retry.retry_at && lock(() -> retry.bytes_until_retry > 0, _MEMO_LOCK)
         return 0
@@ -713,16 +700,10 @@ function _check_memo_pressure!(large_store=false)
         if footprint_done
             retry.decided == 0 || (process_excess = retry.decided)
             retry.unreleased = retry.decided = 0
-            settle = _footprint_follows_releases() ? _footprint_settle_ns() : UInt64(0)
-            if settle == 0
-                _return_free_memory!()
-                after = _process_memory_bytes()
-                _PROCESS_RETRY.measured = something(after, 0)
-                _record_process_relief!(process_excess, after, budget, time_ns())
-            else
-                _PROCESS_RETRY.settling = process_excess
-                _PROCESS_RETRY.settled_at = time_ns() + settle
-            end
+            _return_free_memory!()
+            after = _process_memory_bytes()
+            retry.measured = something(after, 0)
+            _record_process_relief!(process_excess, after, budget, time_ns())
         end
     finally
         _TRIMMING_MEMOS[] = false

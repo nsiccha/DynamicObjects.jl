@@ -41,15 +41,6 @@ failing or silently behaving differently at run time.
   runs at most one extra full collection per tenth of its budget that its
   footprint moves; `full_collections` counts them. A heap measurement in the
   same check serves as that collection.
-- On macOS, footprint-driven batches are sized as on Linux. With libmalloc's
-  defaults, memory a collection frees leaves the physical footprint 2 to 10
-  seconds later (measured on macOS 26.6), and `malloc_zone_pressure_relief`
-  does not hasten it. A batch's effect is therefore read on the first check at
-  least 10 seconds after its collection, and no further footprint batch starts
-  in between. Before, macOS batches released at most 16 results and were read
-  right after the collection, so releases that worked could back off. Pages
-  of Julia's own small objects (up to 2 KiB) stay in the macOS footprint after
-  a collection frees them.
 
 ## 0.5.47
 

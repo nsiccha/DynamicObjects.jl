@@ -66,15 +66,14 @@ Both triggers back off independently after ineffective releases. Retries wait
 five seconds, doubling to five minutes. New eligible entries and growth of a tenth
 of the hint in Julia's collected heap allow an earlier heap probe.
 
-Footprint batches are decided on measured readings. On Linux with glibc, a
+On Linux with glibc, footprint batches are decided on measured readings: a
 full collection and `malloc_trim(0)` precede a reading, which stands while the
-footprint stays within a tenth of the budget. On macOS, freed memory leaves
-the footprint seconds late, so a batch's effect is read 10 seconds after it.
-When the cold results' estimates cover the gap, a batch can release up to
-1,024 entries, otherwise 16. Closing 5% of the gap or dropping below the
-trigger ends footprint backoff. Progress must persist between measured
-readings. Newly eligible bytes covering 5% of the remaining gap allow an
-earlier retry.
+footprint stays within a tenth of the budget. When the cold results' estimates
+cover the gap, a batch can release up to 1,024 entries, otherwise 16. Elsewhere
+its limit is 16: on macOS freed memory leaves the footprint seconds late.
+Closing 5% of the gap or dropping below the trigger ends footprint backoff.
+Progress must persist between measured readings. Newly eligible bytes covering
+5% of the remaining gap allow an earlier retry.
 
 DynamicObjects first releases cold results that can reload from their
 `@cached` or `@mmap` file. It then releases the least recently read eligible

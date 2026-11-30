@@ -64,11 +64,9 @@ function _return_free_memory!()
     f == C_NULL || ccall(f, Cint, (Csize_t,), 0)
     nothing
 end
-# Where freed pages are returned, the footprint shows what a release freed:
-# right after the collection where glibc's trim returns them. On macOS,
-# libmalloc's defaults return freed arrays some seconds after the collection
-# (2-10 s on macOS 26.6), and no call hastens it: `malloc_zone_pressure_relief`
-# returned nothing. There a release's effect is read once that has settled.
-# Elsewhere it is not measured.
-_footprint_follows_releases() = _MALLOC_TRIM[] != C_NULL || Sys.isapple()
-_footprint_settle_ns() = Sys.isapple() ? UInt64(10_000_000_000) : UInt64(0)
+# Where freed pages are returned, the footprint read after a collection shows
+# what a release freed. On macOS (26.6, libmalloc's defaults) freed arrays leave
+# the footprint 2-10 s after the collection and Julia's small-object pages stay,
+# and `malloc_zone_pressure_relief` returns nothing, so a reading right after
+# the collection does not show it (test/diagnostics/macos_footprint_*.sh).
+_footprint_follows_releases() = _MALLOC_TRIM[] != C_NULL
