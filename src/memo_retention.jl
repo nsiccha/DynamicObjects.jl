@@ -107,8 +107,10 @@ mutable struct _ProcessTrimRetry
     measured::Int # footprint after the last full collection and page return; 0 for none
     settling::Int # excess a batch released toward while its relief settles; 0 for none
     settled_at::UInt64 # when that relief can be read
+    unreleased::Int # estimated bytes an interrupted sized batch still releases; 0 for none
+    decided::Int # the excess that batch was decided on
 end
-const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0)
+const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0, 0, 0)
 _memo_retention_enabled() = _HEAP_HINT[] != 0 || _PROCESS_BUDGET[] != 0
 
 # Julia's heap estimate includes allocations since its last collection. A
@@ -363,6 +365,23 @@ function _coldest_ticket()
     UInt(0)
 end
 
+# Cache operations hold a cache's lock only briefly, but every entry of a cache
+# shares it, so concurrent readers and publications often hold it. Wait out
+# such a hold, yielding, for at most 10 ms. Never block on it: a check can run
+# inside another cache operation whose lock the holder may wait for.
+function _trylock_briefly(l)
+    trylock(l) && return true
+    deadline = time_ns() + 10_000_000
+    while time_ns() < deadline
+        yield()
+        trylock(l) && return true
+    end
+    false
+end
+
+# The coldest eligible entry's release: `nothing` when none is left, `0` for a
+# stale or ineligible ticket, `:busy` while its cache lock stays held or it is
+# being computed, else its estimated bytes.
 function _release_coldest_memo!()
     ticket, m = lock(_MEMO_LOCK) do
         id = _coldest_ticket()
@@ -373,9 +392,7 @@ function _release_coldest_memo!()
     end
     ticket == 0 && return nothing
     m === nothing && return 0
-    # Reads can invoke this check inside another cache operation. Never wait
-    # for a second cache lock. A busy oldest entry is retried at the next check.
-    trylock(m.lock) || return nothing
+    _trylock_briefly(m.lock) || return :busy
     try
         current = get(m.store.raw, m.key, nothing) === m
         # A small mixed container can acquire state or a handle after publication.
@@ -387,7 +404,7 @@ function _release_coldest_memo!()
                 _forget_ticket!(ticket)
                 return 0
             end
-            haskey(m.computing, m.key) && return nothing
+            haskey(m.computing, m.key) && return :busy
             if !eligible
                 m.store.raw[m.key] = m.value
                 _forget_ticket!(ticket)
@@ -444,12 +461,16 @@ end
 _process_batch(excess) = excess > 0 && _footprint_follows_releases() &&
     _cold_estimates_cover(excess) ? _PROCESS_BATCH[] : _HEAP_BATCH
 
-function _trim_memos!(heap_excess, process_excess=0; batch=_HEAP_BATCH, process_batch=batch)
+# Releases up to a batch, returning how many, whether a busy entry stopped it,
+# and the footprint excess its estimates left uncovered.
+function _trim_batch!(heap_excess, process_excess=0; batch=_HEAP_BATCH, process_batch=batch)
     released = unsized = 0
+    busy = false
     for i in 1:max(batch, process_batch)
         (i <= batch && heap_excess > 0 || i <= process_batch && process_excess > 0) || break
         bytes = _release_coldest_memo!()
         bytes === nothing && break
+        bytes === :busy && (busy = true; break)
         bytes === 0 && continue # stale, ineligible or demoted ticket
         released += 1
         heap_excess -= min(heap_excess, bytes.heap)
@@ -459,8 +480,9 @@ function _trim_memos!(heap_excess, process_excess=0; batch=_HEAP_BATCH, process_
             process_excess = 0
         end
     end
-    released
+    (released, busy, process_excess)
 end
+_trim_memos!(args...; kwargs...) = first(_trim_batch!(args...; kwargs...))
 
 function _memo_excess(used, limit)
     limit == 0 && return 0
@@ -505,6 +527,11 @@ function _sample_process_excess!(budget, now, collected=false)
     footprint === nothing && return 0
     excess = _memo_excess(footprint, budget)
     retry = _PROCESS_RETRY
+    if retry.unreleased != 0
+        # Finish the batch a busy entry interrupted before reading its relief.
+        excess == 0 || return retry.unreleased
+        retry.unreleased = retry.decided = 0
+    end
     if retry.settling != 0 && excess != 0
         # No footprint batch until the last one's relief can be read.
         now < retry.settled_at && return 0
@@ -562,8 +589,16 @@ end
 
 # Compare full measurements on either side of the release, before returning
 # to the caller: publications between checks can otherwise hide all its relief.
-function _record_heap_relief!(m, hint, after, released)
+function _record_heap_relief!(m, hint, after, released, busy=false)
     excess = _memo_excess(after, hint)
+    if busy && excess > 0
+        # The batch stopped at an entry another task held. That says nothing
+        # about relief: release the rest at the next check, on this measurement.
+        m.live = after
+        released == 0 && (m.pending = after)
+        m.check_after = time_ns() + _MEMO_CHECK_NS
+        return
+    end
     relief = m.live - after
     m.live = after
     m.batch = _HEAP_BATCH
@@ -643,14 +678,26 @@ function _check_memo_pressure!(large_store=false)
         process_excess = _sample_process_excess!(budget, now, _FULL_COLLECTIONS[] != collections)
         max(heap_excess, process_excess) > 0 || return
         m = _HEAP_MEASURE
-        released = _trim_memos!(heap_excess, process_excess; batch=m.batch, process_batch=_process_batch(process_excess))
+        retry = _PROCESS_RETRY
+        limit = _process_batch(process_excess)
+        released, busy, left = _trim_batch!(heap_excess, process_excess; batch=m.batch, process_batch=limit)
+        # A sized footprint batch that a busy entry stopped is finished at the
+        # next check; its collection and relief wait until it is complete.
+        resume = busy && left > 0 && limit > _HEAP_BATCH
+        if resume
+            retry.decided == 0 && (retry.decided = process_excess)
+            retry.unreleased = left
+        end
+        footprint_done = process_excess > 0 && !resume && (released > 0 || retry.decided != 0)
         # One collection supplies both signals when the two triggers coincide.
-        released > 0 && _measure_heap!()
+        (released > 0 && heap_excess > 0 || footprint_done) && _measure_heap!()
         if heap_excess > 0
             after = something(m.pending, m.live)
-            _record_heap_relief!(m, hint, after, released)
+            _record_heap_relief!(m, hint, after, released, busy)
         end
-        if process_excess > 0 && released > 0
+        if footprint_done
+            retry.decided == 0 || (process_excess = retry.decided)
+            retry.unreleased = retry.decided = 0
             settle = _footprint_follows_releases() ? _footprint_settle_ns() : UInt64(0)
             if settle == 0
                 _return_free_memory!()

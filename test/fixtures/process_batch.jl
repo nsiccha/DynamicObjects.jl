@@ -148,6 +148,47 @@ collections() = DO._FULL_COLLECTIONS[]
     @test retry.delay_ns == 0
 end
 
+# Every entry of a cache shares its lock. A sized batch that stops at an entry
+# another task holds is finished at the next check, and only then collected and
+# judged, against the excess it was decided on.
+@testset "a sized batch that a busy entry stopped is finished at the next check" begin
+    DO._PROCESS_BUDGET[] = 100MiB
+    store = BatchStore()
+    for i in 1:200
+        store.item(i)
+    end
+    retry = DO._PROCESS_RETRY
+    retry.measured = 0
+    cache_lock = last(DO._MEMO_RECENT).second.value.lock  # this store's newest entry
+    held, done = Channel{Nothing}(1), Channel{Nothing}(1)
+    holder = Threads.@spawn begin
+        lock(cache_lock)
+        put!(held, nothing)
+        take!(done)
+        unlock(cache_lock)
+    end
+    take!(held)
+    before, n = releases(), collections()
+    append!(readings, (140MiB, 140MiB))
+    DO._NEXT_MEMO_CHECK[] = DO._NEXT_PROCESS_CHECK[] = 0
+    DO._check_memo_pressure!()
+    @test isempty(readings)
+    @test releases() == before && collections() - n == 1  # the measuring collection only
+    @test retry.unreleased == retry.decided == 60MiB && retry.delay_ns == 0
+    put!(done, nothing)
+    wait(holder)
+
+    # The next check finishes it on the same decision, then reads its relief.
+    append!(readings, (140MiB, 79MiB))
+    DO._NEXT_MEMO_CHECK[] = DO._NEXT_PROCESS_CHECK[] = 0
+    DO._check_memo_pressure!()
+    @test isempty(readings)
+    @test releases() - before == 60 && collections() - n == 2
+    @test retry.unreleased == retry.decided == 0 && retry.delay_ns == 0
+    @test retry.measured == 79MiB
+    DO._NEXT_PROCESS_CHECK[] = typemax(UInt64)
+end
+
 # Where freed pages leave some seconds after the collection (macOS), a batch is
 # decided on the sample, and its relief is read on the first sample once it
 # has settled. No footprint batch starts meanwhile.

@@ -47,14 +47,39 @@ function read_all!(store, n)
     end
 end
 
+# POD_TRACE=1 prints the footprint trigger's state whenever it changes (sampled
+# every 20 ms): releases, the excess the last batch left, the backoff, the
+# measured footprint and DynamicObjects' collections.
+const TRACE = get(ENV, "POD_TRACE", "") == "1"
+function trace_state(t0)
+    r = DO._PROCESS_RETRY
+    now = time_ns()
+    string("released=", DO._MEMO_EVICTED[].memory, " last_excess=", gib(r.last_excess),
+           " delay_s=", r.delay_ns ÷ 10^9, " backoff_s=", r.retry_at > now ? round((r.retry_at - now) / 1e9; digits=1) : 0,
+           " until_retry_mib=", r.bytes_until_retry ÷ 2^20,
+           hasfield(typeof(r), :measured) ? " measured=$(gib(r.measured))" : "",
+           " do_full=", DO._FULL_COLLECTIONS[])
+end
+
 function trigger(n)
     store = Store()
     peak = Threads.Atomic{Int}(0)
     done = Threads.Atomic{Bool}(false)
-    sampler = Threads.@spawn :interactive while !done[]
-        r = footprint()
-        r > peak[] && (peak[] = r)
-        sleep(0.02)
+    t0 = time()
+    sampler = Threads.@spawn :interactive begin
+        last = ""
+        while !done[]
+            r = footprint()
+            r > peak[] && (peak[] = r)
+            if TRACE
+                s = trace_state(t0)
+                # the backoff countdown alone is not a change
+                key = replace(s, r"backoff_s=[0-9.]+" => "")
+                key == last || println("TRACE\t", round(time() - t0; digits=2), "s\tfootprint=", gib(r), "\t", s)
+                last = key
+            end
+            sleep(0.02)
+        end
     end
     budget = DO._PROCESS_BUDGET[]
     println("budget\t$(gib(budget))\ttarget\t$(gib(budget - budget ÷ 5))\theap_hint\t$(DO._HEAP_HINT[])\tN\t$n\tresult_gib\t$(gib(sum(item_bytes, 1:n)))\tsettle_s\t$SETTLE_S")

@@ -131,3 +131,19 @@ end
     @test memo_retention_stats().full_collections == measured()
     DO._HEAP_HINT[] = 0
 end
+
+# A batch that stopped at an entry another task held says nothing about relief:
+# it keeps its size and delay and releases the rest at the next check, on the
+# measurement it has (taken again only when it released something).
+@testset "a heap batch that a busy entry stopped retries without backing off" begin
+    m = DO._HEAP_MEASURE
+    m.batch, m.delay_ns, m.pending = 64, 0, nothing
+    started = time_ns()
+    DO._record_heap_relief!(m, 100MiB, 95MiB, 0, true)
+    @test m.batch == 64 && m.delay_ns == 0
+    @test m.live == m.pending == 95MiB
+    @test started < m.check_after <= time_ns() + DO._MEMO_CHECK_NS
+    m.pending = nothing
+    DO._record_heap_relief!(m, 100MiB, 93MiB, 3, true)
+    @test m.batch == 64 && m.delay_ns == 0 && m.live == 93MiB && m.pending === nothing
+end
