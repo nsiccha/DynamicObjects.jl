@@ -105,8 +105,10 @@ mutable struct _ProcessTrimRetry
     retry_at::UInt64
     bytes_until_retry::Int
     measured::Int # footprint after the last full collection and page return; 0 for none
+    settling::Int # excess a batch released toward while its relief settles; 0 for none
+    settled_at::UInt64 # when that relief can be read
 end
-const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0)
+const _PROCESS_RETRY = _ProcessTrimRetry(0, 0, 0, 0, 0, 0, 0)
 _memo_retention_enabled() = _HEAP_HINT[] != 0 || _PROCESS_BUDGET[] != 0
 
 # Julia's heap estimate includes allocations since its last collection. A
@@ -468,24 +470,27 @@ end
 
 function _reset_process_retry!()
     retry = _PROCESS_RETRY
-    retry.last_excess = retry.delay_ns = retry.retry_at = 0
+    retry.last_excess = retry.delay_ns = retry.retry_at = retry.settling = 0
     lock(_MEMO_LOCK) do
         retry.bytes_until_retry = 0
     end
 end
 
 # Between collections the footprint also holds garbage, and pages the allocator
-# kept, often more than the whole cache. Where freed pages return to the system,
-# a footprint batch is therefore decided on the footprint that a full collection
-# and the page return leave. That reading stands while the footprint stays
-# within a tenth of the budget of it, so measuring costs at most one collection
-# per tenth of the budget the footprint moves. A heap measurement taken in the
-# same check serves as the collection.
+# kept, often more than the whole cache. Where freed pages return at once, a
+# footprint batch is therefore decided on the footprint that a full collection
+# and the page return leave. That reading, or a settled one after a batch,
+# stands while the footprint stays within a tenth of the budget of it, so
+# measuring costs at most one collection per tenth of the budget the footprint
+# moves. A heap measurement taken in the same check serves as the collection.
 function _measured_footprint!(footprint, budget, collected)
     retry = _PROCESS_RETRY
     if retry.measured != 0 && abs(footprint - retry.measured) < max(1, budget ÷ 10)
         return min(footprint, retry.measured)
     end
+    # Where freed pages leave late, a reading right after a collection cannot
+    # show what it freed: decide on the sample.
+    _footprint_settle_ns() == 0 || return footprint
     collected || _measure_heap!()
     _return_free_memory!()
     measured = _process_memory_bytes()
@@ -500,8 +505,15 @@ function _sample_process_excess!(budget, now, collected=false)
     footprint === nothing && return 0
     excess = _memo_excess(footprint, budget)
     retry = _PROCESS_RETRY
+    if retry.settling != 0 && excess != 0
+        # No footprint batch until the last one's relief can be read.
+        now < retry.settled_at && return 0
+        retry.measured = footprint
+        settled, retry.settling = retry.settling, 0
+        _record_process_relief!(settled, footprint, budget, now)
+    end
     if excess == 0
-        retry.last_excess == 0 || _reset_process_retry!()
+        retry.last_excess == 0 && retry.settling == 0 || _reset_process_retry!()
         return 0
     elseif now < retry.retry_at && lock(() -> retry.bytes_until_retry > 0, _MEMO_LOCK)
         return 0
@@ -639,10 +651,16 @@ function _check_memo_pressure!(large_store=false)
             _record_heap_relief!(m, hint, after, released)
         end
         if process_excess > 0 && released > 0
-            _return_free_memory!()
-            after = _process_memory_bytes()
-            _PROCESS_RETRY.measured = something(after, 0)
-            _record_process_relief!(process_excess, after, budget, time_ns())
+            settle = _footprint_follows_releases() ? _footprint_settle_ns() : UInt64(0)
+            if settle == 0
+                _return_free_memory!()
+                after = _process_memory_bytes()
+                _PROCESS_RETRY.measured = something(after, 0)
+                _record_process_relief!(process_excess, after, budget, time_ns())
+            else
+                _PROCESS_RETRY.settling = process_excess
+                _PROCESS_RETRY.settled_at = time_ns() + settle
+            end
         end
     finally
         _TRIMMING_MEMOS[] = false
