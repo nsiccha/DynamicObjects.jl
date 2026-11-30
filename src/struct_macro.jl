@@ -662,7 +662,13 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         if Meta.isexpr(arg, (:ref, :call))
             arg, indices... = arg.args
             indexed = true
-            union!(locals, extractnames(indices))
+            # `locals` is `nothing` until the `:(=)` branch above creates it, and
+            # an indexed declaration may have no rhs: `f(i)` on its own declares a
+            # call form whose implementation is passed in at construction (or
+            # mounted by the consumer that owns its marker, e.g. `@include`).
+            # There is no body to walk, so nothing for the indices to shadow; the
+            # `foo(i)::T` path below carries the same guard.
+            !isnothing(locals) && union!(locals, extractnames(indices))
         end
         name, ext_type = if Meta.isexpr(arg, :(::))
             arg.args[1], arg.args[2]
@@ -725,10 +731,16 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         metadata.doc[] = nothing
         !isnothing(locals) && push!(locals, name)
         !isnothing(locals) && push!(locals, :__status__)
-        # A fixed field (no rhs) may carry ONLY `@versioned` (the cache version
-        # dimension); every other marker (@cached/@mmap/@fresh/@dynamic_progress)
-        # acts on a computed property and is a mistake on a field.
-        @assert !isnothing(rhs) || issubset(macros, (Symbol("@versioned"),)) "fixed field `$name` may not carry markers other than @versioned (got $(sort!(string.(collect(macros)))))"
+        # No rhs, no body for a marker to act on. DO's own body-acting markers
+        # (`_RHS_ACTING_MARKERS`) would be silently inert, so name them. Every
+        # other marker passes: `@versioned` means something on a field, and a
+        # marker DO does not own belongs to a downstream consumer, which reads it
+        # from `meta(T)` (`@include mount(key::Symbol)` declares a call form the
+        # consumer mounts).
+        if isnothing(rhs)
+            inert = intersect(macros, _RHS_ACTING_MARKERS)
+            isempty(inert) || error("@dynamicstruct $type: `$name` has no right-hand side, so $(join(sort!(string.(collect(inert))), ", ")) has nothing to act on and would be silently ignored. Give `$name` a body, or drop the marker.")
+        end
         push!(oproperties, name=>(;lhs=arg, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
     end
     # `properties` holds the per-declaration list (preserves order AND duplicate
@@ -1508,7 +1520,10 @@ _parse_macro_opt(a) = error("@dynamicstruct: unsupported option `$a` — use a d
 Define a struct whose fields are constructor inputs and whose properties compute
 lazily. A declaration without `=` is a fixed field; `name = expression` is a
 scalar property; `name(arguments...; keywords...) = expression` is an indexed
-property. Property bodies may read sibling fields and properties by bare name.
+property. A call without `=`, `name(arguments...; keywords...)`, is a fixed
+field holding a callable passed in at construction; its argument list is
+recorded for reflection, and bodies call it as written.
+Property bodies may read sibling fields and properties by bare name.
 Constructor keywords override defaults and seed the instance cache.
 
 Ordinary reads memoize. Indexed calls match argument values with `isequal`.
@@ -1528,6 +1543,10 @@ Markers inside the struct body select additional behavior:
 | `@versioned name = expression` | Object-wide disk-cache version dimension. |
 | `@queued name(arguments...) = expression` | Indexed work submitted through the job queue. |
 | `@options(parameter) = expression` | Declared domain for an input name. |
+
+These markers act on a body, so a declaration without one may not carry them;
+`@versioned` may also mark a fixed field. A marker DynamicObjects does not own is
+kept in `meta(T)` for the package that reads it, with or without a body.
 
 An indexed declaration may take no arguments. Disk storage is independent of
 indexing and polling. Both scalar and indexed properties support polling via

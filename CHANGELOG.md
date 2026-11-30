@@ -14,6 +14,30 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.46
+
+- A call form can be declared without a body: `transform(i)` or
+  `lookup(key::Symbol; fallback::Int=0)` on its own line. It is a required
+  constructor input, positional like any other fixed field, and its argument
+  list is recorded in `meta(T)` (`indices`), `property_signature` and the
+  descriptors. Sibling bodies call it as written, `transform(scale)`. Before,
+  `@dynamicstruct` failed with
+  `MethodError: no method matching union!(::Nothing, ::Set{Any})`.
+- A declaration without a body may carry any marker that DynamicObjects does
+  not own, such as HTMXObjects' `@include`. The marker is kept in `meta(T)`
+  for the package that reads it. DynamicObjects' own markers that act on a
+  body (`@cached`, `@mmap`, `@fresh`, `@queued`, `@state`, `@progress`,
+  `@PROGRESS`, `@fetch!`, `@dynamic_progress`) are refused there by name, with
+  an error that names the property. Before, every marker except `@versioned`
+  failed an assertion. `@versioned` on a fixed field is unchanged.
+- `property_source_info` works on fixed fields. It threw
+  `MethodError: no method matching iterate(::Nothing)` for every fixed field,
+  such as `a::Int`.
+- `property_source_info(T, prop).signature` prints a call form as Julia
+  prints the call, `lookup(key::Symbol; fallback::Int = 0)`, and a call form
+  without arguments as `name()`. Keyword arguments printed as a raw
+  `$(Expr(:parameters, …))` before.
+
 ## 0.5.45
 
 - Open computation scopes no longer keep otherwise unreachable objects,
