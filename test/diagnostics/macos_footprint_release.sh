@@ -28,7 +28,9 @@ sw_vers 2>/dev/null || true
 sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu 2>/dev/null || true
 echo "julia: $J"
 "$J" --startup-file=no -e 'println(VERSION, " commit ", Base.GIT_VERSION_INFO.commit_short)'
-free_pct=$(memory_pressure -Q 2>/dev/null | sed -n 's/.*free percentage: *\([0-9][0-9]*\)%.*/\1/p' || true)
+# The system-wide free percentage memory_pressure prints, read without it.
+free_pct=$(sysctl -n kern.memorystatus_level 2>/dev/null || true)
+case "$free_pct" in *[!0-9]*) free_pct= ;; esac
 echo "system-wide memory free: ${free_pct:-unknown} %"
 if [ -n "$free_pct" ] && [ "$free_pct" -lt 10 ]; then
   echo "under 10 % of the Mac's memory is free: not starting ${total} MiB probes" >&2
