@@ -574,6 +574,52 @@ with_worker() do
 end
 end
 
+# snag `a-computeabandon-16f14f1d`: after a worker died, its `ComputeAbandoned` stayed the
+# failure of the queued key and of every memo that read it, and every later `@fetch!` /
+# `@progress` read or poll replayed it (Bruno: a report embed six hours later).
+@testitem "workers: a dead worker's ComputeAbandoned is not replayed to later reads, polls or the memos that failed on it" setup=[WorkerFixtures] tags=[:core, :workers] begin
+using DynamicObjects
+import DynamicObjects.Treebars
+
+@dynamicstruct struct AbandonReader
+    t
+    "Chains"
+    @progress chains(x::Int; dir::String) = @fetch!(__status__, t.gated(x; dir)).value * 10
+    "Embed"
+    embed(x::Int; dir::String) = @fetch!(__status__, chains(x; dir)) + 1
+end
+
+with_worker() do
+    dir = mktempdir()
+    t = Toy(3, mktempdir())
+    h = AbandonReader(t)
+    waiting = Threads.@spawn try h.embed(7; dir) catch e; e end
+    started = joinpath(dir, "started_7_1")
+    @test waitfor(started)
+    pid = worker_pid()
+    run(Sys.iswindows() ? `taskkill /F /PID $pid` : `kill -9 $pid`)
+    err = unwrap_error(fetch(waiting))
+    @test err isa ComputeAbandoned && err.started
+    @test occursin("(pid $pid) exited while computing it", err.reason)
+
+    # A poll of the dependent computes the chain again, on a new worker. The new
+    # process counts its computations from 1 again, so the marker file is the same.
+    rm(started)
+    p = fetchindex((rv, s) -> rv, h.embed, 7; dir)
+    @test p isa Pending
+    @test waitfor(started)
+    @test worker_pid() != pid
+    # A blocking `fetchindex!` read joins that computation.
+    blocking = Threads.@spawn fetchindex!(Treebars.initialize_progress!(:state; description="reader"),
+                                          h.chains, 7; dir)
+    touch(joinpath(dir, "go_7"))
+    @test fetch(p) == 101
+    @test fetch(blocking) == 100
+    @test h.embed(7; dir) == 101
+    @test t.gated(7; dir).pid == worker_pid()
+end
+end
+
 @testitem "workers: the reason a dead worker fails a computation with names its exit code or signal" setup=[WorkerFixtures] tags=[:core, :workers] begin
 using DynamicObjects
 abandoned(f) = try f(); nothing catch e; unwrap_error(e) end
