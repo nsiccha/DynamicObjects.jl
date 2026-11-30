@@ -1890,7 +1890,6 @@ while the ordinary inline-struct form remains memoized.
     @test cached_err !== nothing
     @test occursin("@cached", sprint(showerror, cached_err))
 end
-\n
 """
 Pins that `obj.prop = value` is refused on a `@dynamicstruct` — for a computed
 property, a fixed field, an undeclared name and an inline child alike — with a

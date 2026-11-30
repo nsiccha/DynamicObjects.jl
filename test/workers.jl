@@ -592,7 +592,8 @@ with_worker() do
     @test !occursin('\n', err.reason)
     @test abandoned(() -> fetch(other)).worker_stderr === err.worker_stderr
     if Sys.islinux()
-        @test occursin("signal (6", err.worker_stderr)
+        # Julia prints `signal (6): Aborted` or, with the signal's code, `signal 6 (-6): Aborted`.
+        @test occursin(r"signal \(?6\b", err.worker_stderr)
         @test occursin("WorkerToy.jl", err.worker_stderr)
         @test endswith(sprint(showerror, err), "\nlast stderr lines of the worker:\n" * err.worker_stderr)
     end
