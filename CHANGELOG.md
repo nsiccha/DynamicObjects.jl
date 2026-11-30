@@ -14,6 +14,21 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.49
+
+- A release batch counts only the results it releases. The cache entries of
+  objects that have since died, or that turned ineligible, are dropped from
+  the release order as a batch meets them instead of using up its size, so a
+  batch can no longer release nothing (and back off) when many cached objects
+  have died, as request views and replaced roots do.
+- A heap-hint probe no longer waits for growth after a measurement that
+  already found pressure. The rule that waits until the estimate is a tenth of
+  the hint above the last measurement is for a measurement that found none;
+  one above the trigger, such as a measurement taken before the hint was
+  lowered, is measured again at the next check. Before, such a process could
+  stay above its trigger without measuring or releasing while nothing grew
+  (the heap feedback test's intermittent stall on hosted Julia 1.13.4).
+
 ## 0.5.48
 
 - A release batch no longer ends at the first cold result whose cache lock

@@ -466,11 +466,16 @@ _process_batch(excess) = excess > 0 && _footprint_follows_releases() &&
 
 # Releases up to a batch, returning how many, whether a busy entry stopped it,
 # and the footprint excess its estimates left uncovered.
+# Only releases count toward a batch: the tickets of results whose objects died,
+# or that turned ineligible, are forgotten or demoted as they are visited, so a
+# batch is never spent on them (they pile up when request views and replaced
+# roots die). The visits stay bounded by the batch and the tickets present.
 function _trim_batch!(heap_excess, process_excess=0; batch=_HEAP_BATCH, process_batch=batch)
     released = unsized = 0
     busy = false
-    for i in 1:max(batch, process_batch)
-        (i <= batch && heap_excess > 0 || i <= process_batch && process_excess > 0) || break
+    visits = max(batch, process_batch) + lock(() -> length(_MEMO_SWEEP), _MEMO_LOCK)
+    for _ in 1:visits
+        (released < batch && heap_excess > 0 || released < process_batch && process_excess > 0) || break
         bytes = _release_coldest_memo!()
         bytes === nothing && break
         bytes === :busy && (busy = true; break)
@@ -646,7 +651,11 @@ function _sample_heap_excess!(hint, now)
     if m.pending === nothing || allocated >= cld(max(1, _memo_excess(m.pending, hint)), 256)
         estimate = collected + allocated
         _memo_excess(estimate, hint) > 0 || return 0
-        estimate - m.live >= step || m.check_after != 0 || m.pending !== nothing || return 0
+        # After a measurement that found no pressure, wait for a tenth of the
+        # hint of growth. A last measurement above the trigger (taken under an
+        # earlier, larger hint) found pressure: measure again now.
+        estimate - m.live >= step || m.check_after != 0 || m.pending !== nothing ||
+            _memo_excess(m.live, hint) > 0 || return 0
         _measure_heap!() === nothing && return 0
     end
     m.live = m.pending::Int
