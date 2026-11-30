@@ -153,7 +153,11 @@ _contextual_keys!(out, a::_Address) = (_contextual(a) && push!(out, _address_key
 _contextual_keys!(out, t::Union{Tuple,NamedTuple}) = (foreach(x -> _contextual_keys!(out, x), t); out)
 
 # The `(name, indexed, args, kwargs)` step under which `parent` holds `o`, or `nothing`.
+# A child its parent's indexed property published is found by the key it recorded,
+# so addressing every child of a property is linear, not quadratic, in their number.
 function _child_step(parent, o)
+    step = _recorded_step(parent, o)
+    step === nothing || return step
     for (name, value) in _held_values(getfield(parent, :cache).cache)
         # Only a declared child is a construction path. An ordinary property can
         # return that same child: addressing it through that alias can make the
@@ -165,6 +169,36 @@ function _child_step(parent, o)
         key === nothing || return (name, true, _wire(key[1]), _wire(key[2]))
     end
     nothing
+end
+
+# Record on a published child where its parent holds it: the parent's indexed
+# property `f.name` under memo key `key`. Called under that property's cache lock.
+_record_publication_site!(f, key, v) = nothing
+function _record_publication_site!(f::_Settling, key::_MemoKey, v)
+    _is_dynamic_object(v) || return nothing
+    pc = getfield(v, :cache)
+    store = pc.cache
+    store isa ThreadsafeDict && get(pc.seed, :__parent__, nothing) === f.o || return nothing
+    @atomic store.cache.published_as = (f.name, key)
+    nothing
+end
+
+# The step `o` recorded at publication, if `parent` still holds that very object
+# there: one keyed lookup under the property's lock. Otherwise `nothing`, and the
+# caller scans (no record, a specialized cache, or a key that now holds another value).
+function _recorded_step(parent, o)
+    store = getfield(o, :cache).cache
+    store isa ThreadsafeDict || return nothing
+    site = @atomic store.cache.published_as
+    site === nothing && return nothing
+    name, key = site
+    _nested_struct_type(typeof(parent), Val(name)) === nothing && return nothing
+    ip = _held_value(getfield(parent, :cache).cache, name)
+    ip isa IndexableProperty{<:Any,<:Any,<:ThreadsafeDict} || return nothing
+    held = lock(() -> get(ip.cache.cache.raw, key, nothing), ip.cache.lock)
+    _unwrap_memo(held) === o || return nothing
+    args, kwargs = _plain_key(key)
+    (name, true, _wire(args), _wire(kwargs))
 end
 
 # Match under the cache lock, retaining only the matching key. Wiring happens

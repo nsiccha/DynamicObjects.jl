@@ -12,6 +12,9 @@ end
     @struct child(i::Int) = begin
         value = i
     end
+    @struct tagged(i::Int; tag::Symbol=:plain) = begin
+        value = (i, tag)
+    end
 end
 @dynamicstruct struct CachedReads
     input::Int
@@ -87,11 +90,38 @@ end
         parent.child(i)
     end
     @test DO._child_step(parent, first_child) == (:child, true, (1,), (;))
-    # Scanning an entry allocates nothing, with or without package coverage:
-    # the 255 added entries must cost under a byte each. A miss scans every
-    # entry regardless of the dictionary's iteration order.
+    # A lookup allocates nothing per entry, with or without package coverage:
+    # the 255 added entries must cost under a byte each. A held child is found
+    # by its recorded key; a miss scans every entry regardless of the
+    # dictionary's iteration order, and so does the scan's own match.
     @test least_allocated(() -> DO._child_step(parent, first_child)) - match_one < 255
     @test least_allocated(() -> DO._child_step(parent, other_child)) - miss_one < 255
+    ip = parent.child
+    @test DO._held_entry_key(ip, first_child) == ((1,), (;))
+    @test least_allocated(() -> DO._held_entry_key(ip, first_child)) < 255
     clear_mem_caches!(parent)
     @test DO._child_step(parent, first_child) === nothing
+end
+
+@testitem "worker child addressing finds a held child by its recorded key" tags=[:core] setup=[PerformanceFixtures] begin
+    DO = DynamicObjects
+    parent = AddressLookup(; __status__=nothing)
+    children = [parent.child(i) for i in 1:256]
+    # Every held child is one keyed lookup, so addressing all of them is linear.
+    @test all(DO._recorded_step(parent, c) == (:child, true, (i,), (;)) for (i, c) in enumerate(children))
+    @test all(DO._child_step(parent, c) == (:child, true, (i,), (;)) for (i, c) in enumerate(children))
+    # The step carries the memo key as called, keyword arguments included.
+    @test DO._child_step(parent, parent.tagged(2)) == (:tagged, true, (2,), (;))
+    @test DO._child_step(parent, parent.tagged(2; tag=:other)) == (:tagged, true, (2,), (tag=:other,))
+    # A record is checked against the parent: another parent's child, and a
+    # child its parent no longer holds, are not found by it or by the scan.
+    other = AddressLookup(; __status__=nothing).child(1)
+    @test DO._recorded_step(parent, other) === nothing
+    @test DO._child_step(parent, other) === nothing
+    clear_mem_caches!(parent)
+    @test DO._recorded_step(parent, children[1]) === nothing
+    @test DO._child_step(parent, children[1]) === nothing
+    again = parent.child(1)
+    @test again !== children[1]
+    @test DO._child_step(parent, again) == (:child, true, (1,), (;))
 end

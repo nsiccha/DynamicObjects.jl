@@ -38,8 +38,12 @@ Serialization.serialize(s::Serialization.AbstractSerializer, m::_RetainedMemo) =
 mutable struct _MemoValues{K,V} <: AbstractDict{K,V}
     raw::Dict{K,V}
     scopes::Union{Nothing,Dict{K,Any}}
+    # The `(name, key)` of the parent's indexed entry that published the object
+    # owning this store (`_record_publication_site!`). A hint for the worker's
+    # address, checked against the parent before use, and local to this process.
+    @atomic published_as::Any
 end
-_MemoValues(d::Dict{K,V}) where {K,V} = _MemoValues{K,V}(d, nothing)
+_MemoValues(d::Dict{K,V}) where {K,V} = _MemoValues{K,V}(d, nothing, nothing)
 
 # Scope bookkeeping belongs to this process, not to a persisted or transported
 # object. Keep the original one-field wire format, including its cycles/aliases.
