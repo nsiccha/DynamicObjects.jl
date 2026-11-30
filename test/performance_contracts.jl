@@ -79,15 +79,19 @@ end
     @test DO._child_step(parent, other_child) === nothing
     @test DO._held_entry(parent.child, ((1.0,), (;))) === first_child
     @test DO._held_entry(parent.child, ((2,), (;))) === nothing
-    small = @allocated DO._child_step(parent, first_child)
+    # The least of a few runs, so an allocation on another thread cannot count.
+    least_allocated(f) = minimum(_ -> (@allocated f()), 1:3)
+    match_one = least_allocated(() -> DO._child_step(parent, first_child))
+    miss_one = least_allocated(() -> DO._child_step(parent, other_child))
     for i in 2:256
         parent.child(i)
     end
     @test DO._child_step(parent, first_child) == (:child, true, (1,), (;))
-    large = @allocated DO._child_step(parent, first_child)
-    @test large < 4small + 1024
-    # A miss scans every entry regardless of the dictionary's iteration order.
-    @test (@allocated DO._child_step(parent, other_child)) < 4small + 1024
+    # Scanning an entry allocates nothing, with or without package coverage:
+    # the 255 added entries must cost under a byte each. A miss scans every
+    # entry regardless of the dictionary's iteration order.
+    @test least_allocated(() -> DO._child_step(parent, first_child)) - match_one < 255
+    @test least_allocated(() -> DO._child_step(parent, other_child)) - miss_one < 255
     clear_mem_caches!(parent)
     @test DO._child_step(parent, first_child) === nothing
 end

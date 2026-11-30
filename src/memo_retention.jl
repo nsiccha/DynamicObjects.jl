@@ -27,8 +27,8 @@ mutable struct _RetainedMemo
     ticket::UInt
     disk::Bool
 end
-_unwrap_memo(v) = v
-_unwrap_memo(m::_RetainedMemo) = m.value
+# One method, so a call on an untyped dictionary value is a branch, not a dispatch.
+_unwrap_memo(v) = v isa _RetainedMemo ? v.value : v
 # Restore serialized slots as ordinary values. Queue tickets and delivery
 # latches identify a generation in the process that created it.
 Serialization.serialize(s::Serialization.AbstractSerializer, m::_RetainedMemo) = Serialization.serialize(s, m.value)
@@ -62,7 +62,10 @@ Base.delete!(d::_MemoValues, k) = (_forget_scope_slot!(d, k); delete!(d.raw, k);
 Base.empty!(d::_MemoValues) = (_forget_scope_slots!(d); empty!(d.raw); d)
 Base.pop!(d::_MemoValues, k) = (_forget_scope_slot!(d, k); _unwrap_memo(pop!(d.raw, k)))
 Base.pop!(d::_MemoValues, k, default) = (_forget_scope_slot!(d, k); _unwrap_memo(pop!(d.raw, k, default)))
-function Base.iterate(d::_MemoValues{K,V}, state...) where {K,V}
+# Inlined into the loop, so the pair and the iteration state of each entry are
+# not allocated. Julia 1.10, and package coverage on later versions, otherwise
+# kept the call and allocated 32 bytes per entry (`test/performance_contracts.jl`).
+@inline function Base.iterate(d::_MemoValues{K,V}, state...) where {K,V}
     entry = iterate(d.raw, state...)
     entry === nothing && return nothing
     (k, v), next = entry
