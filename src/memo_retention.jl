@@ -36,17 +36,32 @@ Serialization.serialize(s::Serialization.AbstractSerializer, m::_RetainedMemo) =
 # Remount and materialization ownership use the physical store as a weak
 # identity token. An immutable wrapper could be collected while its Dict lives.
 mutable struct _MemoValues{K,V} <: AbstractDict{K,V}
-    const raw::Dict{K,V}
+    raw::Dict{K,V}
+    scopes::Union{Nothing,Dict{K,Any}}
+end
+_MemoValues(d::Dict{K,V}) where {K,V} = _MemoValues{K,V}(d, nothing)
+
+# Scope bookkeeping belongs to this process, not to a persisted or transported
+# object. Keep the original one-field wire format, including its cycles/aliases.
+function Serialization.serialize(s::Serialization.AbstractSerializer, d::_MemoValues)
+    Serialization.serialize_cycle_header(s, d) && return
+    Serialization.serialize(s, d.raw)
+end
+function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{_MemoValues{K,V}}) where {K,V}
+    d = _MemoValues(Dict{K,V}())
+    Serialization.deserialize_cycle(s, d)
+    d.raw = Serialization.deserialize(s)
+    d
 end
 Base.length(d::_MemoValues) = length(d.raw)
 Base.haskey(d::_MemoValues, k) = haskey(d.raw, k)
 Base.get(d::_MemoValues, k, default) = _unwrap_memo(get(d.raw, k, default))
 Base.getindex(d::_MemoValues, k) = _unwrap_memo(d.raw[k])
 Base.setindex!(d::_MemoValues, v, k) = (d.raw[k] = v)
-Base.delete!(d::_MemoValues, k) = (delete!(d.raw, k); d)
-Base.empty!(d::_MemoValues) = (empty!(d.raw); d)
-Base.pop!(d::_MemoValues, k) = _unwrap_memo(pop!(d.raw, k))
-Base.pop!(d::_MemoValues, k, default) = _unwrap_memo(pop!(d.raw, k, default))
+Base.delete!(d::_MemoValues, k) = (_forget_scope_slot!(d, k); delete!(d.raw, k); d)
+Base.empty!(d::_MemoValues) = (_forget_scope_slots!(d); empty!(d.raw); d)
+Base.pop!(d::_MemoValues, k) = (_forget_scope_slot!(d, k); _unwrap_memo(pop!(d.raw, k)))
+Base.pop!(d::_MemoValues, k, default) = (_forget_scope_slot!(d, k); _unwrap_memo(pop!(d.raw, k, default)))
 function Base.iterate(d::_MemoValues{K,V}, state...) where {K,V}
     entry = iterate(d.raw, state...)
     entry === nothing && return nothing
@@ -298,7 +313,7 @@ function _register_publication!(c, key, latch, f, v, native_bytes)
         claimed = lock(_SCOPE_LOCK) do
             entry = _scope_entry(c, key)
             entry === nothing && return false
-            entry.memo = m
+            entry.storage.value.memo = m
             true
         end
         claimed && return

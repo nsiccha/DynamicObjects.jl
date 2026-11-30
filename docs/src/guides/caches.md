@@ -148,6 +148,12 @@ ordinary reader keeps the value it reads, and overlapping scopes release
 shared work after their last claim ends. A caller-side hit on a queued fit
 also keeps the same fit available to a worker-side plot.
 
+The scope does not keep otherwise unreachable objects alive. Dropping a
+temporary object lets Julia collect its inputs and cached results during the
+report, including inside queued jobs. Results on objects that remain reachable
+keep their scope protection under memory pressure; a scope is not a hard bound
+on the memory a report still uses.
+
 ```@example caches
 report = with_compute_scope() do
     (; normal=transform.scaled(1.0), double=transform.scaled(2.0))

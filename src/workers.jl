@@ -505,7 +505,7 @@ function _release_worker_results!(requests)
             scope = pop!(_WORKER_RESULT_PINS, id, nothing)
             if adopt && scope !== nothing
                 # A replacement may already have retired this generation.
-                for entry in collect(get(scope.entries, 0, ()))
+                for entry in collect(values(get(scope.entries, 0, (;))))
                     _claim_scope_entry!(entry, nothing)
                 end
             end
