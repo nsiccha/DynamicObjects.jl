@@ -1723,10 +1723,14 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
         v = get(c.cache, key, _missing_sentinel)
         v !== _missing_sentinel && (_on_hit!(c, key); return (:value, v))
         if haskey(c.errors, key)
-            if retry_failed
+            err = c.errors[key]
+            # A computation lost to its worker or executor (`ComputeAbandoned`, also as the
+            # root cause of a dependent's failure) says nothing about the key: whoever was
+            # waiting has seen it, and every later access computes afresh.
+            if retry_failed || _abandoned(err)
                 delete!(c.errors, key)          # clear the old failure and recompute below
             else
-                return (:error, c.errors[key])  # surface the recorded failure
+                return (:error, err)            # surface the recorded failure
             end
         end
         cnd = get(c.computing, key, nothing)
@@ -1809,8 +1813,14 @@ _resolver(f, c, key, fetch, substatus, retry_failed) =
 Recorded as a key's failure when an executor `abandon!`s a queued compute instead of
 running it, or when the worker process running it (see
 `configure_queue!`) exited or was restarted
-(`started` is then `true`). Waiters and pollers see it like any other failure; with the
-default `retry_failed=true` the next access starts a fresh compute.
+(`started` is then `true`). The reads already waiting for that computation (a blocking
+call, a `fetch` of a [`Pending`](@ref) handle) get it like any other failure. It is not
+kept for later reads: the next access of the key starts a fresh compute, whatever its
+`retry_failed`. That includes `@fetch!` reads, `@progress` sibling reads, `fetchindex!` and
+polls through `fetchindex`, which replay other recorded failures. The same holds for a
+memo whose computation failed only because it read the abandoned one (its failure's
+[`unwrap_error`](@ref) is the `ComputeAbandoned`): it computes afresh too, and so reaches
+the abandoned key again.
 
 A worker process's end is named at the end of `reason`: `killed by signal 9 (SIGKILL)` (a
 `kill -9`, or a system memory killer), another signal such as `SIGSEGV` or `SIGABRT` for a
@@ -1827,6 +1837,10 @@ struct ComputeAbandoned <: Exception
 end
 ComputeAbandoned(reason, started) = ComputeAbandoned(reason, started, "")
 ComputeAbandoned(reason::AbstractString) = ComputeAbandoned(String(reason), false)
+
+# Is a recorded failure an abandoned computation, directly or as what a dependent failed on?
+_abandoned(err) = unwrap_error(err) isa ComputeAbandoned
+
 function Base.showerror(io::IO, e::ComputeAbandoned)
     print(io, e.started ? "ComputeAbandoned: the compute was abandoned while it ran: " :
                           "ComputeAbandoned: the queued compute was abandoned before it started: ", e.reason)
@@ -2619,6 +2633,11 @@ Request an indexed property without blocking. The callback receives
 `(result, status)`: `result` is a [`Pending`](@ref) handle while work is in flight,
 or the completed value; `status` is its progress node or `nothing`.
 Calling `fetch` on the handle blocks and rethrows a computation failure.
+
+A failure recorded by an earlier computation is thrown again by default
+(`retry_failed=false`), so repeated polls do not restart failing work;
+`retry_failed=true` computes it afresh. A [`ComputeAbandoned`](@ref), and a
+failure caused by one, is never thrown again: the next request computes afresh.
 
 `force=true` first calls [`invalidate!`](@ref) for the requested entry, removing
 its memory and disk value. See that function for in-flight behavior.

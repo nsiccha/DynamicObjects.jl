@@ -35,6 +35,10 @@ _ctx_helper(app, i) = (app.ctx, i)
         n
     end
     outer(n::Int) = (_ran!((:outer, n)); item(n) + 1)
+    # A sibling read in an `@progress` body, and an `@fetch!` read of that: both are
+    # `fetchindex!` reads, which replay an ordinary recorded failure.
+    @progress chained(n::Int) = item(n) * 2
+    fetched(n::Int) = @fetch!(__status__, chained(n)) + 1
     opaque_item(i::Int) = (_ran!((:opaque, i)); _helper(__self__, i))
     ctx_item(i::Int) = (_ran!((:ctx, i)); _ctx_helper(__self__, i))
 end
@@ -243,6 +247,61 @@ err = fetch(failing)
 @test err isa Exception
 @test contains(sprint(showerror, err), "boom 1")
 @test any(e -> e.state === :failed, entries(o.boom))
+EXECUTOR[] = nothing
+end
+
+# snag `a-computeabandon-16f14f1d`: an abandoned computation was kept as the key's failure
+# and replayed to every later `@fetch!` / `@progress` / `fetchindex!` read and poll, and to
+# the memos that had failed on it, so the work stayed failed until the process restarted.
+@testitem "an abandoned computation is not replayed to later reads, polls or the memos that failed on it" setup=[DeclaredExecutorFixtures] begin
+using DynamicObjects
+import DynamicObjects: run!, abandon!
+import DynamicObjects.Treebars
+
+reset_runs!()
+r = Recorder(); EXECUTOR[] = r
+o = DXApp()
+caught(f) = Threads.@spawn try f() catch err; err end
+reader() = Treebars.initialize_progress!(:state; description="reader")
+next!() = timedwait(() -> queued(r) == 1, 5.0; pollint=0.01) === :ok
+
+# The read waiting when its computation is abandoned gets the error, through every memo
+# on the way: `fetched` reads `chained` with `@fetch!`, `chained` reads `item` in its
+# `@progress` body.
+waiting = caught(() -> o.fetched(5))
+@test next!()
+abandon!(take_one!(r), "the worker process (pid 0) exited while computing it")
+err = fetch(waiting)
+@test unwrap_error(err) isa ComputeAbandoned
+@test isempty(runs())
+
+# A poll of the dependent starts afresh instead of replaying it, and so does each
+# `fetchindex!` read down the chain it reaches. A poll's handle is a reader in flight.
+p = fetchindex((rv, s) -> rv, o.fetched, 5)
+@test p isa Pending
+@test next!()
+abandon!(take_one!(r), "abandoned again")
+@test contains(sprint(showerror, unwrap_error(fetch(caught(() -> fetch(p))))), "abandoned again")
+
+# A blocking `@progress`-style read starts afresh too; a plain call of the dependent then
+# reads the value through its own `@fetch!` read.
+blocking = caught(() -> fetchindex!(reader(), o.chained, 5))
+@test next!()
+run!(take_one!(r))
+@test fetch(blocking) == 100
+@test o.fetched(5) == 101
+@test fetchindex((rv, s) -> rv, o.fetched, 5) == 101
+@test runs() == [(:item, 5)]
+
+# An ordinary failure is still replayed to these reads: it is not computed again.
+failing = caught(() -> fetchindex!(reader(), o.boom, 2))
+@test next!()
+run!(take_one!(r))
+@test contains(sprint(showerror, fetch(failing)), "boom 2")
+@test contains(sprint(showerror, fetch(caught(() -> fetchindex!(reader(), o.boom, 2)))), "boom 2")
+@test contains(sprint(showerror, fetch(caught(() -> fetchindex((rv, s) -> rv, o.boom, 2)))), "boom 2")
+@test count(==((:boom, 2)), runs()) == 1
+@test queued(r) == 0
 EXECUTOR[] = nothing
 end
 

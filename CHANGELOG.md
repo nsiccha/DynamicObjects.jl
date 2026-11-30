@@ -14,6 +14,21 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.50
+
+- A `ComputeAbandoned` is no longer kept as a key's failure. The reads already
+  waiting for the computation when its worker process died, was restarted or
+  its executor abandoned it still get the error. The next access starts a
+  fresh compute, whatever its `retry_failed`. Before, `@fetch!` reads, sibling
+  reads in an `@progress` body, `fetchindex!` and polls through `fetchindex`
+  replayed the dead worker's error until `force=true`, `invalidate!`, the
+  object was dropped or the process restarted. A plain call of a property
+  that read the abandoned one through such a read failed again too. The same
+  now holds for a memo whose failure was caused by an abandoned read (its
+  `unwrap_error` is the `ComputeAbandoned`), so a whole chain of memos
+  recovers from one read. Other recorded failures are replayed as before.
+- `fetchindex` documents its `retry_failed` default.
+
 ## 0.5.49
 
 - A release batch counts only the results it releases. The cache entries of

@@ -186,7 +186,9 @@ arrives during preload, it waits for initialization.
 
 With `worker_start=:now`, the queue starts a replacement after an unexpected
 exit and loads its `worker_preload` packages even while idle. Work already
-running in the lost process receives `ComputeAbandoned`. Other workers keep
+running in the lost process receives `ComputeAbandoned`. That failure is not
+kept: the next read or poll of the property, or of anything that failed
+because it read it, computes again. Other workers keep
 their PIDs and their work. A surplus worker stopped by its idle timeout starts
 again on demand. With the default `:lazy` setting, a request assigned to the
 vacant slot starts its replacement.
