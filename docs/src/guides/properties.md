@@ -130,8 +130,13 @@ ordinary functions outside the struct.
 ## Replacement inputs
 
 `remake` creates an object with changed fields or default overrides. It carries
-settled values only where the declared dependencies permit reuse. Do not change
-an input vector in place and expect derived properties to update automatically.
+settled values only where the declared dependencies permit reuse: a property
+that reads none of the changed names keeps its value. A file, a global or the
+clock read inside a body is not such a dependency, so a property must be a pure
+function of what it reads from the object; read files that change through
+`TrackedFile` and `sync!`. Indexed properties and inline children are never
+carried. Do not change an input vector in place and expect derived properties
+to update automatically.
 
 ```@example properties
 replacement = remake(samples; values = [10.0, 20.0])

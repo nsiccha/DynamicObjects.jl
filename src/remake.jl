@@ -62,9 +62,18 @@ end
     remake(object; changes...)
 
 Construct a new object of the same type with replaced fields or property
-overrides. Settled scalar values whose declared dependencies are unaffected may
-be carried over. Changed inputs invalidate their transitive dependents.
-In-flight computations and indexed-property caches are not copied.
+overrides. Settled values of non-indexed properties whose dependencies are
+unaffected are carried over without running their bodies again. Each keyword
+passed invalidates its transitive dependents; its name decides, not its value.
+Indexed-property caches (zero-argument call forms included), inline `@struct`
+children and in-flight computations are not copied.
+
+A dependency is a sibling property or field the body reads by name. A file, a
+global or the clock read inside a body is not one, so a property that reads
+such state keeps its old value: properties must be pure functions of what they
+read from the object. Read changing files through [`TrackedFile`](@ref) and
+[`sync!`](@ref), or call [`clear_mem_caches!`](@ref) on the result to compute
+every derived value again.
 
 Constructor overrides remain inputs unless replaced. A scalar `@state` value
 is carried unless a fixed field its initializer reads changed. An opaque
