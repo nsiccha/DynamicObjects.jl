@@ -115,10 +115,26 @@ end
 _check_max_running(n) =
     n >= 0 || throw(ArgumentError("max_running must be non-negative, got $(n)"))
 
-# One admitted item's claim on a slot of `queue`.
+# One admitted item's claim on a slot of `queue`. `waited_since`: when the item was enqueued,
+# if it had to wait for this slot, until that wait is reported to wait observers; else 0.
 mutable struct _QueueSlot
     const queue::JobQueue
     @atomic held::Bool
+    @atomic waited_since::UInt64
+end
+_QueueSlot(queue::JobQueue, held::Bool) = _QueueSlot(queue, held, UInt64(0))
+
+# Report the wait of the queued computation holding `slot` for it, once, as `:queue`; the
+# caller runs in that computation's requester scope (`_RequesterRun`).
+_report_queue_wait(_) = nothing
+function _report_queue_wait(slot::_QueueSlot)
+    _WAITS_OBSERVED[] || return nothing
+    (@atomic :monotonic slot.waited_since) == 0 && return nothing
+    since = @atomicswap slot.waited_since = UInt64(0)
+    since == 0 && return nothing
+    elapsed = time_ns() - since
+    ended = time()
+    _observe_wait!(:queue, ended - elapsed / 1e9, ended)
 end
 
 # The slot of the queued computation the current task works for — set where an admitted
@@ -360,7 +376,7 @@ function enqueue!(q::JobQueue, work; property::Union{Nothing,Symbol}=nothing, ta
             _note_position!(item, length(q.waiting))
             _Admitted[]
         else
-            _admit!(q)
+            _admit!(q, item)
         end
     end
     foreach(_start_admitted, admitted)
@@ -508,11 +524,13 @@ const _Admitted = Tuple{QueuedItem,Union{Nothing,_QueueSlot},JobQueue}
 
 # Admit waiting items, oldest first, while slots are free — every one while the queue is
 # off. The caller holds `q.lock` and starts what this returns once it has let go of it.
-function _admit!(q::JobQueue)
+# `arriving`: the item whose own `enqueue!` admits it, so it did not wait for its slot.
+function _admit!(q::JobQueue, arriving=nothing)
     admitted = _Admitted[]
     while !isempty(q.waiting) && (q.max_running == 0 || q.running < q.max_running)
         item = popfirst!(q.waiting)
-        slot = q.max_running == 0 ? nothing : _QueueSlot(q, true)
+        slot = q.max_running == 0 ? nothing :
+            _QueueSlot(q, true, item === arriving ? UInt64(0) : item.enqueued_ns)
         slot === nothing || (q.running += 1)
         push!(admitted, (item, slot, q))
     end
