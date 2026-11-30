@@ -4355,8 +4355,22 @@ _is_property_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 && x.args[2] 
 _is_assignment_head(head) = head isa Symbol && head !== :kw && endswith(String(head), "=")
 
 # A progress-family marker on a declaration owns its body; the implied rewrite stands down.
-_is_progress_marked(macros) = any(m -> m in macros,
-    (Symbol("@progress"), Symbol("@PROGRESS"), Symbol("@fetch!"), Symbol("@dynamic_progress")))
+const _PROGRESS_MARKERS =
+    (Symbol("@progress"), Symbol("@PROGRESS"), Symbol("@fetch!"), Symbol("@dynamic_progress"))
+_is_progress_marked(macros) = any(m -> m in macros, _PROGRESS_MARKERS)
+
+# DO's own declaration markers that act on a right-hand side: each changes how a
+# property's BODY is computed, cached, queued or stored, so on a declaration
+# without one it would be silently inert, and `@dynamicstruct` refuses it by name.
+# Deliberately not a list of allowed markers: a marker DO does not own belongs to
+# a downstream consumer (`@include`, `@get`, …) and stays captured in `meta(T)`
+# for it, rhs or not. `@versioned` is DO's own but means something on a fixed
+# field (a cache-version dimension), so it is absent here.
+const _RHS_ACTING_MARKERS = Set{Symbol}((
+    _PROGRESS_MARKERS...,
+    Symbol("@cached"), Symbol("@mmap"), Symbol("@fresh"), Symbol("@queued"),
+    Symbol("@state"), Symbol("@struct"), Symbol("@options"),
+))
 
 # The unmarked body inside `Treebars.@progress_scope __status__ …` (decision `0r44qxt`): it
 # binds `__progress__` to the body's node for the rewritten reads and runs inline

@@ -74,6 +74,25 @@ solely by their concrete type. Leave mutable arguments unchanged after passing
 them to a property. See [Cache lifetime](caches.md) for fresh access and
 invalidation.
 
+A call without `=` declares a constructor field that takes a function. Its
+arguments are recorded for reflection, bodies call it by name, and its results
+are not cached.
+
+```@example properties
+@dynamicstruct struct Scaled
+    factor = 2
+    transform(value)
+    scaled = transform(factor)
+end
+
+scaled = Scaled(value -> 10 * value)
+__docs_output__ = begin # hide
+(scaled = scaled.scaled, signature = property_signature(Scaled, :transform))
+end # hide
+show(stdout, MIME"text/plain"(), __docs_output__) # hide
+println() # hide
+```
+
 ## Nested objects
 
 Use an inline `@struct` to put related operations under a named child. The child

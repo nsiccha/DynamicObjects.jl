@@ -9,7 +9,8 @@ dependson set from `meta(T)`. Returns:
 - otherwise a NamedTuple with:
   - `rhs_string::String` — the lnn-stripped expression as a string, or
     `"(no rhs — forwarded/typed property)"` if `info.rhs === nothing`.
-  - `signature::String` — `"name"` or `"name(arg, …)"`.
+  - `signature::String` — `"name"`, or for a call-form property the
+    declared call as Julia prints it, `"name(arg, …; kw = default, …)"`.
   - `macros::String` — `"@cached "` etc. (trailing space if non-empty).
   - `dependson::Vector{Symbol}` — sorted dependency names.
 
@@ -28,10 +29,14 @@ function property_source_info(T::Type, prop::Symbol)
                                   dependson=Symbol[])
     rhs_string = info.rhs === nothing ? "(no rhs — forwarded/typed property)" :
                  string(Base.remove_linenums!(deepcopy(info.rhs)))
-    signature = isempty(info.indices) ? string(info.lhs) :
-                string(info.lhs, "(", join(info.indices, ", "), ")")
+    # Julia's own printer renders the captured argument list, keyword block
+    # included (`lookup(key::Symbol; fallback::Int = 0)`); joining the raw
+    # `indices` printed the `:parameters` Expr instead.
+    signature = info.indexed ? string(Expr(:call, info.lhs, info.indices...)) : string(info.lhs)
     macros = isempty(info.macros) ? "" : join(string.(info.macros), " ") * " "
-    dependson = isempty(info.dependson) ? Symbol[] : sort!(collect(info.dependson))
+    # A declaration without an rhs (every fixed field) keeps `dependson =
+    # nothing`: there was no body to walk, which reads as "depends on nothing".
+    dependson = isnothing(info.dependson) ? Symbol[] : sort!(collect(info.dependson))
     (; rhs_string, signature, macros, dependson)
 end
 
