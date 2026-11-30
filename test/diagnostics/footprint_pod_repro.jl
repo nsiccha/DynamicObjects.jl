@@ -14,6 +14,9 @@ const DO = DynamicObjects
 const GiB = 1024^3
 footprint() = something(DO._process_memory_bytes(), 0)
 gib(x) = round(x / GiB; digits=2)
+# macOS returns freed memory seconds after a collection (todo 13yh0pi): wait
+# as long before a settled reading, whichever DynamicObjects runs.
+const SETTLE_S = Sys.isapple() ? 10.0 : 0.0
 
 # 64 KiB .. 8 MiB, log-uniform and deterministic per index
 item_bytes(i) = round(Int, 64 * 1024 * exp(log(128) * ((hash(i) % 10007) / 10007)))
@@ -54,7 +57,7 @@ function trigger(n)
         sleep(0.02)
     end
     budget = DO._PROCESS_BUDGET[]
-    println("budget\t$(gib(budget))\ttarget\t$(gib(budget - budget ÷ 5))\theap_hint\t$(DO._HEAP_HINT[])\tN\t$n\tresult_gib\t$(gib(sum(item_bytes, 1:n)))\tsettle_s\t$(DO._footprint_settle_ns() / 1e9)")
+    println("budget\t$(gib(budget))\ttarget\t$(gib(budget - budget ÷ 5))\theap_hint\t$(DO._HEAP_HINT[])\tN\t$n\tresult_gib\t$(gib(sum(item_bytes, 1:n)))\tsettle_s\t$SETTLE_S")
     for pass in ("new", "again")
         peak[] = footprint()
         runs0 = RUNS[]
@@ -62,7 +65,7 @@ function trigger(n)
         full0 = Base.gc_num().full_sweep
         t = @elapsed read_all!(store, n)
         s1 = memo_retention_stats()
-        sleep(DO._footprint_settle_ns() / 1e9)
+        sleep(SETTLE_S)
         println(join(["pass=$pass", "seconds=$(round(t; digits=2))", "body_runs=$(RUNS[] - runs0)",
                       "released=$(s1.memory + s1.disk - s0.memory - s0.disk)",
                       "full_sweeps=$(Base.gc_num().full_sweep - full0)",
@@ -74,7 +77,7 @@ function trigger(n)
     wait(sampler)
     GC.gc(true)
     DO._return_free_memory!()
-    sleep(DO._footprint_settle_ns() / 1e9)
+    sleep(SETTLE_S)
     println("final\tafter_gc=$(gib(footprint()))\tcached_entries=$(count(_ -> true, mem_cache_entries(store)))")
 end
 
