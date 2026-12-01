@@ -1699,7 +1699,19 @@ Base.get!(f::Function, c::AbstractThreadsafeDict, key; fetch=Base.fetch, substat
     _get_or_start!(f, c, key, fetch, substatus, retry_failed, trace_t0, link)
 end
 
+# A blocking read whose in-flight computation was retracted (an invalidation) re-resolves:
+# it joins a computation started since, or starts one. That is a loop here, not a
+# recursion, so however often it is retracted the stack does not grow.
 function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, retry_failed, trace_t0, link)
+    while true
+        v = _get_or_start_once!(f, c, key, fetch, substatus, retry_failed, trace_t0, link)
+        v === _missing_sentinel || return v
+        trace_t0 = _trace_clock()   # the re-resolve is a read of its own
+    end
+end
+
+# One resolution of `get!`; `_missing_sentinel` when a blocking wait found its latch retracted.
+function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatus, retry_failed, trace_t0, link)
     # Fast path: a ready value returns immediately, no substatus cost. (`_missing_sentinel`
     # distinguishes "absent" from a legitimately-cached `nothing`.)
     t0 = trace_t0
@@ -1745,7 +1757,10 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
         _scope_new_generation!(c, key, f)
         c.computing[key] = cnd
         !isnothing(s) && (c.status[key] = s)
-        return sync && executor === nothing ? (:inline, cnd) : (:start, cnd)
+        sync && executor === nothing && return (:inline, cnd)
+        # A blocking caller that starts it through an executor gets its outcome (`_await_own!`).
+        sync && (cnd.own = _missing_sentinel)
+        return (:start, cnd)
     end
     kind = action[1]
     if kind === :value
@@ -1765,7 +1780,7 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
         # We built `s` but aren't the computer; finalize it (the winner owns the status).
         !isnothing(s) && _finalize_substatus!(s)
         return _linked(link, link === nothing ? nothing : _status_of(c, key)) do
-            _await_cache_value!(c, key, action[2]::_MemoLatch, f; fetch, substatus, retry_failed, link)
+            _await_cache_value!(c, key, action[2]::_MemoLatch, f; fetch)
         end
     end
     if kind === :pending
@@ -1788,10 +1803,10 @@ function _get_or_start!(@nospecialize(f::Function), c, key, fetch, substatus, re
     # instead.
     cnd = action[2]::_MemoLatch
     _start_compute(executor, DeferredCompute(c, key, cnd, f, s))
-    # A blocking caller waits for the compute it started, as for one already in flight, but
-    # that wait is the computation's own time, not a wait for another read's (`joined`).
+    # A blocking caller waits for the compute it started and gets its outcome, as an inline
+    # caller does, even when an invalidation retracted it meanwhile (`_await_own!`).
     sync && return _linked(link, s) do
-        _await_cache_value!(c, key, cnd, f; fetch, substatus, retry_failed, link, joined=false)
+        _await_own!(c, key, cnd, f, executor)
     end
     p = Pending(c, key, nothing, executor, _resolver(f, c, key, fetch, substatus, retry_failed), cnd)
     # An executor may have run the compute synchronously: hand back the value.
@@ -1967,6 +1982,7 @@ function abandon!(d::DeferredCompute, reason::AbstractString="abandoned")
             delete!(c.computing, d.key)
             c.errors[d.key] = err
         end
+        _own_outcome!(d.latch, (:error, err))   # the blocking caller that started it gets it
         notify(d.latch)
     end
     true
@@ -2238,7 +2254,9 @@ recomputing, also reachable as `@clear_cache! obj.prop(indices...)`.
 
 In-flight semantics (there is no cancellation — DynamicObjects retains no
 compute handle): invalidating while a compute runs does not stop it, and its
-caller gets its value. But the value may derive from what was invalidated, so
+caller gets its value: the read that started it, whether it ran inline or
+through an executor such as a `@queued` property's job queue (a poll's
+`Pending` excepted). But the value may derive from what was invalidated, so
 the compute stores nothing — no memory value, no `@cached`/`@mmap` entry, no
 automatic entry. Blocking waiters and a [`Pending`](@ref) handle taken before
 re-resolve: they wait for a compute started since, or start one. They do so at

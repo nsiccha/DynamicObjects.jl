@@ -6,7 +6,13 @@ mutable struct _MemoLatch
     disk_path::Union{Nothing,String}
     stamp::Union{Nothing,Tuple{UInt,UInt,Int64,Float64,Float64}}
     mapped::Bool
-    _MemoLatch(lk) = new(Threads.Condition(lk), _missing_sentinel, nothing, nothing, false)
+    # The computation's outcome for the blocking caller that started it through an
+    # executor (`_get_or_start!`), as an inline caller gets its own from the call:
+    # `nothing` while no such caller waits, `_missing_sentinel` until the computation
+    # ends, then `(:value, v)` or `(:error, e)`, also when an invalidation retracted
+    # the latch and nothing was published. Written and read under the cache lock.
+    own::Any
+    _MemoLatch(lk) = new(Threads.Condition(lk), _missing_sentinel, nothing, nothing, false, nothing)
 end
 Base.wait(l::_MemoLatch) = wait(l.condition)
 Base.notify(l::_MemoLatch) = notify(l.condition)

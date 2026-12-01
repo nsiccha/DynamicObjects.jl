@@ -14,6 +14,23 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.51
+
+- The read that starts a computation through an executor (a `@queued`
+  property, a declared `property_executor`, a blocking call with
+  `Deferred`) gets that computation's value or failure, as an inline read
+  does, also when an invalidation retracted the computation while it ran.
+  The value is then not stored, and the next read computes afresh. Before,
+  that read re-resolved like any read waiting for the computation and
+  started it again. A `@queued` body that invalidates its own input (a data
+  refresh ending in `notify_change!` + `sync!(__self__)`, or
+  `clear_cache!`) therefore re-ran without bound, one nested retry per run,
+  until `StackOverflowError`. Read through `fetchindex!`, a `@queued @fresh`
+  body did the same. Reads that joined the computation (blocking calls,
+  `fetch` of a `Pending`) still re-resolve at the invalidation.
+- A blocking read whose in-flight computation was retracted re-resolves in a
+  loop, not by recursion, so repeated invalidations never grow its stack.
+
 ## 0.5.50
 
 - A `ComputeAbandoned` is no longer kept as a key's failure. The reads already
