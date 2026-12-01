@@ -336,10 +336,11 @@ import DynamicObjects.Treebars
 # task; it must still get that computation's value, not start it again (snag
 # `queued-memo-whos-bcf3121d`: every pass re-ran the body and nested one more retry).
 reader() = Treebars.initialize_progress!(:state; description="reader")
+fetched(o, name, x) = (progress = reader();
+                       name === :refresh ? @fetch!(progress, o.refresh(x)) : @fetch!(progress, o.refresh_fresh(x)))
 reads = (("plain call", (o, name, x) -> getproperty(o, name)(x)),
          ("fetchindex!", (o, name, x) -> fetchindex!(reader(), getproperty(o, name), x)),
-         ("@fetch!", (o, name, x) -> name === :refresh ? @fetch!(reader(), o.refresh(x)) :
-                                                         @fetch!(reader(), o.refresh_fresh(x))))
+         ("@fetch!", fetched))
 try
     for max_running in (0, 1), name in (:refresh, :refresh_fresh), (label, access) in reads, seed in (true, false)
         DynamicObjects.configure_queue!(; max_running)
