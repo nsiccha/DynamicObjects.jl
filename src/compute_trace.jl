@@ -461,6 +461,8 @@ end
 # retracts the latch of a compute in flight and wakes its waiters (`_retract!`), which find
 # the latch gone and re-resolve against the current state. Such a compute may have read what
 # was invalidated, so it publishes nothing: its value (or failure) goes to its own caller only.
+# That caller is the inline one this returns to, or the blocking caller that started it through
+# an executor and waits for `cnd.own` (`_await_own!`).
 function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f, s)
     local v, native_bytes
     _start_substatus!(s)
@@ -476,6 +478,7 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
                 delete!(c.computing, key)
                 c.errors[key] = e
             end
+            _own_outcome!(cnd, (:error, e))
             notify(cnd)
         end
         _failed!(f)
@@ -486,6 +489,7 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
     !isnothing(s) && _finish_compute_status!(f, s)
     stored, published = lock(c.lock) do
         if get(c.computing, key, nothing) !== cnd
+            _own_outcome!(cnd, (:value, v))   # its caller gets it, unstored
             notify(cnd)                # retracted mid-flight (its waiters already woke then)
             return (v, false)
         end
@@ -500,6 +504,7 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
             _on_hit!(c, key)          # defensive: someone published first
         end
         delete!(c.computing, key)
+        _own_outcome!(cnd, (:value, existing))
         notify(cnd)                    # leave c.status[key] finalized — getstatus / the "(cached)" note rely on it
         (existing, published)
     end
@@ -509,17 +514,17 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
     stored
 end
 
-# Blocking waiter: block on `cnd` until the value lands (return it) or the compute fails
-# (rethrow the recorded exception). If the computer vanished with neither (evicted mid
-# flight), recompute from scratch OUTSIDE the lock. With an executor the blocking part
-# runs inside `await_deferred`. `joined`: the computation was started by another read, so a
-# wait for it is reported to wait observers; a caller waiting for the computation it started
-# through an executor passes `false`.
-function _await_cache_value!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f; fetch=Base.fetch, substatus=nothing, retry_failed=true, link=nothing, joined::Bool=true)
+# Blocking waiter on a computation another read started: block on `cnd` until the value
+# lands (return it) or the compute fails (rethrow the recorded exception). If the latch was
+# retracted with neither (an invalidation, or evicted mid flight), return `_missing_sentinel`:
+# the caller re-resolves, OUTSIDE the lock, in its own loop (`_get_or_start!`), so repeated
+# retractions never deepen the stack. With an executor the blocking part runs inside
+# `await_deferred`. The wait is reported to wait observers.
+function _await_cache_value!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f; fetch=Base.fetch)
     t0 = _trace_clock()
     outcome = _latch_outcome(c, key, cnd, false)
     if outcome[1] === :pending
-        waited = joined ? _wait_clock() : 0.0
+        waited = _wait_clock()
         try
             outcome = _blocking(_selector_executor(fetch)) do
                 _latch_outcome(c, key, cnd, true)
@@ -531,7 +536,45 @@ function _await_cache_value!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f;
     t0 == 0 || _trace_read!(f, Val(:wait), t0)
     outcome[1] === :value && return outcome[2]
     outcome[1] === :error && throw(outcome[2])
-    return get!(f, c, key; fetch, substatus, retry_failed, link)   # :gone → recompute
+    return _missing_sentinel   # :gone → re-resolve
+end
+
+# Hand `cnd`'s outcome to the blocking caller that started its computation through an
+# executor, if one waits (`_MemoLatch.own`). Called under the cache lock, before `notify`.
+_own_outcome!(cnd::_MemoLatch, outcome) = (cnd.own === nothing || (cnd.own = outcome); nothing)
+
+# Take `cnd`'s own outcome if it has one (under the cache lock); `_missing_sentinel` until then.
+function _take_own!(cnd::_MemoLatch)
+    outcome = cnd.own
+    outcome === _missing_sentinel || (cnd.own = nothing)   # don't keep the value alive
+    outcome
+end
+
+# A blocking caller waiting for the computation it started through `executor`. It gets that
+# computation's own value or failure, as an inline caller does, also when an invalidation
+# retracted the computation meanwhile: the value is then returned but not stored, and the next
+# read computes afresh. So a body that invalidates its own inputs runs once for its caller,
+# whether it ran inline or in a queue. Reads that joined the computation instead re-resolve at
+# the invalidation (`_await_cache_value!`). The blocking part runs inside `await_deferred`,
+# skipped when the computation already ended. This wait is the computation's own time, not a
+# wait for another read's, so wait observers do not see it.
+function _await_own!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f, executor)
+    t0 = _trace_clock()
+    outcome = lock(() -> _take_own!(cnd), c.lock)
+    if outcome === _missing_sentinel
+        outcome = _blocking(executor) do
+            lock(c.lock) do
+                while true
+                    taken = _take_own!(cnd)
+                    taken === _missing_sentinel || return taken
+                    wait(cnd)
+                end
+            end
+        end
+    end
+    t0 == 0 || _trace_read!(f, Val(:wait), t0)
+    outcome[1] === :error && throw(outcome[2])
+    outcome[2]
 end
 
 # The progress node of `key`'s computation, registered when it started.

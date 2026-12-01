@@ -7,7 +7,7 @@ using TestItemRunner
 # a test decides which in-flight computation finishes when.
 @testmodule InflightInvalidationFixtures begin
 using DynamicObjects
-export Book, DiskBook, GovernedBook, StateBook, GOVERNED_BASE, gate_open!, reset_gates!, next_read, waiting
+export Book, DiskBook, GovernedBook, StateBook, QueuedBook, RUNS, GOVERNED_BASE, gate_open!, reset_gates!, next_read, waiting
 
 const GATES = Dict{String,Channel{Nothing}}()
 const GATES_LOCK = ReentrantLock()
@@ -64,6 +64,28 @@ end
     path::String
     # Per-instance state: its initializer reads only a fixed field.
     @state log = (gated_read(path); String[])
+end
+
+# Computations started through an executor (`@queued`, the job queue). `refresh` rewrites the
+# file its body read and invalidates what read it, itself included, as a data refresh does:
+# its caller gets its value, unstored. A regression re-runs it; `RUNS` counts the runs and a
+# run past `RUN_CAP` throws, so the test fails instead of overflowing the stack.
+const RUNS = Threads.Atomic{Int}(0)
+const RUN_CAP = 20
+counted_run!() = Threads.atomic_add!(RUNS, 1) + 1 > RUN_CAP && error("the body ran more than $RUN_CAP times")
+refreshed!(path, source, o, x) = begin
+    write(path, string("after ", x, " #", RUNS[]))
+    notify_change!(source)
+    sync!(o)
+    x
+end
+@dynamicstruct struct QueuedBook
+    path::String
+    source = TrackedFile(path; read = p -> read(p, String))
+    dep = read(source)
+    @queued refresh(x::Int) = (counted_run!(); dep; refreshed!(path, source, __self__, x))
+    @queued @fresh refresh_fresh(x::Int) = (counted_run!(); dep; refreshed!(path, source, __self__, x))
+    @queued chapter(i) = gated_read(path) * string(i)
 end
 
 const GOVERNED_BASE = Ref("")
@@ -304,4 +326,66 @@ for content in ("a", "b", "c")
     @test book.chapter(1) == content * "1"
     @test next_read(0.5) === nothing
 end
+end
+
+@testitem "a queued body that invalidates its own input runs once for its caller" setup=[InflightInvalidationFixtures] begin
+using DynamicObjects
+import DynamicObjects.Treebars
+# do-use §6 "The invalidating computation itself": its value is returned but not stored, and
+# the next read recomputes it. A caller of a `@queued` computation waits for it on another
+# task; it must still get that computation's value, not start it again (snag
+# `queued-memo-whos-bcf3121d`: every pass re-ran the body and nested one more retry).
+reader() = Treebars.initialize_progress!(:state; description="reader")
+fetched(o, name, x) = (progress = reader();
+                       name === :refresh ? @fetch!(progress, o.refresh(x)) : @fetch!(progress, o.refresh_fresh(x)))
+reads = (("plain call", (o, name, x) -> getproperty(o, name)(x)),
+         ("fetchindex!", (o, name, x) -> fetchindex!(reader(), getproperty(o, name), x)),
+         ("@fetch!", fetched))
+try
+    for max_running in (0, 1), name in (:refresh, :refresh_fresh), (label, access) in reads, seed in (true, false)
+        DynamicObjects.configure_queue!(; max_running)
+        path = tempname(); write(path, "before")
+        book = QueuedBook(path)
+        seed && @test book.dep == "before"
+        RUNS[] = 0
+        @test access(book, name, 7) == 7
+        @test RUNS[] == 1
+        @test book.dep == read(path, String)          # what read the file was dropped
+        @test materialization_state(book, name, 7) != :ready   # the value was not stored
+        @test access(book, name, 7) == 7              # so the next read runs the body again
+        @test RUNS[] == 2
+    end
+finally
+    DynamicObjects.configure_queue!(; max_running=0)
+end
+end
+
+@testitem "the caller that queued a computation gets its value across an invalidation" setup=[InflightInvalidationFixtures] begin
+using DynamicObjects
+# As for an inline computation, the read that started a `@queued` computation gets that
+# computation's value, although an invalidation retracted it meanwhile. Reads that joined it
+# (a blocking caller, the `fetch` of a poll handle) re-resolve at the invalidation instead.
+reset_gates!()
+path = tempname(); write(path, "old")
+book = QueuedBook(path)
+key = DynamicObjects._memo_key((1,), (;))
+computer = Threads.@spawn book.chapter(1)
+@test next_read() == "old"
+waiter = Threads.@spawn book.chapter(1)
+handle = fetchindex((value, status) -> value, book.chapter, 1)
+@test handle isa Pending
+fetched = Threads.@spawn fetch(handle)
+@test timedwait(() -> waiting(book.chapter.cache, key) == 3, 10) === :ok
+write(path, "new")
+invalidate!(book.chapter, 1)
+@test next_read() == "new"                        # the joined reads share one current computation
+gate_open!("new")
+@test timedwait(() -> istaskdone(waiter) && istaskdone(fetched), 10) === :ok
+@test !istaskdone(computer)                       # its caller waits for the retracted one
+@test next_read(0.5) === nothing
+gate_open!("old"); gate_open!("new"); gate_open!("new")
+@test fetch(computer) == "old1"                   # and gets its value
+@test fetch(waiter) == "new1"
+@test fetch(fetched) == "new1"
+@test book.chapter(1) == "new1"                   # the retracted computation never landed
 end
