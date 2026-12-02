@@ -30,12 +30,12 @@ end
 
 disk_files(o) = sort!(filter(f -> endswith(f, ".sjl"), readdir(o.__cache_path__)))
 
-# Today's formula before this fix, kept as the pin for keys that must not move.
+# Legacy formula, retained only as a positive control for the original defect.
 _today_hash(x::Number) = x
 _today_hash(x::Symbol) = x
 _today_hash(x) = DynamicObjects.canonical_hash(x)
-today_segment(name, args...; kwargs...) = DynamicObjects._bound_segment(join(map(_today_hash,
-    length(kwargs) == 0 ? (name, args...) : (name, args..., sort(collect(kwargs); by=first)...)), "_"))
+today_segment(name, args...; kwargs...) = join(map(_today_hash,
+    length(kwargs) == 0 ? (name, args...) : (name, args..., sort(collect(kwargs); by=first)...)), "_")
 
 mutable struct DKMutable
     x::Int
@@ -112,7 +112,7 @@ first_process = DKOwner(1; __cache_base__=base)
 @test first_process.frac(-50.0) == fill(-50.0, 3)
 @test first_process.frac(-50) == fill(-50.0, 3)
 @test dk_calls(:frac) == 1
-@test disk_files(first_process) == ["frac_-50.sjl"]
+@test disk_files(first_process) == [basename(@cache_path first_process.frac(-50))]
 
 # A fresh object on the same cache is the restart: the Int call finds the entry.
 second_process = DKOwner(1; __cache_base__=base)
@@ -122,7 +122,7 @@ second_process = DKOwner(1; __cache_base__=base)
 @test DKOwner(1; __cache_base__=base).frac(-7) == fill(-7.0, 3)
 @test DKOwner(1; __cache_base__=base).frac(-7.0) == fill(-7.0, 3)
 @test dk_calls(:frac) == 2
-@test disk_files(second_process) == ["frac_-50.sjl", "frac_-7.sjl"]
+@test disk_files(second_process) == sort!([basename(@cache_path second_process.frac(-50)), basename(@cache_path second_process.frac(-7))])
 end
 
 @testitem "keywords, containers and strings share one entry too" tags=[:core] setup=[DiskKeyFixtures] begin
@@ -236,41 +236,66 @@ split = [(corpus[i], corpus[j]) for (i, j) in equal_pairs
 @test DO.cache_segment(:f, DKDays(1)) != DO.cache_segment(:f, DKHours(24))
 end
 
-@testitem "a canonical spelling keeps its existing disk key" tags=[:core] setup=[DiskKeyFixtures] begin
+@testitem "numeric representations share persisted entries without losing exact components" tags=[:core] setup=[DiskKeyFixtures] begin
 using DynamicObjects
 const DO = DynamicObjects
 
-# Moving one of these would recompute caches for nothing.
+nan_payload = reinterpret(Float64, 0x7ff8000000000042)
+spellings = (
+    (NaN, -NaN, NaN32, big(NaN), nan_payload),
+    (Complex(1//3, 1//7), Complex(big(1)//3, big(1)//7)),
+)
+for values in spellings, wrap in (identity, x -> [x], x -> (value=x,), x -> Dict(:value=>x))
+    base = mktempdir()
+    dk_reset!()
+    first_value = wrap(first(values))
+    for value in values
+        argument = wrap(value)
+        @test isequal(argument, first_value)
+        @test isequal(DKOwner(1; __cache_base__=base).saved(argument), (first_value, 1))
+    end
+    @test dk_calls(:saved) == 1
+end
+
+# A promoted complex representation could round away an exact component.
+large = big(2)^200 + 1
+exact = Complex{Real}(large, 0.5)
+rounded = Complex{Real}(large - 1, 0.5)
+@test !isequal(exact, rounded)
+@test DO.cache_segment(:f, exact) != DO.cache_segment(:f, rounded)
+@test DO.cache_segment(:f, exact) != DO.cache_segment(:f, (large, 0.5))
+end
+
+@testitem "canonical representatives remain unchanged inside structured keys" tags=[:core] setup=[DiskKeyFixtures] begin
+using DynamicObjects
+const DO = DynamicObjects
+
+# The segment encoding changes; the numeric/container representatives do not.
 @testset "$(repr(x))" for x in Any[-50, 100, 0, typemax(Int), 0.5, -2.5, 1e300, -0.0, NaN, Inf, true, false, :sym, "text",
     Symbol("with_underscore"), [1, 2, 3], Int[], [1.5, 2.0], [1.0, NaN], [true, false], ["a"], [:a], (1, "a"), (1, 2.5),
     (a = 1, b = "x"), (; c = (1, :d)), nothing, big(10)^30, π, [[1, 2], [3]], ["a" "b"], 'c', 1 + 2im, 1.5 + 2.0im]
-    @test DO.cache_segment(:f, x) == today_segment(:f, x)
+    @test isequal(DO._disk_key(x), x)
+    @test typeof(DO._disk_key(x)) === typeof(x)
 end
-# Keyword pairs keep the type they had, also for mixed value types.
-@test DO.cache_segment(:f; a=1) == today_segment(:f; a=1)
-@test DO.cache_segment(:f; a=1, b="x") == today_segment(:f; a=1, b="x")
-@test DO.cache_segment(:f; a=1, b=2.5) == today_segment(:f; a=1, b=2.5)
-@test DO.cache_segment(:f, 1, "s", 2.5; b=2, a=1) == today_segment(:f, 1, "s", 2.5; b=2, a=1)
-@test DO.maybehash(3) === 3
-@test DO.maybehash(:s) === :s
-# Spellings the key does move, which the changelog names.
-@test DO.cache_segment(:f, 24.0) == "f_24"
-@test DO.cache_segment(:f, 24.0) != today_segment(:f, 24.0)
-@test DO.cache_segment(:f, [1.0, 2.0]) == today_segment(:f, [1, 2])
-@test DO.cache_segment(:f, 1:2) == today_segment(:f, [1, 2])
+# Canonicalization still unifies the supported numeric/container spellings.
+@test DO.cache_segment(:f; a=1, b="x") == DO.cache_segment(:f; b="x", a=1.0)
+@test DO.cache_segment(:f; a=1, b=2.5) == DO.cache_segment(:f; b=2.5f0, a=1.0)
+@test DO.cache_segment(:f, 24.0) == DO.cache_segment(:f, 24)
+@test DO.cache_segment(:f, [1.0, 2.0]) == DO.cache_segment(:f, [1, 2])
+@test DO.cache_segment(:f, 1:2) == DO.cache_segment(:f, [1, 2])
 end
 
-@testitem "DynamicObjects values and DataFrames keep their keys" tags=[:core] setup=[DiskKeyFixtures] begin
+@testitem "DynamicObjects values and DataFrames use stable content identities" tags=[:core] setup=[DiskKeyFixtures] begin
 using DynamicObjects, DataFrames, Arrow
 const DO = DynamicObjects
 
 @test Base.get_extension(DynamicObjects, :DataFramesArrowExt) !== nothing
 owner = DKOwner(1)
 frame = DataFrame(x = [1, 2], y = [0.5, 1.5])
-@test DO.cache_segment(:f, owner) == today_segment(:f, owner)
-@test DO.cache_segment(:f, (owner, 1, "a")) == today_segment(:f, (owner, 1, "a"))
-@test DO.cache_segment(:f, frame) == today_segment(:f, frame)
-@test DO.cache_segment(:f, (frame, owner)) == today_segment(:f, (frame, owner))
+@test DO.cache_segment(:f, owner) == DO.cache_segment(:f, owner.__hash__)
+@test DO.cache_segment(:f, (owner, 1, "a")) == DO.cache_segment(:f, (owner.__hash__, 1, "a"))
+@test DO.cache_segment(:f, frame) == DO.cache_segment(:f, copy(frame))
+@test DO.cache_segment(:f, (frame, owner)) == DO.cache_segment(:f, (copy(frame), DKOwner(1)))
 # They still go through `canonical_hash`, so a tuple's integer-valued float moves beside them.
 @test DO.cache_segment(:f, (owner, 2.0)) == DO.cache_segment(:f, (owner, 2))
 @test DO.cache_segment(:f, (frame, 2.0)) == DO.cache_segment(:f, (frame, 2))
@@ -283,7 +308,7 @@ const DO = DynamicObjects
 huge = 1:(DO._RANGE_DISK_KEY_MAX + 1)
 @test DO._disk_key(huge) === huge
 # Far more than this host could hold if it were collected.
-@test DO.cache_segment(:f, 1:10^15) == today_segment(:f, 1:10^15)
+@test ncodeunits(DO.cache_segment(:f, 1:10^15)) <= DO._CACHE_SEGMENT_MAX
 @test DO._disk_key(1:1000) == collect(1:1000)
 @test DO._disk_key(1:1000) isa Vector{Int}
 end
@@ -299,7 +324,7 @@ first_process = DKOwner(1; __cache_base__=base)
 second_process = DKOwner(1; __cache_base__=base)
 @test second_process.child(2).stored == 2.0
 @test dk_calls(:child) == 1
-@test length(filter(startswith("child"), readdir(first_process.__cache_path__))) == 1
+@test length(filter(isdir, readdir(first_process.__cache_path__; join=true))) == 1
 
 # Its identity does not depend on the spelling that built it first, so what keys on it hits.
 @test DKOwner(1; __cache_base__=base).child(2).__hash__ == DKOwner(1; __cache_base__=base).child(2.0).__hash__
@@ -331,31 +356,9 @@ owner = DKOwner(1; __cache_base__=base)
     @test dk_calls(:saved) == 2
     clear_disk_caches!(owner)
 end
-# Non-dyadic rationals are spelled readably, and are still distinct.
-@test DO.cache_segment(:f, 1 // 3) == "f_1over3"
-@test DO.cache_segment(:f, 2 // 6) == "f_1over3"
+# Equal rationals still share a key.
+@test DO.cache_segment(:f, 1 // 3) == DO.cache_segment(:f, 2 // 6)
 @test DO.cache_segment(:f, 1 // 3) != DO.cache_segment(:f, 3)
-end
-
-@testitem "a file name is legal on Windows, and distinct arguments keep distinct names" tags=[:core] setup=[DiskKeyFixtures] begin
-using DynamicObjects
-const DO = DynamicObjects
-
-# The rule itself, on every host. The round trip above runs it for real on Windows.
-@test DO._windows_file_name("saved_1over3 + 1over7*im") == "saved_1over3 + 1over7%2Aim"
-@test DO._windows_file_name("f_a:b") == "f_a%3Ab"
-@test DO._windows_file_name("f_a|b?c<d>\"e\\f") == "f_a%7Cb%3Fc%3Cd%3E%22e%5Cf"
-@test DO._windows_file_name("f_\tx") == "f_%09x"
-names = ["f_a*b", "f_a:b", "f_a?b", "f_a|b", "f_a<b", "f_a>b", "f_a\"b", "f_a\\b"]
-@test allunique(DO._windows_file_name.(names))
-@test !any(name -> any(DO._is_windows_reserved, DO._windows_file_name(name)), names)
-# What needs no encoding keeps its name, including on Windows.
-for name in ("f_-50", "f_1.5", "f_1 + 2im", "f_1over3", "f_π", "f_" * DO.persistent_hash(1), "f_a_b")
-    @test DO._windows_file_name(name) === name
-end
-# Keys move on no other host.
-@test DO._path_safe("f_a*b:c") == (Sys.iswindows() ? "f_a%2Ab%3Ac" : "f_a*b:c")
-@test DO.cache_segment(:f, Symbol("a*b")) == (Sys.iswindows() ? "f_a%2Ab" : today_segment(:f, Symbol("a*b")))
 end
 
 @testitem "invalidation and status see one entry per isequal value" tags=[:core] setup=[DiskKeyFixtures] begin

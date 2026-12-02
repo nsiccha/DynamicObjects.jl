@@ -14,6 +14,23 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.54
+
+- Disk-cache keys encode the property name, positional arguments and sorted
+  keyword arguments as separate fields. Calls such as `f(:a_b)` / `f(:a, :b)`
+  and `f(Symbol("1"))` / `f(1)` no longer read each other's persisted values.
+  Inline-child directories use the same encoding. Names remain bounded and
+  portable, including on case-insensitive filesystems, and whole-property
+  invalidation matches the full property identity.
+- **Breaking:** every disk-entry filename and inline-child directory changes,
+  including bare properties and single-Symbol calls such as `f(:north_east)`.
+  Existing results recompute once when accessed. Old files are not migrated,
+  deleted automatically, or read as a fallback. `clear_disk_caches!` still
+  reclaims old files in the current directory; old inline-child directories
+  need cache-directory cleanup. Use `@cache_path` to obtain paths rather than
+  assembling filenames. Numeric/container `isequal` normalization, keyword
+  ordering and stable DynamicObjects argument identities are preserved.
+
 ## 0.5.53
 
 - Queue-position updates with progress disabled no longer construct unused

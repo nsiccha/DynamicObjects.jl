@@ -477,8 +477,8 @@ function _drop_stored_entries!(o, shared::ThreadsafeDict, name::Symbol)
     end
 end
 
-# A cache file's stem: `name` for a bare property, `name_<args>` for an indexed
-# entry (`cache_segment`). Temporary files of an in-flight write are not entries.
+# A cache file's stem includes the property prefix and call digest (`cache_segment`).
+# Temporary files of an in-flight write are not entries.
 function _cache_file_stem(file::AbstractString)
     endswith(file, ".sjl") && return chop(file; tail=4)
     auto = ".sjl" * _AUTOMATIC_MATERIALIZATION_SUFFIX
@@ -486,15 +486,14 @@ function _cache_file_stem(file::AbstractString)
     nothing
 end
 
-# Declared names, longest first: `fit_summary.sjl` belongs to `fit_summary`, not
-# to an entry of `fit`.
+# Build each ownership prefix once, not once per stored file. The digest separates
+# names whose readable hints share a prefix or become equal after sanitizing/truncating.
 _disk_owner_names(T::Type) =
-    sort!(unique!(Symbol[n for (n, _) in meta(T)]); by=n -> ncodeunits(string(n)), rev=true)
+    [_disk_prefix(n) => n for n in unique!(Symbol[n for (n, _) in meta(T)])]
 
 function _disk_owner(owners, stem::AbstractString)
-    for n in owners
-        s = string(n)
-        (stem == s || startswith(stem, s * "_")) && return n
+    for (prefix, n) in owners
+        startswith(stem, prefix) && return n
     end
     nothing
 end

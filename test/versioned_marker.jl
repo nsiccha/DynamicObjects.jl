@@ -108,7 +108,7 @@ versions, remake invalidation, cycle rejection, pruning, and retention opt-out.
         write(f, "alpha")
         o1 = FileVersionedDisk(f; __cache_base__ = base)
         @test o1.payload() == "v=" * file_version(f; by = :hash)
-        @test isfile(joinpath(o1.__cache_path__, "payload.sjl"))
+        @test isfile(DynamicObjects.get_cache_path(o1, :payload))
 
         write(f, "beta")                                       # content changes under the same path
         o2 = FileVersionedDisk(f; __cache_base__ = base)
@@ -157,7 +157,7 @@ versions, remake invalidation, cycle rejection, pruning, and retention opt-out.
         base = mktempdir()
         d1 = VersionedDisk("/data/f", "v1"; __cache_base__ = base)
         @test d1.payload() == "/data/f:v1"                         # computes + writes disk
-        @test isfile(joinpath(d1.__cache_path__, "payload.sjl"))
+        @test isfile(DynamicObjects.get_cache_path(d1, :payload))
         @test readdir(dirname(d1.__cache_path__)) == [basename(d1.__cache_path__)]
 
         d2 = VersionedDisk("/data/f", "v2"; __cache_base__ = base) # same identity, new version
