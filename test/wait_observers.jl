@@ -211,6 +211,17 @@ recording() do rec
 end
 end
 
+@testitem "wait observers: recorder orders stretches sharing a clock tick" setup=[WorkerFixtures] tags=[:core] begin
+using WaitRecorder
+dir = mktempdir()
+# Force readdir order to put the longer stretch before its zero-length predecessor.
+write(joinpath(dir, "a"), join((:disk_load, getpid(), 1.0, 2.0), '\t'))
+write(joinpath(dir, "b"), join((:worker_reply, getpid(), 1.0, 1.0), '\t'))
+seen = WaitRecorder.records(dir)
+@test getproperty.(seen, :outcome) == [:worker_reply, :disk_load]
+@test seen[1].ended <= seen[2].started
+end
+
 @testitem "wait observers: a worker computation reports its startup, send, reply and disk entry in both processes" setup=[WorkerFixtures] tags=[:workers] begin
 using DynamicObjects
 using WaitRecorder

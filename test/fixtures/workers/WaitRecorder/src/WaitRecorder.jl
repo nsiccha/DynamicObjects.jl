@@ -21,7 +21,9 @@ function records(dir::AbstractString)
         (; outcome=Symbol(outcome), pid=parse(Int, pid), started=parse(Float64, started),
            ended=parse(Float64, ended))
     end
-    sort!(rows; by=r -> r.started)
+    # A clock tick can contain a zero-length stretch followed by another one.
+    # Resolve tied starts by their ends rather than by random temporary names.
+    sort!(rows; by=r -> (r.started, r.ended))
 end
 
 function __init__()
