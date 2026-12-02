@@ -9,6 +9,12 @@ on:
 permissions:
   actions: write
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Let a branch run finish; keep only its newest pending revision.
+  # A newer PR revision replaces an obsolete in-progress PR run.
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
