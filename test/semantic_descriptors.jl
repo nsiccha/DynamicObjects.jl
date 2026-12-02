@@ -669,7 +669,8 @@ the operation returns keeps its type instead of being densified into an mmap.
         @test observed.ready
         @test !observed.stored
     end
-    @test all(entry -> startswith(entry, "total_"), automatic_entries())
+    total_entry = basename(DynamicObjects.get_cache_path(root, :total, 3) * ".auto")
+    @test all(==(total_entry), automatic_entries())
 
     # The executed property's own large result is promoted — but a lazy view
     # keeps its type: it serializes rather than becoming a dense mmapped Matrix.
@@ -689,7 +690,7 @@ the operation returns keeps its type instead of being densified into an mmap.
     fresh_view = execute_materialization(context, root, :fresh_lazy_view, 1)
     @test fresh_view isa GovernedLazyColumns
     @test !materialization_observation(root, :fresh_lazy_view, 1).stored
-    @test !any(entry -> startswith(entry, "fresh_lazy_view_"), automatic_entries())
+    @test !isfile(DynamicObjects.get_cache_path(root, :fresh_lazy_view, 1) * ".auto")
 end
 
 """
