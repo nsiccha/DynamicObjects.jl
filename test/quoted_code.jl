@@ -138,3 +138,52 @@ end
     release!(:quoted_nesting)
     @test fetch(task) == :(y + 1)
 end
+
+@testmodule QuotedParentFixtures begin
+using DynamicObjects
+export QuotedParent
+
+@dynamicstruct struct QuotedParent
+    path::String
+    tracked = TrackedFile(path; read = p -> read(p, String))
+    content = read(tracked)
+    request = nothing
+    @struct child = begin
+        parent_alias = __parent__
+        quoted = Ref(:(__parent__.content))
+        quoted_self = Ref(:(__self__.__parent__.content))
+        quoted_alias = Ref(:(parent_alias.content))
+        nested = Ref(:(:($(__parent__.content))))
+        interpolated = Ref(:(value + $(__parent__.content)))
+        nested_interpolated = Ref(:(:($($(__parent__.content)))))
+        direct = Ref(__parent__.content)
+    end
+end
+end
+
+@testitem "parent invalidation scans only evaluated parts of quoted code" tags=[:core] setup=[QuotedParentFixtures] begin
+using DynamicObjects
+mktemp() do path, io
+    write(io, "old"); flush(io)
+    parent = QuotedParent(path)
+    child = parent.child
+    stable_names = (:quoted, :quoted_self, :quoted_alias, :nested)
+    active_names = (:interpolated, :nested_interpolated, :direct)
+    stable = map(name -> getproperty(child, name), stable_names)
+    active = map(name -> getproperty(child, name), active_names)
+    @test child.direct[] == "old"
+    @test child.interpolated[] == :(value + "old")
+    @test sync!(parent) == Symbol[]
+    write(path, "new"); notify_change!(parent.tracked)
+    sync!(parent)
+    @test all(((name, value),) -> getproperty(child, name) === value, zip(stable_names, stable))
+    @test all(((name, value),) -> getproperty(child, name) !== value, zip(active_names, active))
+    @test child.direct[] == "new"
+    @test child.interpolated[] == :(value + "new")
+    active = map(name -> getproperty(child, name), active_names)
+    DynamicObjects.clear_cache!(parent, :content)
+    @test all(((name, value),) -> getproperty(child, name) === value, zip(stable_names, stable))
+    @test all(((name, value),) -> getproperty(child, name) !== value, zip(active_names, active))
+    @test sync!(parent) == Symbol[]
+end
+end
