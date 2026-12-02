@@ -38,20 +38,6 @@ b.blob(2)
 @test DynamicObjects.cache_segment(:derive, CacheSegInner(2)) != cold
 end
 
-@testitem "plain-value segments are byte-identical to direct hashing" tags=[:core] setup=[CacheSegFixtures] begin
-using DynamicObjects
-
-# `_hash_replace` is the identity on plain values, so routing `maybehash`
-# through it must not move any existing non-DO key.
-@test DynamicObjects.maybehash(3) === 3
-@test DynamicObjects.maybehash(:s) === :s
-@test DynamicObjects.maybehash("s") == DynamicObjects.persistent_hash("s")
-@test DynamicObjects.maybehash((1, "a")) == DynamicObjects.persistent_hash((1, "a"))
-@test DynamicObjects.maybehash([1.5, 2.0]) == DynamicObjects.persistent_hash([1.5, 2.0])
-@test DynamicObjects.maybehash((x = 1, y = "a")) ==
-    DynamicObjects.persistent_hash((x = 1, y = "a"))
-end
-
 @testitem "a @cached IP with a DO arg hits disk across memoized state" tags=[:core] setup=[CacheSegFixtures] begin
 using DynamicObjects
 

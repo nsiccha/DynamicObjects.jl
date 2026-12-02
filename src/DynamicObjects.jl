@@ -3212,11 +3212,14 @@ function clear_disk_caches!(obj)
     isdir(cp) && for (name, info) in m
         isfixed(info) && continue
         prefix = string(name)
+        structured_prefix = _disk_prefix(name)
+        # Whole-object cleanup also reclaims unread legacy entries and key trackers.
         for f in readdir(cp)
             is_cache_file = endswith(f, ".sjl") ||
                 endswith(f, ".sjl" * _AUTOMATIC_MATERIALIZATION_SUFFIX)
             if is_cache_file &&
-                    (f == prefix * ".sjl" ||
+                    (startswith(f, structured_prefix) ||
+                     f == prefix * ".sjl" ||
                      f == prefix * ".sjl" * _AUTOMATIC_MATERIALIZATION_SUFFIX ||
                      startswith(f, prefix * "_"))
                 rm(joinpath(cp, f))
@@ -3626,16 +3629,13 @@ _bare_substatus_f(o, name) =
 # `_disk_key(a)` and `_disk_key(b)` the same key, and values that are not `isequal` never
 # get one. It only names the disk entry; a body still receives the caller's argument.
 #
-# It returns an already canonical value unchanged, so that value's disk key does not move:
-# `Int`, `String`, non-integer `Float64`, `Vector{Int}` and float vectors holding a
-# non-integer keep their keys. That is why integers are the canonical spelling of an
-# integer-valued float rather than the reverse, and why a float vector stays `Float64`
+# It returns an already canonical value unchanged. Integers are the canonical spelling of an
+# integer-valued float rather than the reverse, and a float vector stays `Float64`
 # unless every element is integer-valued.
 #
 # A type left to the fallback keeps its own serialization. Equal values of two such types
 # then get two entries, which costs a recompute and never serves a wrong value:
-# - `Bool` stays apart from numbers. `f(true)` keeps `f_true.sjl` rather than renaming every
-#   flag's entry to `f_1.sjl` for a crossing callers have no reason to make.
+# - `Bool` stays apart from numbers, retaining the existing disk-key equivalence classes.
 # - Array wrappers other than ranges, bit arrays and views of an `Array` stay as they are:
 #   making a sparse or lazy array dense here could cost quadratic memory. An array with
 #   offset axes does too, because it is not `isequal` to its dense copy.
@@ -3650,18 +3650,25 @@ _disk_key(x::Union{Base.BitInteger,BigInt,Base.IEEEFloat,BigFloat,Rational}) = b
     _is_int_valued(x) && return Int(x)
     # Keeps NaN (every NaN is `isequal`), the infinities and -0.0 (not `isequal` to 0).
     float = Float64(x)
+    isnan(float) && return NaN # discard the sign/payload, which serialization preserves
     isequal(float, x) && return float
     isinteger(x) ? BigInt(x) : Rational{BigInt}(x)
 end
 _is_int_valued(x) =
     isfinite(x) && isinteger(x) && !(iszero(x) && signbit(x)) && typemin(Int) <= x <= typemax(Int)
+struct _ComplexDiskKey
+    real::Any
+    imag::Any
+end
 _disk_key(z::Complex) = begin
     re, ie = _disk_key(real(z)), _disk_key(imag(z))
     # `Complex(1.0, -0.0)` is `isequal` to neither 1.0 nor `Complex(1.0, 0.0)`.
     ie === 0 && return re
     re isa Int && ie isa Int && return Complex{Int}(re, ie)
     _is_exact_float(re) && _is_exact_float(ie) && return ComplexF64(re, ie)
-    z
+    # Keep both exact representatives without promoting one component to an
+    # inexact common type. The token also separates a complex number from a tuple.
+    _ComplexDiskKey(re, ie)
 end
 _is_exact_float(x::Union{Int,Float64}) = isequal(Float64(x), x)
 _is_exact_float(_) = false
@@ -3680,7 +3687,10 @@ _dense_disk_key(x) = Base.has_offset_axes(x) ? x : _disk_key(collect(x))
 function _disk_key(x::Array{T,N}) where {T,N}
     isempty(x) && return Array{Int,N}(undef, size(x))
     (T === Int || T === Bool || T === String || T === Symbol) && return x
-    T === Float64 && return all(_is_int_valued, x) ? Int.(x) : x
+    if T === Float64
+        all(_is_int_valued, x) && return Int.(x)
+        return any(isnan, x) ? map(v -> isnan(v) ? NaN : v, x) : x
+    end
     elements = Any[_disk_key(element) for element in x]
     all(element -> element isa Int, elements) && return Array{Int,N}(elements)
     all(_is_exact_float, elements) && return Array{Float64,N}(elements)
@@ -3715,18 +3725,6 @@ function _disk_key(x::Set)
     _SetDiskKey(Any[last(entry) for entry in entries])
 end
 
-maybehash(x::Number) = _disk_key(x)
-maybehash(x::Symbol) = x
-# Route through `canonical_hash` — the same digest the `__hash__` compute uses —
-# so a `@dynamicstruct` argument hashes by its stable `__hash__` (per-type
-# overloads emitted by the macro) instead of serializing the whole object
-# including its PropertyCache. Without this the segment grew with whatever was
-# memoized on the argument and changed across restarts, so a disk cache written
-# with a cold argument never hit with a warm one. Plain values are unaffected:
-# `_hash_replace` is the identity there (modulo rebuilding an equal
-# Tuple/NamedTuple, which serializes identically).
-maybehash(x) = canonical_hash(_disk_key(x))
-
 # POSIX per-path-component byte limit. A single file or directory name longer
 # than this fails with ENAMETOOLONG on `mkpath`/`open`, no matter how short
 # the total path is.
@@ -3749,46 +3747,30 @@ _truncate_codeunits(s::AbstractString, maxbytes::Integer) = begin
     String(take!(io))
 end
 
-# Keep a path segment within `_CACHE_SEGMENT_MAX`. Short segments pass through
-# unchanged so the on-disk layout stays human-readable; an overlong one (e.g. a
-# fat IndexableProperty key over many args) is replaced by a readable prefix
-# plus a SHA1 digest of the *full* segment — bounded, navigable, collision-free.
-_bound_segment(seg::AbstractString) = begin
-    ncodeunits(seg) <= _CACHE_SEGMENT_MAX && return String(seg)
-    digest = persistent_hash(seg)
-    head = _truncate_codeunits(seg, _CACHE_SEGMENT_MAX - ncodeunits(digest) - 1)
-    head * "_" * digest
+# Shared by entry construction and whole-property invalidation. The readable hint is
+# not identity: its sanitization/truncation can alias, but the full name's digest cannot
+# lose a property boundary. The leading tag and ASCII alphabet are safe on Windows too
+# (including device names, trailing dots/spaces, and case-insensitive filesystems).
+_disk_prefix(name) = begin
+    hint = _truncate_codeunits(replace(string(name), r"[^A-Za-z0-9_]" => "_"), 48)
+    "k2_" * hint * "_" * canonical_hash(name) * "_"
 end
 
-# Build a single path-segment identifier for a (name, args, kwargs) triple,
-# joining the parts with "_" via `maybehash`. Used in two places:
+# Build a single path-segment identifier for a structured (name, args, kwargs) key.
+# No argument is interpolated into the filename: a Symbol cannot impersonate another
+# argument, a digest, a keyword pair, or the boundary between two arguments/properties.
+# Used in two places:
 #   1. As the file-name body of `get_cache_path` (with ".sjl" appended).
 #   2. As the per-level directory name in the inline-child cache_path
 #      auto-wiring, so the on-disk layout mirrors the DO hierarchy.
-# Kwargs are sorted by name so callers passing the same kwargs in different
-# syntactic order land in the same segment. A keyword's value is canonicalized
-# before its pair is built, so the pair keeps the type it always had when nothing
-# moved. The joined result is passed through `_bound_segment` so a fat key cannot
-# blow past the filesystem's NAME_MAX, after `_path_safe` so an argument printing
-# a `/` (`1//3`, `Symbol("a/b")`) cannot turn the entry into a nested file that
-# `clear_disk_caches!` never reaches, and on Windows cannot make an illegal name.
+# Kwargs are canonicalized and sorted by name. `canonical_hash` substitutes nested
+# DO identities, so memoizing an argument never moves its entry. At most 133 ASCII
+# bytes, below `_CACHE_SEGMENT_MAX`, regardless of property name or argument sizes.
+# Every segment, including a bare property, uses this format; no legacy read fallback.
 cache_segment(name, args...; kwargs...) = begin
-    parts = map(maybehash, (name, args...))
-    keyword_parts = length(kwargs) == 0 ? () :
-        map(canonical_hash, Tuple(sort(collect(pairs(map(_disk_key, NamedTuple(kwargs)))); by=first)))
-    _bound_segment(_path_safe(join((parts..., keyword_parts...), "_")))
+    keywords = Tuple(sort!(collect(pairs(map(_disk_key, NamedTuple(kwargs)))); by=first))
+    _disk_prefix(name) * canonical_hash((name, map(_disk_key, args), keywords))
 end
-_path_safe(seg::AbstractString) = begin
-    flat = occursin('/', seg) ? replace(seg, "//" => "over", "/" => "over") : seg
-    Sys.iswindows() ? _windows_file_name(flat) : flat
-end
-# Windows refuses these in a file name, so a property with such an argument computed and
-# then failed to save (`*` from `1//3 + 1//7*im`), and it reads `:` as a stream of the file
-# before it. They are percent-encoded rather than replaced by one character, so two
-# different arguments keep two names. Only on Windows, so keys elsewhere do not move.
-_is_windows_reserved(c::Char) = c in ('\\', ':', '*', '?', '"', '<', '>', '|') || c < ' '
-_windows_file_name(seg::AbstractString) = any(_is_windows_reserved, seg) ?
-    join(_is_windows_reserved(c) ? "%" * uppercase(string(UInt32(c); base=16, pad=2)) : c for c in seg) : seg
 get_cache_path(o, name, args...; kwargs...) = begin
     seg = cache_segment(name, args...; kwargs...)
     ver = cache_version(o, Val(name))

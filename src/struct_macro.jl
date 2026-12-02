@@ -395,7 +395,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # per-child directory whose name is the same flat segment that
         # `get_cache_path` would use as the file-name body for this property.
         # On disk this nests as "base/<parent_segment>/<child_segment>/…",
-        # ending at the leaf "<property>_<args>.sjl". Skipped when the child
+        # ending at the leaf "<cache_segment>.sjl". Skipped when the child
         # body explicitly declares cache_path — explicit wins.
         if !(:__cache_path__ in child_props)
             # Expr(:call) layout: (func, [parameters], positional...). The

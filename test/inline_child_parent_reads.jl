@@ -164,7 +164,7 @@ write(path, "bb"); notify_change!(p.tracked)
 @test startswith(x.__cache_path__, p.__cache_path__)
 @test PR_CALLS[(:payload, :x)] == 2
 
-@test isfile(joinpath(x.__cache_path__, "payload.sjl"))
+@test isfile(DynamicObjects.get_cache_path(x, :payload))
 
 # The old content again: the old version holds no entry computed from the new one.
 write(path, "a")

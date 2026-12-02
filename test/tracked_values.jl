@@ -473,8 +473,8 @@ write(input, "second")
 @test TV_CALLS[:versioned_summary] == 2
 # Only the tracked input's dependent is removed from the old version; `tag` is
 # dropped from memory alone, its old entry still correct for the old version.
-@test !isfile(joinpath(old_path, "summary.sjl"))
-@test isfile(joinpath(old_path, "tag.sjl"))
+@test !isfile(joinpath(old_path, DynamicObjects.cache_segment(:summary) * ".sjl"))
+@test isfile(joinpath(old_path, DynamicObjects.cache_segment(:tag) * ".sjl"))
 @test sync!(s) == Symbol[]
 
 # A later process whose file matches the first version reads the first value.

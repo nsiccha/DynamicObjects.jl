@@ -72,9 +72,6 @@ v = CHVersioned("a.txt", "v1")
 @test v.__identity_hash__ ==
     DO.persistent_hash((CHVersioned, DO._hash_replace(DO._identity_hash_fields(v))))
 @test v.__version_tag__ == DO.persistent_hash(DO._hash_replace(DO._version_hash_fields(v)))
-@test DO.maybehash((inner, "a")) == cold
-@test DO.maybehash(3) === 3
-@test DO.maybehash(:s) === :s
 end
 
 @testitem "a custom __hash__ through canonical_hash keys like the private spelling" tags=[:core] setup=[CanonicalHashFixtures] begin

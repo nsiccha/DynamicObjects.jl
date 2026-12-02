@@ -422,12 +422,12 @@ key = "earlier-identity"
     @test @is_cached(earlier.val)
     @test !isempty(DO.clear_cache!(earlier, :val))
     @test !@is_cached(earlier.val)
-    @test !isfile(joinpath(earlier.__cache_path__, "val.sjl"))
+    @test !isfile(DynamicObjects.get_cache_path(earlier, :val))
     @test @is_cached(make(; __cache_base__ = base).val)
     earlier_writer(versioned, key, "again", base)
     @test @is_cached(make(; __cache_base__ = base, __hash__ = key).val)
     DO.clear_disk_caches!(make(; __cache_base__ = base, __hash__ = key))
-    @test !isfile(joinpath(writer.__cache_path__, "val.sjl"))
+    @test !isfile(DynamicObjects.get_cache_path(writer, :val))
     @test @is_cached(make(; __cache_base__ = base).val)
 
     # Without an entry, a read runs the body and stores under that identity, so guard
@@ -435,7 +435,7 @@ key = "earlier-identity"
     miss = make(; __cache_base__ = base, __hash__ = "no-entry-here")
     @test !@is_cached(miss.val)
     @test miss.val == "computed:t"
-    @test isfile(joinpath(miss.__cache_path__, "val.sjl"))
+    @test isfile(DynamicObjects.get_cache_path(miss, :val))
 end
 end
 

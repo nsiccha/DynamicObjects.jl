@@ -51,8 +51,9 @@ function main(base, mode, capture, expected_factor)
                       allow_compute=mode == "compute")
     existing = isdir(base) ? [(joinpath(dir, name), read(joinpath(dir, name)))
         for (dir, _, names) in walkdir(base) for name in names
-        if endswith(name, ".sjl") && any(prefix -> startswith(name, prefix),
-            ("statistic_", "keyword_", "bundle_", "numeric_"))] : []
+        if endswith(name, ".sjl") && any(property -> startswith(name, DynamicObjects._disk_prefix(property)),
+            (:statistic, :keyword, :bundle, :numeric))] : []
+    mode == "hit" && @test !isempty(existing)
 
     functions = (named_total, sum, scaled(capture), scaled(3), OffsetTotal(4))
     outputs = map(f -> o.statistic(f), functions)
