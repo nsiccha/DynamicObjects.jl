@@ -14,6 +14,17 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.55
+
+- Export `TrackedDict{K,V}` for application-owned mutable collections with
+  atomic `get!`, locked reads and writes, snapshot enumeration, and strong
+  retention until explicit removal. Mutations advance `tracked_version` and
+  notify observers outside the lock. `sync!` observes those changes and nested
+  tracked values or dynamic objects, preserving the dictionary while dropping
+  affected derived memory and disk entries. Use `@state` when cache clears must
+  preserve a collection. The experimental `ThreadSafeDict` and `ProviderRoots`
+  constructors migrate to `TrackedDict{K,V}` and `TrackedDict{String,Any}`.
+
 ## 0.5.54
 
 - Disk-cache keys encode the property name, positional arguments and sorted

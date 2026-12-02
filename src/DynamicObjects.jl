@@ -8094,6 +8094,11 @@ function _bump!(state::_TrackedState)
         state.version += UInt64(1)
         state.version, copy(state.observers)
     end
+    _notify_observers(observers)
+    version
+end
+
+function _notify_observers(observers)
     for observer in observers
         try
             observer()
@@ -8101,13 +8106,15 @@ function _bump!(state::_TrackedState)
             @error "tracked-value observer threw; the change it was told about already happened" exception=(err, catch_backtrace())
         end
     end
-    version
+    nothing
 end
 
 _note_observed!(state::_TrackedState) = lock(state.lock) do
     state.observed == 0 && (state.observed = state.version)
     nothing
 end
+
+include("tracked_collections.jl")
 
 """
     TrackedFile(path; read=Base.read, version=:mtime)
@@ -8186,7 +8193,7 @@ function TrackedDirectory(path::AbstractString;
         Dict{String,String}(), Any[], Dict{Any,String}(), Dict{Any,Any}())
 end
 
-const TrackedValue = Union{TrackedFile,TrackedDirectory}
+const TrackedValue = Union{TrackedFile,TrackedDirectory,TrackedDict}
 
 _check_tracked_probe(version::Symbol, what) = version in (:mtime, :hash, :git) ||
     throw(ArgumentError("$what: unknown version probe `$(repr(version))` — use :mtime, :hash or :git."))
@@ -8247,8 +8254,9 @@ end
 """
     tracked_version(x) -> Union{UInt64,Nothing}
 
-Observable version of a [`TrackedFile`](@ref) or [`TrackedDirectory`](@ref), or
-`nothing` for a value that is not tracked. Polls the filesystem first.
+Observable version of a [`TrackedFile`](@ref), [`TrackedDirectory`](@ref) or
+[`TrackedDict`](@ref), or `nothing` for a value that is not tracked. File-backed
+values poll the filesystem first; a dictionary reports its mutation version.
 
 Monotone: any observed change produces a strictly greater number. Equal versions
 mean "nothing this value can see has changed"; the number is not comparable
@@ -8263,18 +8271,19 @@ tracked_version(t::TrackedValue) = (_poll!(t); lock(t.state.lock) do; t.state.ve
 The path a [`TrackedFile`](@ref) or [`TrackedDirectory`](@ref) observes. A
 different path is a different tracked value, not a mutation of this one.
 """
-tracked_path(t::TrackedValue) = t.path
+tracked_path(t::Union{TrackedFile,TrackedDirectory}) = t.path
 
 """
     on_change!(f, tracked) -> f
 
-Register a zero-argument `f` to run after `tracked` changes — when a poll
-observes a change, or on [`notify_change!`](@ref).
+Register a zero-argument `f` to run after `tracked` changes — when a file poll
+observes a change, a [`TrackedDict`](@ref) mutates, or on [`notify_change!`](@ref).
 
 Runs outside the value's lock, so `f` may read the value. A throwing `f` is
 logged with its backtrace and skipped: the change already happened. Observers
 are never removed; register them once, at wiring time. This is the push
-counterpart to [`sync!`](@ref)'s poll, and it fires only when something polls.
+counterpart to [`sync!`](@ref). File observers fire only when something polls
+or explicitly notifies; dictionary mutations notify immediately.
 """
 function on_change!(f, tracked)
     state = _tracked_state(tracked)
@@ -8293,6 +8302,10 @@ For a writer that knows it changed a file and does not want to rely on the
 probe — a rewrite that preserves size within one mtime tick, for instance. The
 next [`sync!`](@ref) drops everything derived from `tracked`, and a memoized
 `read` is dropped too, so the next read re-reads the file.
+
+For a [`TrackedDict`](@ref), use this after changing an ordinary mutable value
+in place. It keeps all entries. Nested tracked values and dynamic objects are
+already reached by `sync!` and do not need a manual notification.
 """
 function notify_change!(t::TrackedValue)
     lock(t.state.lock) do
@@ -8556,6 +8569,10 @@ function _foreach_held_element(f, d::TrackedDirectory)
     foreach(value -> _is_dynamic_object(value) && f(value), memoized)
     nothing
 end
+function _foreach_held_element(f, d::TrackedDict)
+    foreach(value -> _is_dynamic_object(value) && f(value), values(d))
+    nothing
+end
 
 # Evict `value` from its slot unless the slot moved on since it was listed: a computation
 # started there, or it now holds a different value.
@@ -8669,7 +8686,7 @@ export declaration_metadata, declaration_graph, declaration_selection, declarati
 export materialization_observation, materialization_state
 export with_compute_trace, ComputeTrace, compute_trace_rows
 export execute_materialization, release_materialization!, materialization_ownership, materialization_gc!
-export TrackedFile, TrackedDirectory, tracked_version, tracked_path, tracked_paths,
+export TrackedFile, TrackedDirectory, TrackedDict, tracked_version, tracked_path, tracked_paths,
     on_change!, notify_change!, sync!, object_version, dependents
 
 include("compute_scope.jl")

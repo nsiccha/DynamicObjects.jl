@@ -92,6 +92,8 @@ settled entry of an indexed property — is examined:
 
 - a [`TrackedFile`](@ref) / [`TrackedDirectory`](@ref) is polled and its
   [`tracked_version`](@ref) compared with the one seen last time;
+- a [`TrackedDict`](@ref) reports membership and replacement changes, and its
+  values are examined for nested dynamic objects and tracked values;
 - a nested `@dynamicstruct` object (directly, as an indexed-property entry, as
   a `TrackedDirectory` value, or as an element of an array, tuple or dict) is
   synced first, and its [`object_version`](@ref) compared the same way.
@@ -402,11 +404,13 @@ end
 
 _held_objects(value) = _is_dynamic_object(value) ? (value,) : _contained_objects(_container_elements(value))
 _held_objects(d::TrackedDirectory) = _element_objects(d)
+_held_objects(d::TrackedDict) = _element_objects(d)
 _contained_objects(::Tuple{}) = ()
 _contained_objects(elements) = Any[object for element in elements for object in _element_objects(element)]
 _element_objects(value) = _is_dynamic_object(value) ? (value,) : ()
 _element_objects(d::TrackedDirectory) =
     Any[v for v in lock(() -> collect(values(d.values)), d.state.lock) if _is_dynamic_object(v)]
+_element_objects(d::TrackedDict) = Any[v for v in values(d) if _is_dynamic_object(v)]
 
 function _parent_cache(object)
     parent = get(getfield(object, :cache).seed, :__parent__, nothing)
@@ -629,6 +633,20 @@ function _observe_tracked(d::TrackedDirectory, visited)
     (UInt64(hash(version, UInt(first(children)))), UInt64(hash(baseline, UInt(last(children)))))
 end
 
+function _observe_tracked(d::TrackedDict{K,V}, visited) where {K,V}
+    # One snapshot per sync, also terminating a dictionary containing itself.
+    haskey(visited, d.state) && return visited[d.state]
+    visited[d.state] = nothing
+    version, baseline, elements = _read_tracked(d) do entries
+        (d.state.version, d.state.observed,
+            _may_hold_observable(V) ? collect(values(entries)) : ())
+    end
+    children = _observe_elements(elements, visited)
+    observed = children === nothing ? (version, baseline) :
+        (UInt64(hash(version, UInt(first(children)))), UInt64(hash(baseline, UInt(last(children)))))
+    visited[d.state] = observed
+end
+
 function _observe_container(value, visited)
     elements = _container_elements(value)
     isempty(elements) ? nothing : _observe_elements(elements, visited)
@@ -643,6 +661,7 @@ _container_elements(value::Union{AbstractArray,Tuple}) =
 _container_elements(value::AbstractDict) =
     _may_hold_observable(valtype(value)) ? values(value) : ()
 _container_elements(::TrackedDirectory) = ()
+_container_elements(::TrackedDict) = ()
 _container_elements(::Any) = ()
 
 _may_hold_observable(::Type{T}) where {T} = !isconcretetype(T) || T <: TrackedValue ||
