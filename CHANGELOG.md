@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.53
+
+- Queue-position updates with progress disabled no longer construct unused
+  localized messages. Integer positions, eager progress updates, FIFO
+  admission and abandonment behavior are unchanged. Draining a queue still
+  updates the remaining positions eagerly; this does not remove that
+  quadratic operation count.
+
 ## 0.5.52
 
 - Parent invalidation scans only evaluated parts of quoted code. A child's

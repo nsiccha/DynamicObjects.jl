@@ -1,5 +1,23 @@
 using TestItemRunner
 
+@testitem "queue positions with progress disabled allocate no messages" tags=[:core] begin
+    using DynamicObjects
+    function renumber!(item, n)
+        for k in 1:n
+            DynamicObjects._note_position!(item, k)
+        end
+        DynamicObjects._note_position!(item, 0)
+    end
+    item = DynamicObjects.QueuedItem(DynamicObjects.QueuedCall(() -> nothing),
+                                    nothing, nothing, UInt64(0), 0)
+    renumber!(item, 32) # warm the exact path before measuring allocation
+    @test (@allocated renumber!(item, 32)) == 0
+    @test item.note == 0
+    DynamicObjects._note_position!(item, 7)
+    @test item.note == 7
+    @test !isready(item.work)
+end
+
 @testmodule PerformanceFixtures begin
 using DynamicObjects
 export AccessInference, AddressLookup, CachedReads
