@@ -5,6 +5,7 @@
 ```@docs
 TrackedFile
 TrackedDirectory
+TrackedDict
 tracked_path
 tracked_paths
 tracked_version
