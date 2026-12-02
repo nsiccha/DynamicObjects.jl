@@ -335,7 +335,7 @@ _parent_reads!(names, _, handles) = names
 function _parent_reads!(names, ex::Expr, handles)
     target = _parent_read(ex, handles)
     target === nothing || push!(names, target)
-    foreach(arg -> _parent_reads!(names, arg, handles), ex.args)
+    foreach(arg -> _parent_reads!(names, arg, handles), _evaluated_args(ex))
     names
 end
 
@@ -714,13 +714,19 @@ function _drop_opaque_work!(shared::ThreadsafeDict, name::Symbol)
     dropped = false
     for ns in _remount_namespaces(shared)
         sub = lock(() -> get(ns.subcaches, name, nothing), ns.lock)
-        if sub !== nothing && length(sub) > 0
-            empty!(sub)
-            dropped = true
+        if sub !== nothing
+            dropped |= lock(sub.lock) do
+                held = !isempty(sub.cache)
+                # An empty value cache may still hold computations or failures.
+                # Retract those too, so no pre-invalidation work can publish.
+                empty!(sub)
+                held
+            end
         end
-        if haskey(ns.cache, name)
+        dropped |= lock(ns.cache.lock) do
+            held = haskey(ns.cache.cache, name)
             maybepop!(ns.cache, name)
-            dropped = true
+            held
         end
     end
     dropped

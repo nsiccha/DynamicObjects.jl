@@ -14,6 +14,20 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.52
+
+- Parent invalidation scans only evaluated parts of quoted code. A child's
+  quoted `__parent__.name`, `__self__.__parent__.name` or parent-alias access
+  no longer causes `sync!` or `clear_cache!` to discard the child's unchanged
+  value. Interpolations that read the parent still invalidate, including
+  those evaluated through nested quotes.
+- Whole-property invalidation retracts opaque remount computations even when
+  the shared namespace has no settled value yet, and removes recorded failures.
+  Previously a computation in that state could publish stale data after
+  `sync!` or `clear_cache!`, and a reader could replay a cleared failure.
+  Existing callers retain their own outcome; poll handles and later reads
+  resolve a computation started after invalidation.
+
 ## 0.5.51
 
 - The read that starts a computation through an executor (a `@queued`
