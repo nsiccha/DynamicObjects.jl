@@ -122,14 +122,25 @@ gate = joinpath(dir, "allow_port")
 script = joinpath(dir, "before_port.jl")
 write(script, "timedwait(() -> isfile($(repr(gate))), 90) === :ok || error(\"port gate timed out\")")
 touch(joinpath(parent_dir, "go"))
+# Load the fixture normally before holding the loader lock. Julia 1.11+ rejects
+# re-entering Base.require while already holding that lock; the property below
+# concerns worker startup while the parent's loader is unavailable.
+app = withenv(() -> Base.require(id), "DO_WORKER_PRELOAD_GATE" => parent_dir)
 withenv("DO_WORKER_PRELOAD_GATE" => dir) do
+    loader_waiter = nothing
     try
         lock(Base.require_lock) do
+            attempting = Base.Event()
+            loader_waiter = Threads.@spawn begin
+                notify(attempting)
+                lock(() -> true, Base.require_lock)
+            end
+            wait(attempting)
+            @test !istaskdone(loader_waiter)
             caller = Threads.@spawn DO.configure_queue!(; workers=1, worker_start=:now,
                 worker_preload=[id], worker_exeflags=["--threads=1,1", "-L", script])
             settles(() -> istaskdone(caller), 60) || error("launch waited for the parent loader or port")
             fetch(caller)
-            app = withenv(() -> Base.require(id), "DO_WORKER_PRELOAD_GATE" => parent_dir)
             DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[app])
             # Only this caller can release the child to advertise its port.
             touch(gate)
@@ -137,7 +148,9 @@ withenv("DO_WORKER_PRELOAD_GATE" => dir) do
             DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[app])
             touch(joinpath(dir, "go"))
             waitfor(joinpath(dir, "finished")) || error("preload did not finish under the parent lock")
+            @test !istaskdone(loader_waiter)
         end
+        @test fetch(loader_waiter)
         value = Toy(2, mktempdir()).square(3)
         @test value.value == 18
         @test value.pid == DO.worker_status().pid != getpid()
