@@ -551,7 +551,11 @@ end
 function _note_position!(item::QueuedItem, k::Int)
     item.note == k && return
     item.note = k
-    _note_substatus!(_queued_status(item.work),
+    status = _queued_status(item.work)
+    # Keep the eager integer position even with progress disabled, but do not
+    # construct a localized message for the no-op substatus hook.
+    status === nothing && return
+    _note_substatus!(status,
         k == 0 ? "" : Treebars.treebar_note(:queued_position; position = k))
 end
 
