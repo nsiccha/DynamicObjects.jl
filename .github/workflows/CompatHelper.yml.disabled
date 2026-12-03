@@ -1,3 +1,4 @@
+# Retired in favor of .github/dependabot.yml on the default branch.
 name: CompatHelper
 
 on:
