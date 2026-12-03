@@ -4772,13 +4772,17 @@ elseif e.head == :(->)
     new_locals = union(locals, ls)
     Expr(e.head, e.args[1], walk_rhs(e.args[2]; locals=new_locals, properties, lnn))
 elseif e.head == :for
-    # for x in range; body; end — iterator var is local in body
+    # Each range sees the enclosing scope and earlier iterators, but not its
+    # own binding or later ones. Keep those names local to this loop.
     # Multi-iterator: for x in xs, y in ys → args[1] is a :block of :(=)
     iter_block = e.args[1]
     iters = Meta.isexpr(iter_block, :block) ? iter_block.args : [iter_block]
-    ls = mapreduce(it -> extractnames([it.args[1]]), union, iters)
-    new_locals = union(locals, ls)
-    walked_iters = [Expr(:(=), it.args[1], walk_rhs(it.args[2]; locals=new_locals, properties, lnn)) for it in iters]
+    new_locals = copy(locals)
+    walked_iters = map(iters) do it
+        range = walk_rhs(it.args[2]; locals=new_locals, properties, lnn)
+        union!(new_locals, extractnames([it.args[1]]))
+        Expr(:(=), it.args[1], range)
+    end
     walked_iter_block = Meta.isexpr(iter_block, :block) ? Expr(:block, walked_iters...) : walked_iters[1]
     walked_body = walk_rhs(e.args[2]; locals=new_locals, properties, lnn)
     Expr(:for, walked_iter_block, walked_body)

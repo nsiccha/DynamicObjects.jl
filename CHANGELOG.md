@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.56
+
+- Property bodies resolve each `for` range before binding its iterator names.
+  Self-named ranges such as `for values in values`, destructuring ranges, and
+  ranges that read a property reused by a later iterator now follow Julia's
+  scope rules and record their property dependencies. Earlier iterators remain
+  visible to later ranges; loop bindings stay inside the loop.
+
 ## 0.5.55
 
 - Export `TrackedDict{K,V}` for application-owned mutable collections with
