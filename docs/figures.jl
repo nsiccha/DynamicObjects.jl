@@ -32,7 +32,7 @@ function figure(spec, name, caption)
     """
     <figure>
       <iframe src="../figures/$name.html" title="$caption"
-        style="width:100%;height:320px;border:0" loading="lazy"></iframe>
+        style="width:100%;height:360px;border:0" loading="lazy"></iframe>
       <figcaption>$caption <a href="../figures/$name.json">Vega-Lite data and specification</a>.</figcaption>
     </figure>
     """

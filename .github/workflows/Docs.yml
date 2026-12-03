@@ -32,20 +32,14 @@ jobs:
       - uses: julia-actions/cache@v3
       - name: Install dependencies
         run: |
-          git clone -b main https://github.com/nsiccha/Treebars.jl.git "$RUNNER_TEMP/Treebars.jl"
-          git clone -b dev https://github.com/nsiccha/AlgebraOfVega.jl.git "$RUNNER_TEMP/AlgebraOfVega.jl"
-          git clone -b dev https://github.com/nsiccha/HTMX.jl.git "$RUNNER_TEMP/HTMX.jl"
-          git clone -b devibe https://github.com/nsiccha/HTMXObjects.jl.git "$RUNNER_TEMP/HTMXObjects.jl"
           julia --project=docs -e '
-            using Pkg, TOML
-            project = Base.active_project()
-            config = TOML.parsefile(project)
-            pop!(config, "sources", nothing)
-            open(io -> TOML.print(io, config), project, "w")
-            dependencies = ["Treebars", "AlgebraOfVega", "HTMX", "HTMXObjects"]
-            Pkg.develop(vcat([PackageSpec(path=pwd())],
-              [PackageSpec(path=joinpath(ENV["RUNNER_TEMP"], name * ".jl")) for name in dependencies]))
+            using Pkg
             Pkg.instantiate()'
+          julia --project=docs -e '
+            using DocumenterVitepress
+            cd("docs") do
+              run(`$(DocumenterVitepress.npm_cmd()) install --engine-strict --strict-peer-deps`)
+            end'
       - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

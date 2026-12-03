@@ -29,7 +29,7 @@ jobs:
         with:
           version: ${{ matrix.julia-version }}
       - uses: julia-actions/cache@v3
-      - name: Develop unregistered dependencies
+      - name: Develop source dependencies
         # Clone outside the checkout: TestItemRunner's @run_package_tests scans the
         # package root recursively, so a dependency cloned inside it has its own
         # @testitems swept into this suite (without that dependency's test deps).
@@ -40,17 +40,22 @@ jobs:
         run: |
           git clone -b main https://github.com/nsiccha/Treebars.jl.git "$RUNNER_TEMP/ci-deps/Treebars.jl"
           git clone https://github.com/nsiccha/SelectiveTests.jl.git "$RUNNER_TEMP/ci-deps/SelectiveTests.jl"
+          git clone -b dogfood https://github.com/nsiccha/PrecompileTools.jl.git "$RUNNER_TEMP/ci-deps/PrecompileTools.jl"
           julia --project=. -e '
             using Pkg, TOML
             treebars = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "Treebars.jl")
             selective_tests = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "SelectiveTests.jl")
+            precompile_tools = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "PrecompileTools.jl")
             project_path = Base.active_project()
             project = TOML.parsefile(project_path)
             run(`git -C $selective_tests checkout --detach $(project["sources"]["SelectiveTests"]["rev"])`)
+            run(`git -C $precompile_tools checkout --detach $(project["sources"]["PrecompileTools"]["rev"])`)
             project["sources"]["Treebars"] = Dict("path" => treebars)
             project["sources"]["SelectiveTests"] = Dict("path" => selective_tests)
+            project["sources"]["PrecompileTools"] = Dict("path" => precompile_tools)
             open(io -> TOML.print(io, project), project_path, "w")
-            Pkg.develop([PackageSpec(path=treebars), PackageSpec(path=selective_tests)])
+            Pkg.develop([PackageSpec(path=treebars), PackageSpec(path=selective_tests),
+                         PackageSpec(path=precompile_tools)])
             Pkg.instantiate()'
       - name: Run tests
         run: julia --project=. --color=yes -e 'using Pkg; Pkg.test(; coverage=true)'

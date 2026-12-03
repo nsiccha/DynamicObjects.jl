@@ -1,36 +1,41 @@
 # title: Disk-cached property (@cached)
-# description: Orthogonal to in-memory IPs — purely an I/O concern.
-# tags: cached, disk, axes
+# description: See computation, memory reuse, and disk reuse in one trace.
+# tags: cached, disk, trace
 
-# `@cached` writes the computed value to `joinpath(cache_base, hash, "<prop>.sjl")`.
-# It is independent of IP-ness and `cache_type` (the three axes). A fresh
-# `ExperimentDemo(1)` constructed later loads the value from disk instead
-# of recomputing — even across process restarts.
+# `@cached` persists a value below `__cache_path__`, using an owned, hashed
+# filename. It does not change whether a property is indexed. A new instance
+# with the same inputs can read that value, including after a process restart.
 @dynamicstruct struct ExperimentDemo
     n::Int
-    cache_base = joinpath(tempdir(), "do-gallery-cache")
-    @cached result = (sleep(0.05); sum(1:n))
+    __cache_base__::String
+    @cached result = sum(1:n)
 end
 
-let e = ExperimentDemo(100)
-    t1 = @elapsed e.result          # first access: computes + writes to disk
-    t2 = @elapsed e.result          # second access: in-memory hit
-    e2 = ExperimentDemo(100)
-    t3 = @elapsed e2.result         # fresh instance: reads from disk
+# Each visit owns a temporary directory, so the first read is always cold.
+mktempdir() do cache_dir
+    e = ExperimentDemo(100, cache_dir)
+    values, trace = DynamicObjects.with_compute_trace() do
+        first_value = e.result
+        repeated = e.result
+        from_disk = ExperimentDemo(100, cache_dir).result
+        (; first_value, repeated, from_disk)
+    end
+    row = only(filter(r -> r.property == :result, DynamicObjects.compute_trace_rows(trace)))
+    @assert values.first_value == values.repeated == values.from_disk == 5050
+    @assert (row.computed, row.hits, row.disk) == (1, 1, 1)
     h.article(
         h.h4("ExperimentDemo(100)"),
-        h.p("Cache path: ", h.code(e.cache_path)),
+        h.p("All three reads return ", h.code(string(values.first_value)), "."),
         h.ul(
-            h.li("First access (compute + disk write): ",
-                 h.code("$(round(t1*1000; digits=1)) ms")),
-            h.li("Second access (in-memory): ",
-                 h.code("$(round(t2*1000; digits=3)) ms")),
-            h.li("Fresh instance, same hash (disk read): ",
-                 h.code("$(round(t3*1000; digits=3)) ms")),
+            h.li("Body computations: ", h.code(string(row.computed))),
+            h.li("Memory hits: ", h.code(string(row.hits))),
+            h.li("Disk loads by a new instance: ", h.code(string(row.disk))),
         ),
+        h.p("These are operation counts, not timings. The demonstration removes its ",
+            "temporary directory after these reads."),
         h.p(h.small(
-            "Disk caching is orthogonal to IP-ness and ",
-            h.code("cache_type"), " — it's purely I/O. Bump ",
+            "Ordinary reads memoize in memory; ", h.code("@cached"),
+            " adds persistence. Bump ",
             h.code("@cached v\"2\" result = …"), " to invalidate stale files.",
         )),
     )

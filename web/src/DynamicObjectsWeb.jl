@@ -13,10 +13,8 @@ using HTMXObjects: RecordingRoutes
     gallery_dir = joinpath(dirname(dirname(@__DIR__)), "web", "gallery")
     gallery     = Gallery(gallery_dir)
 
-    # Recording flow (HTMXObjectsTreebarsExt's `RecordingRoutes`). The
-    # docs site under `docs/src/public/live-do/` consumes these — keep
-    # `record_base` aligned with VitePress's `proxyPrefix` (see
-    # docs/.vitepress/theme/index.ts and `live-do` in config.mts).
+    # Optional standalone recordings. The documentation no longer embeds the
+    # live gallery; these paths are used only by the recording route below.
     recording_dir  = joinpath(dirname(dirname(@__DIR__)), "docs", "src", "public", "live-do")
     recording_base = get(ENV, "RECORD_BASE_PREFIX", "/DynamicObjects.jl/dev/live-do")
     recording_paths = let ids = [it.id for it in gallery.items]
@@ -39,7 +37,7 @@ const APPDATA = DOAppData()
         h.p(h.a(href=__self__/"record_gallery")("Record gallery")),
     )
 
-    # --- Live gallery surface (consumed by the docs site via htmxo-embed).
+    # --- Live gallery surface.
     @get gallery() = let g = __appdata__.gallery
         h.div(; data_layout="wide")(
             gallery_grid(g.items; section_titles=g.section_titles),

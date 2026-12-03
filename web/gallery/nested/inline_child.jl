@@ -31,15 +31,15 @@ let p = ParentDemo(3.0)
             h.li(h.code("p.sub.label"), " = ", h.code(repr(p.sub.label))),
             h.li(h.code("p.weighted(10).total"), " = ",
                  h.code(string(p.weighted(10).total)),
-                 " (fresh per call)"),
-            h.li(h.code("@memo p.weighted(10; scale=5).total"), " = ",
-                 h.code(string((@memo p.weighted(10; scale=5)).total)),
+                 " (reused for equal arguments)"),
+            h.li(h.code("p.weighted(10; scale=5).total"), " = ",
+                 h.code(string(p.weighted(10; scale=5).total)),
                  " (cached by (10, scale=5) tuple)"),
         ),
         h.p(h.small(
-            "Children inherit ", h.code("cache_type"),
-            " from the parent and the parent's progress tree (",
-            h.code("__substatus__"), ").",
+            "Children derive their identity and progress from the parent. ",
+            "Use ", h.code("fresh(p.weighted, 10; scale=5)"),
+            " when a new child is needed without reading or writing its memo entry.",
         )),
     )
 end
