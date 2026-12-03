@@ -113,6 +113,28 @@ write(path, "bb"); notify_change!(p.tracked)
 @test PR_CALLS[(:seen, :x)] == 2
 end
 
+@testitem "sync! reaches an inline child created by a change observer" setup=[ParentReadFixtures] begin
+using DynamicObjects
+
+mktempdir() do dir
+    path = joinpath(dir, "input")
+    write(path, "old")
+    tracked = TrackedFile(path; read = p -> read(p, String), version = :hash)
+    p = ReadParent(path; tracked)
+    @test p.content == "old"
+    sync!(p)
+    observed = Ref("")
+    on_change!(() -> (observed[] = p.child(:late).seen), tracked)
+    write(path, "new")
+    @test :content in sync!(p)
+    @test observed[] == "oldlate" # created during the poll, before invalidation
+    @test p.child(:late).seen == "newlate"
+    versions = object_version.((p, p.child(:late)))
+    @test isempty(sync!(p))
+    @test object_version.((p, p.child(:late))) == versions
+end
+end
+
 @testitem "clear_cache! reaches what inline children read of the cleared property" setup=[ParentReadFixtures] begin
 using DynamicObjects
 

@@ -395,6 +395,13 @@ function _drop_child_reads!(o, shared::ThreadsafeDict, record::_SyncRecord, reac
     isempty(reach) && !repath && return holders
     moves = IdDict{Any,Any}()
     for (slot, name, value, child) in _held_children(o, shared)
+        if syncwalk !== nothing && !haskey(syncwalk.visits, _sync_record(last(_remount_source(child))))
+            # A tracked observer or concurrent compute may realize a child
+            # after the initial snapshot. Include its holder before dropping
+            # parent reads, so its final generation is stamped in this call.
+            _sync_slot!(syncwalk, syncwalk.visits[record], slot, name, value)
+            _sync_collect!(child, syncwalk)
+        end
         from = get!(moves, child) do
             _drop_parent_reads!(child, o, shared, reach; stored, repath, verb, facts, syncwalk)
         end
