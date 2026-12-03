@@ -1,5 +1,38 @@
 using TestItemRunner
 
+@testitem "TrackedDict operations without notifications allocate no buffer" tags=[:core] begin
+    using DynamicObjects
+    function noops!(d, n)
+        for _ in 1:n
+            get!(d, 1, 2000)
+            d[1] = 1000
+            delete!(d, 0)
+        end
+    end
+    function changes!(d, n)
+        for _ in 1:n
+            d[1] = 2001 - d[1]
+        end
+    end
+    d = TrackedDict{Int,Int}(1 => 1000)
+    noops!(d, 2)
+    changes!(d, 2)
+    version = tracked_version(d)
+    @test (@allocated noops!(d, 1000)) == 0
+    @test tracked_version(d) == version
+    @test (@allocated changes!(d, 1000)) == 0
+    @test tracked_version(d) == version + 1000
+    @test d[1] == 1000
+
+    calls = Ref(0)
+    on_change!(() -> calls[] += 1, d)
+    noops!(d, 2)
+    @test (@allocated noops!(d, 1000)) == 0
+    @test calls[] == 0
+    d[1] = 1001
+    @test calls[] == 1
+end
+
 @testitem "queue positions with progress disabled allocate no messages" tags=[:core] begin
     using DynamicObjects
     function renumber!(item, n)

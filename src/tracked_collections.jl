@@ -69,7 +69,9 @@ function _mutate_tracked!(f, d::TrackedDict; observe=false)
         result
     finally
         d.mutation_depth -= 1
-        if d.mutation_depth == 0
+        # Detach a pending batch before callbacks can re-enter. With no pending
+        # callbacks, keep the empty buffer for hits and unobserved mutations.
+        if d.mutation_depth == 0 && !isempty(d.notifications)
             observers = d.notifications
             d.notifications = Any[]
         end
