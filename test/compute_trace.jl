@@ -7,7 +7,7 @@ using TestItemRunner
 # a scope (snag `no-trace-of-what-e8f9d53e`).
 @testmodule ComputeTraceFixtures begin
 using DynamicObjects
-export CTApp, CTSlow, CTDisk, CTMmap, CTGated, CTClearer, CTTracked, CTQueue, CTView,
+export CTApp, CTSlow, CTDisk, CTMmap, CTGated, CTClearer, CTRecovery, CTTracked, CTQueue, CTView,
        CTHashed, CTHashView, SlowHash, SLOW_HASH_S,
        CT_CACHE_BASE, CT_STARTED, CT_GATE, row, hasrow, settles, gate_reset!
 
@@ -58,6 +58,19 @@ end
 @dynamicstruct struct CTClearer
     app::CTApp
     reset = (clear_mem_caches!(app); true)
+end
+
+@dynamicstruct struct CTRecovery
+    app::CTApp
+    child = error("nested failure")
+    parent = begin
+        try
+            child
+        catch
+        end
+        clear_mem_caches!(app)
+        42
+    end
 end
 
 @dynamicstruct struct CTTracked
@@ -137,6 +150,22 @@ parent, child = row(trace, CTSlow, :parent), row(trace, CTSlow, :child)
 @test isapprox(parent.self_s, parent.total_s - child.total_s; atol=1e-8)
 # Rows sort by own time: the parent's 0.05 s self time ranks below the child's 0.3 s.
 @test [r.property for r in compute_trace_rows(trace)] == [:child, :parent]
+end
+
+@testitem "a caught nested failure restores the enclosing computation's trace" setup=[ComputeTraceFixtures] begin
+using DynamicObjects
+app = CTApp(1)
+app.a
+_, trace = with_compute_trace() do
+    @test CTRecovery(app).parent == 42
+    clear_mem_caches!(app)
+    app.a
+end
+parent, child = row(trace, CTRecovery, :parent), row(trace, CTRecovery, :child)
+@test (parent.computed, parent.errors, child.computed, child.errors) == (1, 0, 0, 1)
+@test isapprox(parent.self_s, parent.total_s - child.total_s; atol=1e-8)
+@test [inv.issued_from for inv in trace.invalidations] == [(CTRecovery, :parent), nothing]
+@test row(trace, CTApp, :a).self_s == row(trace, CTApp, :a).total_s
 end
 
 @testitem "a @cached property served from its disk entry counts as disk" setup=[ComputeTraceFixtures] begin

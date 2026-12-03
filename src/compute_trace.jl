@@ -190,23 +190,18 @@ _trace_args(indices::Tuple, kwargs::NamedTuple) =
 # A traced computation running on this task. Reads nested in it add their time to
 # `child_ns`; a disk load marks it `disk`.
 mutable struct _TraceFrame
-    const scope::_TraceScope
     const type::DataType
     const name::Symbol
-    const args::Any
-    const start_ns::UInt64
     child_ns::UInt64
     disk::Bool
 end
-const _TRACE_FRAMES = :__dynamicobjects_trace_frames__
+const _TRACE_FRAME = :__dynamicobjects_trace_frame__
 
-_trace_frames() = get!(() -> _TraceFrame[], task_local_storage(), _TRACE_FRAMES)::Vector{_TraceFrame}
 # The innermost traced computation on this task, without creating task-local storage.
 function _trace_top()
     storage = current_task().storage
     storage === nothing && return nothing
-    frames = get(storage, _TRACE_FRAMES, nothing)
-    frames === nothing || isempty(frames) ? nothing : last(frames)::_TraceFrame
+    get(storage, _TRACE_FRAME, nothing)::Union{Nothing,_TraceFrame}
 end
 
 # Record one outcome (a `Val`) of a read of `o.name` in every trace of `scope`.
@@ -267,20 +262,21 @@ end
 # Run `compute()` (a computation of `o.name`) as a traced computation. `memoized`: whether
 # it publishes into a cache (a memoized computation) rather than computing fresh.
 function _traced_compute(compute, scope::_TraceScope, o, name::Symbol, indices, kwargs, memoized::Bool)
-    frames = _trace_frames()
-    frame = _TraceFrame(scope, typeof(o), name, _trace_args(indices, kwargs), time_ns(), 0, false)
-    push!(frames, frame)
+    args = _trace_args(indices, kwargs)
+    frame = _TraceFrame(typeof(o), name, 0, false)
+    start_ns = time_ns()
     outcome = :error
     try
-        v = compute()
+        # Restore the enclosing computation on both success and failure. Task-local
+        # storage is not inherited by spawned tasks, unlike the trace's ScopedValue.
+        v = task_local_storage(compute, _TRACE_FRAME, frame)
         outcome = frame.disk ? :disk : memoized ? :computed : :fresh
         v
     finally
-        last(frames) === frame && pop!(frames)
-        dt = time_ns() - frame.start_ns
+        dt = time_ns() - start_ns
         parent = _trace_top()
         parent === nothing || (parent.child_ns += dt)
-        _trace_record!(scope, frame.type, name, frame.args, Val(outcome), dt, dt - min(dt, frame.child_ns))
+        _trace_record!(scope, frame.type, name, args, Val(outcome), dt, dt - min(dt, frame.child_ns))
     end
 end
 
