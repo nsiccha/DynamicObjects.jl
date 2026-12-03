@@ -1,9 +1,10 @@
 # DynamicObjects.jl
 
-`DynamicObjects.jl` provides the `@dynamicstruct` macro for defining Julia structs
-with lazily computed, optionally disk-cached properties.
-
-## Quick start
+Structs whose *fields* are constructor arguments and whose *properties* are
+lazily computed methods that memoize their results — in memory, on disk,
+across threads, or all three. Built for long-running pipelines where the same
+expensive value gets touched from many places, and where adding a new derived
+quantity should be as cheap as writing one line of code.
 
 ```julia
 using DynamicObjects
@@ -16,42 +17,245 @@ using DynamicObjects
 end
 
 p = Point(3.0, 4.0)
-p.r      # 5.0  (computed on first access, cached in-memory)
-p.theta  # atan(4, 3)
+p.r      # 5.0  — computed on first access, cached on the instance
+p.theta  # ditto, independent of `r`
 ```
 
-## Key concepts
+Lines without `=` become **fixed fields** (positional constructor arguments).
+Lines with `=` become **lazy properties**: the RHS is compiled into a
+`compute_property` method, run on first access, and stored in an instance
+cache. Bare names like `x` and `y` on the RHS are auto-rewritten to
+`__self__.x` / `__self__.y`, so you don't have to spell out the receiver.
 
-### Fixed fields vs derived properties
+## Headline features
 
-Lines **without** `=` declare fixed fields — they become constructor arguments:
+- **Lazy properties.** Order-independent; any RHS may reference any other
+  field or property by bare name.
+- **Indexed properties.** `prop(args...) = expr` declares a property that
+  takes arguments. `obj.prop(args...)` memoizes per `(args, kwargs)` tuple;
+  `@fresh obj.prop(args...)` bypasses the cache.
+- **Disk caching.** `@cached prop = …` persists results under a
+  hash-derived path.
+- **Thread-safe async.** Indexed property access starts background work,
+  deduplicates concurrent requests for the same key, and integrates with
+  [`fetchindex`](#async-access) for non-blocking UI polling.
+
+## Two orthogonal axes (read before writing DO code)
+
+These are independent. Conflating them is the single most common source of
+bugs and confused explanations:
+
+1. **Declaration syntax** decides whether a property is an **IndexableProperty (IP)**.
+   - `prop = expr` (no parens on the LHS) → a plain lazy scalar. Not an IP.
+     Not pollable. Computed once per instance.
+   - `prop(args...; kwargs...) = expr` (LHS has a call) → **this is an IP**,
+     with *or without* arguments, with *or without* kwargs.
+     `prop() = …` is an IP. `prop(i) = …` is an IP. `prop(; k=1) = …` is an IP.
+2. **`@cached`** adds **disk serialisation** on top. It is purely an I/O
+   concern — it doesn't decide IP-ness, it doesn't create polling, it
+   doesn't spawn tasks. Any IP is pollable regardless of `@cached`; any
+   non-IP scalar property can be `@cached` without becoming pollable.
+
+The in-memory cache is always a threadsafe `ThreadsafeDict`. If you want a
+property to be pollable or background-runnable,
+declare it with call syntax — that is what makes it an IP. `@cached` is
+orthogonal. You almost never need `@cached` just to "make something async".
+
+## Defining properties
+
+### Fixed fields
 
 ```julia
 @dynamicstruct struct Foo
-    a::Int        # fixed: set at construction time
-    b = a * 2     # derived: computed lazily from a
+    a::Int
+    b::String
 end
 
-Foo(3).b   # 6
+Foo(3, "hi")            # positional constructor
+Foo(3, "hi"; r=99)      # kwargs pre-populate the cache
 ```
 
-Properties on the right-hand side of `=` may reference any other field or
-property by name; the reference is automatically resolved through the object.
-Order of definition does not matter.
+Type annotations are optional. The struct is concrete; field order matches
+declaration order. An auto-emitted `Foo(args...; kwargs...)` constructor
+forwards positional args to the fields and stuffs kwargs into the property
+cache as overrides.
 
-### In-memory caching
+### Derived properties
 
-Derived properties are computed at most once per object and stored in an
-in-memory cache.  To share values across tasks without duplicate computation,
-pass `cache_type=:parallel` to the constructor:
+Any RHS works; properties may reference each other in any order.
 
 ```julia
-obj = Foo(3; cache_type=:parallel)
+@dynamicstruct struct Foo
+    a::Int
+    c = b + 1            # forward reference is fine
+    b = a * 2
+end
 ```
 
-### Disk caching with `@cached`
+A cycle (e.g. `b = c + 1; c = b - 1`) compiles fine but stack-overflows on
+access — there's no cycle detection.
 
-Mark a property `@cached` to additionally persist it to disk:
+### Indexed properties
+
+Use call syntax `prop(args...; kwargs...) = expr`:
+
+```julia
+@dynamicstruct struct App
+    items = [1, 2, 3, 4]
+    filter(pred)        = Base.filter(pred, items)
+    element(i::Int)     = items[i]
+    render(i; tag="li") = "<$(tag)>$(element(i))</$(tag)>"
+end
+
+a = App()
+a.filter(iseven)                  # [2, 4] — cached in the per-property dict
+@fresh a.filter(iseven)           # [2, 4] — recomputed, bypassing the cache
+a.render(1; tag="span")           # "<span>1</span>" — cached, kwargs included
+@memo! a.render(1; tag="b")       # explicit cached access (same as a bare call)
+```
+
+Two access forms:
+
+| Access                    | Behavior                                                          |
+|---------------------------|-------------------------------------------------------------------|
+| `obj.prop(args...)`        | Look up `(args, kwargs)` in the per-property dict (cached access). |
+| `@fresh obj.prop(args...)` | Recompute, bypassing the in-memory cache.                          |
+
+`@memo! obj.prop(args...)` is an explicit equivalent of the bare cached call.
+It is useful when code wants to emphasize caching, or when wrapping an
+expression whose callees may or may not be `IndexableProperty` values.
+
+!!! note "`obj.prop` (no call) returns the wrapper"
+    Bare `obj.prop` on an indexed property does **not** invoke the body. It
+    returns an `IndexableProperty` wrapper that you can pass around (to
+    `fetchindex`, `entries`, etc.). To compute, append `(args...)`:
+    ```julia
+    a.filter            # IndexableProperty :filter (Dict(...))
+    a.filter(iseven)    # [2, 4]              — cached
+    @fresh a.filter(iseven)  # [2, 4]         — recomputed
+    fetchindex(a.filter, (iseven,)) do rv, status; … end  # non-blocking
+    ```
+
+Multiple methods participate in normal Julia dispatch:
+
+```julia
+greet(name::String) = "Hello, $(name)!"
+greet(n::Int)       = "Hello, person #$(n)!"
+```
+
+!!! warning "Use call syntax, not bracket syntax"
+    - **Declaration:** always `prop(i; kw=default) = …`, never
+      `prop[i] = …`.
+    - **Access:** always `obj.prop(i; kw=v)`, `@memo! obj.prop(i; kw=v)`,
+      or `@fresh obj.prop(i; kw=v)`. The former bracket access API was removed.
+
+#### Zero-arg call vs plain property
+
+```julia
+timestamp = time()                 # plain: cached once on first read
+now()     = time()                 # indexed: obj.now() caches by default
+@fresh obj.now()                   # recompute the zero-arg property
+```
+
+### Multi-LHS destructuring
+
+A single RHS can introduce several properties at once. The group is computed
+once into a hidden helper property; individual members extract from it.
+
+```julia
+@dynamicstruct struct Grad
+    x::Float64
+    val, grad = (f(x), df(x))                      # positional: by index
+    (; val, grad) = (; val=f(x), grad=df(x))       # named: by field
+    (; x_val<=val, x_grad<=grad) = autodiff(x)     # per-field rename
+    (; x_<=(val, grad)) = autodiff(x)              # prefix shorthand
+    @cached a, b = expensive()                     # macros apply to the group
+end
+```
+
+Read `<=` as "from": `x_val<=val` means "property `x_val` extracted from
+field `val`". When the RHS of a *named* destructure is a bare symbol
+(`(;a, b) = config`), no helper is generated — extractors hit `config.a` /
+`config.b` directly.
+
+## Bare-name resolution and `__self__`
+
+Inside a property RHS, any bare name matching another field or property is
+rewritten to `__self__.<name>`. The generated method is roughly:
+
+```julia
+@dynamicstruct struct Foo
+    a::Int
+    b = a * 2
+end
+
+# Generated (simplified):
+DynamicObjects.compute_property(__self__::Foo, ::Val{:b}; kwargs...) =
+    __self__.a * 2
+```
+
+`__self__` is also visible as a bare symbol — useful for explicit API calls
+that take the object: `@cache_path(__self__.result)`,
+`fetchindex(__self__.fits, key)`, etc.
+
+### Scoping rules
+
+`let`-bindings, lambda parameters, comprehension/`for`-loop iterators,
+`function` argument names, `try`/`catch` variables, and `local`-declared
+names are all left alone:
+
+```julia
+evens = let items = filter(iseven, items)   # outer `items` → __self__.items
+    sum(items)                               # inner `items` is the let-binding
+end
+mapped = map(x -> x * 2, items)              # `x` is local; `items` rewrites
+totals = [sum(row) for row in items]         # `row` local; `items` rewrites
+```
+
+### "Assignment shadows property" error
+
+An assignment to a name that is also a property of the surrounding struct is
+a compile-time error. DynamicObjects does not support assigning property
+values after construction. Declare a local explicitly:
+
+```julia
+@dynamicstruct struct Counter
+    @cached count = 0
+    safe = begin
+        local count = 0     # local, doesn't touch the cache
+        for _ in 1:10
+            count += 1
+        end
+        count
+    end
+end
+```
+
+`let count = …` works for the same reason.
+
+## Caching
+
+### In-memory cache
+
+Every derived property's value is stored in an instance-level
+`PropertyCache` after first compute. The backing cache is always a
+`ThreadsafeDict`: concurrent requests for one key share the same in-flight
+computation. The former `cache_type` macro/constructor option was removed.
+
+### Constructor kwargs as cache overrides
+
+Any kwargs you pass to the constructor are written into the cache as
+pre-populated values. Same goes for [`remake`](@ref):
+
+```julia
+p  = Point(3.0, 4.0; r=10.0)   # p.r returns 10.0 without computing
+p2 = remake(p; r=99.0)         # same fields, override r
+```
+
+### Disk caching: `@cached`
+
+`@cached prop = expr` persists the value to disk under
+`joinpath(cache_base, hash, "<prop>.sjl")`:
 
 ```julia
 @dynamicstruct struct Experiment
@@ -60,219 +264,522 @@ Mark a property `@cached` to additionally persist it to disk:
 end
 
 e = Experiment(1_000_000)
-e.result    # computed and written to cache/
-e2 = Experiment(1_000_000)
-e2.result   # loaded from disk (same n → same hash → same path)
+e.result                       # computes, writes to "cache/<hash>/result.sjl"
+Experiment(1_000_000).result   # loads from disk on a fresh instance
 ```
 
-The cache location is controlled by `cache_base` (defaults to `"cache"`) and
-`cache_path` (defaults to `joinpath(cache_base, hash_of_fields)`).
-
-### Indexable properties
-
-Use bracket syntax to define properties that take indices:
+`@cached` works on indexed properties too — each `(args, kwargs)` tuple is
+keyed and persisted independently:
 
 ```julia
-@dynamicstruct struct Grid
-    f[i, j] = i + 10 * j
-    label(i, j) = "cell ($i, $j)"           # call syntax
-    @cached g[i, j] = i^2 + j^2             # each (i,j) pair cached to disk
-end
-
-grid = Grid()
-grid.f[1, 2]       # 21        — cached per index
-grid.label(1, 2)    # "cell (1, 2)" — computed fresh each call
+@cached fit(seed) = run_fit(seed)   # cache/<hash>/fit_<arg-hash>.sjl
 ```
 
-Both bracket and call syntax define indexable properties — the difference is
-in the calling convention:
+#### Where the file lives
 
-- `obj.prop[args...]` caches the result per index (same args → same result).
-- `obj.prop(args...)` computes fresh each time (the cache entry is popped after access).
-
-Call-syntax properties can also accept keyword arguments:
-
-```julia
-@dynamicstruct struct Formatter
-    format(x; digits=2) = round(x; digits)
-end
-
-f = Formatter()
-f.format(π)              # 3.14
-f.format(π; digits=4)    # 3.1416
-```
-
-### Dynamic dispatch on indexable properties
-
-Since indexable properties generate standard Julia `compute_property` methods,
-they participate in Julia's multiple dispatch.  You can define multiple
-signatures for the same property name:
+`cache_path` defaults to `joinpath(cache_base, hash)` where `cache_base`
+defaults to `"cache"` and `hash` is derived from `hash_fields`. By default
+`hash_fields` is the tuple of all fixed fields. Override either to relocate
+caches or to narrow the hash:
 
 ```julia
-@dynamicstruct struct Greeter
-    greeting = "Hello"
-    greet(name::String) = "$(greeting), $(name)!"
-    greet(n::Int)       = "$(greeting), person #$(n)!"
-end
-
-g = Greeter()
-g.greet("Alice")   # "Hello, Alice!"
-g.greet(42)        # "Hello, person #42!"
-```
-
-This works because each definition emits a separate method with the appropriate
-type signature, just like ordinary Julia function definitions.
-
-### How property references work (`__self__`)
-
-When writing the RHS of a derived property, bare names that match any
-property or field of the struct are **automatically rewritten** to
-`__self__.<name>`. The generated method looks like:
-
-```julia
-# What you write:
 @dynamicstruct struct Foo
     a::Int
-    b = a * 2
+    b::Int
+    hash_fields = (a,)              # `b` is not part of the cache key
+    cache_base  = "/mnt/cache"
+    @cached result = a + b
 end
-
-# What gets generated (simplified):
-DynamicObjects.compute_property(::Val{:b}, __self__::Foo) = __self__.a * 2
 ```
 
-This means `__self__` is available as a bare symbol in any property RHS —
-it's the parameter name of the generated method. You normally don't need
-it directly, but it's required for API calls like `get_cache_status`:
+Inside `hash_fields`, any `@dynamicstruct` value is replaced by its own
+stable `.hash` string before hashing — so nested DOs don't leak their full
+serialised representation into the parent hash.
+
+#### Versioning a cache: `@cached v"2"`
+
+Bumping `v"…"` invalidates that property's disk file even when the inputs
+hash the same — useful when you change the property body and don't want
+stale `.sjl` files to load:
+
+```julia
+@cached v"2" result = improved_algorithm(n)
+```
+
+The version mixes into the cache filename
+(`result_v2.sjl`); old `result.sjl` files just sit there until cleared.
+
+#### Disk-write locking: `__strict__`
+
+`__strict__ = true` (the default) makes `@cached` writes go through a per-path
+`ReentrantLock` so concurrent computations of the same key never race on the
+file. Set `__strict__ = false` if you've already coordinated externally and
+want to skip the lock.
+
+### `@persist`: write the in-memory value to disk
+
+`@cached` reads from disk on first access and writes after computing. If you
+later mutate a mutable value in place, the change stays in RAM until you flush
+it:
+
+```julia
+push!(obj.result, new_item)
+@persist obj.result             # plain
+@persist obj.data(url)          # indexed (call form — preferred)
+```
+
+### `@memo!`: explicit cached access
+
+Bare indexed calls cache by default. `@memo! expr` rewrites calls inside
+`expr` through `maybememoize!`, making that default explicit without requiring
+the callee to be an `IndexableProperty`. See
+[indexed properties](#indexed-properties).
+
+### Inspecting and clearing caches
+
+| Macro / function                   | Returns                                             |
+|------------------------------------|-----------------------------------------------------|
+| `@cache_status obj.result`         | `:unstarted` / `:started` / `:ready`                |
+| `@is_cached obj.result`            | `true` if the disk cache file is `:ready`           |
+| `@cache_path obj.result`           | The on-disk path                                    |
+| `@clear_cache! obj.result`         | Drop in-memory + delete all on-disk files           |
+| `@clear_cache! obj.result(key)`    | Drop a single index                                 |
+| `clear_mem_caches!(obj)`           | Drop every in-memory entry on `obj`                 |
+| `clear_disk_caches!(obj)`          | Delete every `@cached` file under `obj.cache_path`  |
+| `clear_all_caches!(obj)`           | Both                                                |
+
+Indexed forms use call syntax too: `@is_cached obj.result(key)`,
+`@cache_path obj.fit(2; seed=42)`, `@clear_cache! obj.result(key)`. The
+inspection macros also accept the legacy bracket form, but prefer parens —
+it reads as "inspect this call".
+
+These macros also work *inside* a `@dynamicstruct` body — drop the
+object prefix:
 
 ```julia
 @dynamicstruct struct App
-    @cached data[url] = fetch(url)
-    loader[url] = begin
-        status = DynamicObjects.get_cache_status(__self__, :data, url)
-        status == :ready ? data[url] : "Loading..."
-    end
+    @cached result(key) = expensive(key)
+    summary(key) = @is_cached(result(key)) ? "done" : "pending"
 end
 ```
 
-### Scoping rules
+## Inline nested structs
 
-Not every bare name gets rewritten — `let` bindings and lambda parameters
-are treated as local and left alone, even if they shadow a property:
+Child DOs can be defined directly inside a parent body. They get a
+`__parent__` field auto-wired and can reference any non-shadowed parent
+property by bare name.
+
+```julia
+@dynamicstruct struct Parent
+    x::Float64
+    y = x + 1
+
+    @struct sub = begin
+        z = x + y                          # x, y forwarded from parent
+    end
+
+    @struct weighted(id; scale=2, bias) = begin
+        total = x * id * scale + bias      # id, scale, bias become child properties
+    end
+end
+
+p = Parent(1.0)
+p.sub.z                                # 3.0
+p.weighted(3; bias=1).total            # cached child (default scale=2)
+p.weighted(3; bias=1, scale=5).total   # distinct cached key
+```
+
+- **`@struct name = begin … end`** — singleton child, one instance per parent.
+- **`@struct name(args...; kw...) = begin … end`** — one cached child per
+  `(args, kwargs)` tuple. Args/kwargs become child properties and are
+  prepended to the child's auto-`hash_fields`, so distinct call values
+  produce distinct cache directories. Required kwargs (no default) are
+  enforced at the parent's call site.
+
+Older forms `name = struct Name … end`, bare `struct Name … end`, and
+`name(idx) = struct Name … end` still work; `@struct` is just a marker
+that auto-generates the child name. In every form:
+
+- The parent's properties (including those introduced by destructuring)
+  auto-forward into the child.
+- The child's `__status__` is auto-wired as a `__substatus__` of the
+  parent. Opt out by declaring the child's own `__status__` (e.g.
+  `__status__ = nothing` to disable, or `__status__ = __parent__.__status__`
+  to inherit without a new node).
+
+`__parent__` is also reachable explicitly — useful in deeply nested chains
+(`__parent__.__parent__.pipeline`).
+
+### Property docstrings (with `$kwarg` interpolation)
+
+A string immediately above a property declaration overrides
+`_property_description(o, ::Val{:name}, args...; kwargs...)`. That
+description is what `__substatus__` reads when constructing a Treebars
+progress label, and what `PropertyComputationError` puts in its header.
+`$` interpolation resolves against *call-site* values, not declared defaults:
+
+```julia
+"Pathfinder(maxiters=\$maxiters)"
+pathfinder(instance, init; rng=Xoshiro(42), maxiters=100) =
+    initialize_mcmc(instance, init; rng, progress=__status__, maxiters)
+```
+
+`obj.pathfinder(m, init; maxiters=500)` shows
+`Pathfinder(maxiters=500)`, not the default. Works at any nesting depth.
+
+## Async access
+
+Cached access on an indexed property (`obj.prop(args...)`):
+
+1. Locks the cache.
+2. If the value is present → returns it.
+3. If work for the same key is in flight → waits on its shared condition.
+4. Otherwise → starts a fresh background computation and registers it.
+
+After the lock is released, the access waits for the shared result and
+returns the result. If the task throws, the cache slot stays in the failed
+state until `retry_failed=true` clears it on the next access.
+
+### `fetchindex` — non-blocking peek
+
+```julia
+fetchindex(app.results, key) do rv, status
+    if rv isa Pending
+        render_progress(status)        # still running
+    else
+        render(rv)                     # done
+    end
+end
+
+fetchindex(app.results, key; force=true) do rv, status
+    # `force=true` clears in-memory + on-disk first
+end
+```
+
+The `(rv, status)` callback receives a [`Pending`](@ref) handle while work is
+running or the cached value when complete, plus the substatus object (or
+`nothing`). `fetch(rv)` blocks and rethrows a recorded failure. This is the
+contract used by HTMX-style UIs that poll a "running" page until the result
+drops in.
+
+### Status and enumeration
+
+| Function                              | Purpose                                                              |
+|---------------------------------------|----------------------------------------------------------------------|
+| `getstatus(ip, indices...)`           | Current substatus, or `nothing`                                      |
+| `entries(ip)`                         | Vector of `(; key, state, status, value)` for *all* entries          |
+| `cached_entries(ip)`                  | Just the completed entries, as `(key, value)` pairs                  |
+
+`state` from `entries` is one of `:running`, `:failed`, or `:done`.
+Cancellation is not supported: DynamicObjects no longer retains the compute
+task after launching it.
+
+### Treebars progress: `__status__` and `__substatus__`
+
+Two conventional properties hook DO into a progress tree:
+
+- `__status__` — root progress node, default `nothing`.
+- `__substatus__(name, args...; kwargs...)` — per-property child node hook.
+
+Treebars.jl is a direct dependency and provides the default `__substatus__`
+that creates a child progress node initialised from the
+property's `_property_description`. Lifecycle hooks
+(`_finalize_substatus!` / `_fail_substatus!`) wire the computation into
+the tree's init/finalize symmetry.
+
+```julia
+using DynamicObjects, Treebars
+
+@dynamicstruct struct App
+    __status__ = initialize_progress!(:state; description="App")
+
+    "fit($key)"
+    fit(key) = expensive(key; progress=__status__)
+end
+
+app = App()
+fetchindex!(app.__status__, app.fit, "k1")   # extension method
+```
+
+Inside any property body, `__status__` is bound to the relevant node — the
+root for plain access, the per-key substatus for cached access on a
+`ThreadsafeDict` (i.e. `obj.prop(key)`). Pass it to your inner code
+via the `progress=` kwarg of whatever long-running API you call.
+
+`__substatus__` only fires on the **cached** access path
+(`obj.prop(key)` or `@memo! obj.prop(key)`). Explicit `@fresh` access and
+scalar property access don't trigger it.
+
+## Construction and `remake`
+
+```julia
+p  = Point(3.0, 4.0)             # positional fixed fields
+p2 = Point(3.0, 4.0; r=10.0)     # kwargs override the cache
+p3 = remake(p; x=5.0)            # change a fixed field; derived recompute
+p4 = remake(p; r=99.0)           # change a cached value (not a fixed field)
+```
+
+`remake` separates kwargs into "fixed-field updates" and "cache overrides",
+so it works for either purpose without you having to know which is which.
+
+## Errors: `PropertyComputationError`
+
+If a property body throws, the exception is wrapped in a
+`PropertyComputationError` that records the property name, type, indices,
+and kwargs:
+
+```
+PropertyComputationError: computing `pathfinder(instance, init; maxiters=500)` on App
+  Caused by: ArgumentError(...)
+    <inner stacktrace>
+```
+
+`unwrap_error(err)` strips `TaskFailedException` /
+`CompositeException` / nested `PropertyComputationError` layers to reach the
+root cause — handy when surfacing errors in a UI.
+
+## Revise compatibility
+
+Everything inside a `@dynamicstruct` body is hot-reloadable: property
+bodies, added / removed / renamed derived properties, indexed signatures,
+nested inline structs, and macro-decorated properties all pick up on save.
+
+Limits inherited from Julia + Revise:
+
+- Adding, removing, or reordering **fixed fields** changes the underlying
+  struct; you'll need to rename it (`MyStructV2`) or restart the session.
+- `const` bindings can't be redefined in-place — don't use `const` for
+  things that change.
+- New deps in `Project.toml` / `Manifest.toml` require a restart.
+
+After hot-reloading, in-memory caches still hold values computed by the *old*
+methods. Call `clear_mem_caches!(obj)` to force recomputation against the
+new code without touching `@cached` files.
+
+## Debugging
+
+### Where did this error come from?
+
+Property bodies execute lazily — the throw happens at the access site, not the declaration site. `PropertyComputationError` always tells you *which* property and *which* arguments triggered the failure:
+
+```
+PropertyComputationError: computing `pathfinder(instance, init; maxiters=500)` on App
+  Caused by: ArgumentError("…")
+    <inner stacktrace>
+```
+
+When the error percolates up through a chain (e.g. a property that called another that called another), you'll see nested `PropertyComputationError` frames. Use `unwrap_error(err)` to skip past those plus `TaskFailedException` and `CompositeException` to reach the original cause:
+
+```julia
+try
+    obj.failing_pipeline
+catch err
+    root = unwrap_error(err)        # the actual ArgumentError, not the wrapper
+    @error "pipeline failed" exception=(root, catch_backtrace())
+end
+```
+
+This is exactly what you want when surfacing errors in a UI: the `PropertyComputationError` headers tell the user where the failure happened in the data dependency tree, while `unwrap_error(err)` gives the underlying cause for log/diagnostic display.
+
+### Cycle detection (or rather: the lack of it)
+
+A property cycle (`b = c + 1; c = b - 1`) is **not** detected — it stack-overflows on access. The Julia trace ends with deeply repeated frames in `compute_property`. If you see this:
+
+```
+StackOverflowError:
+Stacktrace:
+ [1] compute_property(__self__::Foo, ::Val{:b})
+ [2] compute_property(__self__::Foo, ::Val{:c})
+ [3] compute_property(__self__::Foo, ::Val{:b})
+ [4] compute_property(__self__::Foo, ::Val{:c})
+ ...
+```
+
+…check for circular dependencies between properties.
+
+### Inspecting in-flight tasks
+
+For indexed properties, `entries(ip)` returns a vector of `(; key, state, status, value)` for every key seen so far — `:running`, `:failed`, or `:done`:
+
+```julia
+julia> entries(app.fit)
+3-element Vector:
+ (key = ("k1",), state = :done,    status = nothing, value = …)
+ (key = ("k2",), state = :running, status = ProgressNode(…), value = Pending(…))
+ (key = ("k3",), state = :failed,  status = nothing, value = ErrorException(…))
+```
+
+`getstatus(ip, args...)` returns the substatus of a single key (or `nothing` if absent).
+
+### Cache state inspection
+
+For a single property:
+
+```julia
+@cache_status obj.result        # :unstarted / :started / :ready
+@is_cached    obj.result        # true if disk cache is :ready
+@cache_path   obj.result        # absolute on-disk path
+```
+
+For an indexed property, append the key:
+
+```julia
+@cache_status obj.fit("seed-1")
+@is_cached    obj.fit("seed-1")
+@cache_path   obj.fit("seed-1")
+```
+
+Inside a `@dynamicstruct` body, drop the object prefix:
 
 ```julia
 @dynamicstruct struct App
-    items = [1, 2, 3, 4]
-    evens = let items = filter(iseven, items)  # outer `items` → __self__.items
-        sum(items)                              # inner `items` is the local
-    end
-    mapped = map(x -> x * 2, items)           # `x` is local, `items` → __self__.items
+    @cached result(key) = expensive(key)
+    summary(key) = @is_cached(result(key)) ? "done" : "pending"
 end
 ```
 
-### Mutating the cache (`setproperty!`)
+### Nested DO hashing
 
-Derived properties can be overwritten at runtime:
-
-```julia
-p = Point(3.0, 4.0)
-p.r       # 5.0
-p.r = 99
-p.r       # 99
-```
-
-Inside a property RHS, writing `prop = value` is rewritten to
-`__self__.prop = value`, which calls `setproperty!` and updates the
-in-memory cache:
+When a fixed field is itself a `@dynamicstruct`, its `.hash` field is substituted into the parent's hash inputs (so nested DOs don't bloat the parent's serialised hash key). To check what a given object's hash and cache path will be:
 
 ```julia
-@dynamicstruct struct Counter
-    @cached count = 0
-    increment = begin
-        count = count + 1   # rewritten to: __self__.count = __self__.count + 1
-        count
-    end
-end
+obj.hash         # the cache key
+obj.cache_path   # joinpath(obj.cache_base, obj.hash)
 ```
 
-### Persisting cache changes (`@persist`)
+Override `hash_fields` to narrow the hash, or `cache_base` to relocate caches.
 
-When you mutate a `@cached` property via assignment, the change only
-affects the in-memory cache. Use `@persist` to serialise the current
-value back to disk:
+### Force recomputation after Revise
+
+After `Revise` hot-reloads a property body, the in-memory cache still holds values produced by the *old* method. To recompute against the new code without touching `@cached` files on disk:
 
 ```julia
-@dynamicstruct struct Timer
-    @cached running = false
-    @cached current_log = nothing
-
-    toggle = begin
-        running = !running
-        @persist running
-        if !running
-            current_log = nothing
-            @persist current_log
-        end
-    end
-end
-
-t = Timer()
-t.toggle    # running = true, persisted to disk
-# In a new session:
-t2 = Timer()
-t2.running  # true — loaded from disk
+clear_mem_caches!(obj)        # wipe the in-memory PropertyCache
+obj.result                    # recompute with the new body
 ```
 
-`@persist` also works for indexed cached properties: `@persist data[url]`.
-
-### Constructor kwargs as cache overrides
-
-Keyword arguments pre-populate the cache, overriding any derived property:
+`clear_mem_caches!` only walks the object you pass it — for nested children, walk them too:
 
 ```julia
-p = Point(3.0, 4.0; r=10.0)
-p.r  # 10.0 — override, not computed
+clear_mem_caches!(parent)
+clear_mem_caches!(parent.sub)                                          # singleton child
+foreach(clear_mem_caches!, last.(cached_entries(parent.weighted)))     # cached indexed children
 ```
 
-### remake
+## Reflection and application declaration graphs
 
-`remake` creates a new instance with some fields changed:
+`declaration_graph(App)` turns ordinary `@dynamicstruct` declarations into a
+deterministic architecture graph without constructing `App` or evaluating a
+property. Its `dynamicobjects.declaration-graph/v1` schema contains stable type,
+property, and declared-domain nodes; containment, direct dependency, and domain
+descriptor edges; structured signatures/defaults/types; docs and options; and
+the complete captured RHS plus file/line provenance.
 
 ```julia
-e2 = remake(e; n=2_000_000)   # fresh instance, n changed, result recomputed
+graph = declaration_graph(App)
+graph.root
+property_id = declaration_node_id(graph, App, :result)
+property_node = only(node for node in graph.nodes if node.id == property_id)
+property_node.metadata.source.code
+property_node.metadata.descriptor.dependencies
 ```
 
-Keyword arguments that don't match fixed fields are treated as cache
-overrides, same as the constructor:
+Use the lookup helper for links and deep-link anchors instead of reproducing the
+ID encoding. Duplicate same-name declarations are preserved and selected with
+`declaration=2`, etc.
+
+Framework and application packages can attach their own pure-data nodes without
+DynamicObjects learning their vocabulary. A contribution is a namespace plus
+node/edge vectors using the graph's uniform envelopes:
 
 ```julia
-e3 = remake(e; result=0.0)    # n unchanged, result pre-set to 0.0
+artifact = (;
+    namespace="myapp.models",
+    nodes=[(;
+        id="myapp:model:pk",
+        kind=:model,
+        label="PK model",
+        metadata=(;language=:stan),
+    )],
+    edges=[(;
+        id="myapp:edge:result-pk",
+        kind=:describes,
+        from=declaration_node_id(graph, App, :result),
+        to="myapp:model:pk",
+        metadata=(;),
+    )],
+)
+
+graph = declaration_graph(App; contributions=(artifact,))
 ```
 
-## Extended example
+DynamicObjects data comes first, then contributions in caller order. A
+fragment's namespace is provenance only: it never rewrites IDs. All node and
+edge IDs must be globally unique, including across fragments and between nodes
+and edges. Duplicate IDs and dangling endpoints fail immediately after all
+fragments have been merged, so one fragment may explicitly link to a node in a
+later fragment.
 
-The `@dynamicstruct` macro is particularly useful for computational experiments
-where some steps are expensive and should be cached:
+Declaration tools can contribute type/property metadata in the same spirit as
+docstrings by extending `declaration_metadata`. The three-argument `Val` form
+can distinguish duplicate declarations:
 
 ```julia
-using DynamicObjects
-
-@dynamicstruct struct Analysis
-    data_path::String
-    n_samples::Int
-
-    # derived from fixed fields
-    data       = load_data(data_path)
-    subsample  = data[1:n_samples]
-
-    # expensive: cached to disk, keyed by (data_path, n_samples)
-    @cached fit    = run_model(subsample)
-    @cached report = summarise(fit)
-end
-
-a = Analysis("data.csv", 1000)
-a.report   # computes everything and caches fit + report
-
-# later, in a new session:
-a2 = Analysis("data.csv", 1000)
-a2.report  # loads fit and report from disk — no recomputation
+DynamicObjects.declaration_metadata(::Type{App}) = (;section=:analysis)
+DynamicObjects.declaration_metadata(::Type{App}, ::Val{:result}) =
+    (;artifact=:primary)
 ```
+
+Live state is deliberately separate. `declaration_observations(object, graph)`
+returns `dynamicobjects.declaration-observations/v1`, keyed only by declaration
+node IDs. It observes fixed/scalar root properties automatically and accepts
+explicit indexed call keys; it never computes a value:
+
+```julia
+overlay = declaration_observations(app, graph; calls=((;
+    node=declaration_node_id(graph, App, :result),
+    args=(:north,),
+    kwargs=(;draws=1000),
+),))
+```
+
+Nested or externally contributed nodes are omitted unless a higher-level
+composer explicitly binds an object for them. This keeps the static graph
+authoritative and makes enabling a live overlay incapable of changing the
+declaration topology.
+
+## Advanced
+
+### Pluggable key tracking: `KeyTracker`
+
+For `@cached` indexed properties, you sometimes want to enumerate *all*
+keys ever computed (e.g. to bound on-disk storage by deleting the
+least-recently used). The `KeyTracker` hook decides where that key set is
+persisted:
+
+| Tracker                          | Strategy                                                       |
+|----------------------------------|----------------------------------------------------------------|
+| `SharedFileTracker(path)` (default) | One `_keys.sjl` shared by every writer. Simple; not NFS-safe. |
+| `NoKeyTracker()`                 | No-op.                                                          |
+
+Override per-type / per-property:
+
+```julia
+DynamicObjects.key_tracker(o::MyType, ::Val{name}) where {name} =
+    NoKeyTracker()
+```
+
+`record!` and `load_keys` are the read/write API; recording is currently a
+no-op (the dispatch and storage hooks are wired in but the body in
+`_record_accessed_key` is intentionally disabled until concurrency-safe
+writes land — see the source for details).
+
+### Persistent collections
+
+| Type                                       | Purpose                                                                              |
+|--------------------------------------------|--------------------------------------------------------------------------------------|
+| `PersistentSet(path)`                      | Thread-safe `Set` that re-serialises on every `push!`/`pop!`.                        |
+| `LazyPersistentDict(path[, empty]; seed!)` | Threadsafe dict; backing file resolved lazily, loaded on first op (precompile-safe). |
+
+These are exposed as exports; you can use them outside `@dynamicstruct`
+contexts wherever they're useful.

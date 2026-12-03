@@ -6,10 +6,12 @@ makedocs(
     format   = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/DynamicObjects.jl",
         devurl = "dev",
+        devbranch = "pre-inference",
     ),
     pages = [
-        "Home"      => "index.md",
-        "API"       => "api.md",
+        "Home"    => "index.md",
+        "Gallery" => "gallery.md",
+        "API"     => "api.md",
     ],
     checkdocs = :none,
     warnonly = true,
@@ -27,6 +29,6 @@ end
 
 DocumenterVitepress.deploydocs(
     repo = "github.com/nsiccha/DynamicObjects.jl",
-    devbranch = "main",
+    devbranch = "pre-inference",
     push_preview = true,
 )

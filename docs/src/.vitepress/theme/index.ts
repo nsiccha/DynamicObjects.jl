@@ -12,8 +12,14 @@ import {
 import VersionPicker from "@/VersionPicker.vue"
 import AuthorBadge from '@/AuthorBadge.vue'
 import Authors from '@/Authors.vue'
+import Banner from '@/Banner.vue'
 
 import { enhanceAppWithTabs } from 'vitepress-plugin-tabs/client'
+
+// Static snapshot from HTMXObjects/assets/vitepress/htmxo-embed.ts at
+// 42dafa6f9527944a18fce5e5dfa2d8c80d596f99.
+// Re-sync this file and its companion CSS when the upstream assets change.
+import { setupHtmxoEmbed } from './htmxo-embed'
 
 import '@nolebase/vitepress-plugin-enhanced-readabilities/client/style.css'
 import './style.css' // You could setup your own, or else a default will be copied.
@@ -23,6 +29,7 @@ export const Theme: ThemeConfig = {
   extends: DefaultTheme,
   Layout() {
     return h(DefaultTheme.Layout, null, {
+      'layout-bottom': () => h(Banner),
       'nav-bar-content-after': () => [
         h(NolebaseEnhancedReadabilitiesMenu), // Enhanced Readabilities menu
       ],
@@ -35,6 +42,11 @@ export const Theme: ThemeConfig = {
     app.component('VersionPicker', VersionPicker);
     app.component('AuthorBadge', AuthorBadge)
     app.component('Authors', Authors)
+    // HTMXObjects embed wiring: data-hx-base resolution + SPA route
+    // re-process + .htmxo-embed link rewriting. DO defaults the proxy
+    // prefix to `/live-do` (matches the Vite proxy in config.mts and
+    // the committed recordings under public/live-do/).
+    setupHtmxoEmbed(router, { proxyPrefix: '/live-do' });
   }
 }
 export default Theme

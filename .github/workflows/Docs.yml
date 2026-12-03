@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+      - dev
+      - pre-inference
     tags: '*'
   pull_request:
 
@@ -30,7 +32,9 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v2
       - name: Install dependencies
-        run: julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+        run: |
+          git clone -b dev https://github.com/nsiccha/Treebars.jl.git
+          julia --project=docs -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="Treebars.jl")]); Pkg.instantiate()'
       - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
