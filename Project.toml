@@ -21,6 +21,7 @@ DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 DataFramesArrowExt = ["Arrow", "DataFrames"]
 
 [sources]
+SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl"}
 
 [compat]
@@ -30,6 +31,7 @@ Arrow = "2"
 DataFrames = "1"
 Malt = "1.5"
 ScopedValues = "1.6"
+SelectiveTests = "0.1.1"
 TestItemRunner = "1"
 Treebars = "0.1.6"
 julia = "1.10"
@@ -39,8 +41,9 @@ Arrow = "69666777-d1a9-59fb-9406-91d4454c9d45"
 DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
 [targets]
-test = ["Arrow", "DataFrames", "Logging", "Random", "Test", "TestItemRunner"]
+test = ["Arrow", "DataFrames", "Logging", "Random", "SelectiveTests", "Test", "TestItemRunner"]
