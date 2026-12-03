@@ -96,7 +96,7 @@ settled entry of an indexed property — is examined:
   values are examined for nested dynamic objects and tracked values;
 - a nested `@dynamicstruct` object (directly, as an indexed-property entry, as
   a `TrackedDirectory` value, or as an element of an array, tuple or dict) is
-  synced first, and its [`object_version`](@ref) compared the same way.
+  synced in the same call, and its [`object_version`](@ref) compared the same way.
 
 Where a version moved, the transitive [`dependents`](@ref) of that property are
 dropped — memory, and the disk entry of a `@cached` / `@mmap` dependent — so the
@@ -135,7 +135,9 @@ first `sync!` is still a change.
 Computes nothing: only values already in memory are examined, at the cost of one
 probe per tracked file plus a walk of the cached entries. Each object is synced
 once per call however many parents hold it; `__parent__` back-references are not
-followed. On a [`remount`](@ref) view it syncs the retained object and then
+followed. Cycles settle in one call: each changed object's version advances at
+most once, and an unchanged second call leaves both caches and versions alone.
+On a [`remount`](@ref) view it syncs the retained object and then
 drops the view's own copies of the dropped names, and its child views' copies
 of what they read of them. `sync!` of a value that is not
 a `@dynamicstruct` object returns `Symbol[]`: it holds no property cache.
@@ -149,7 +151,7 @@ function sync!(o)
     (_TRACKED_IN_USE[] && _is_dynamic_object(o)) || return Symbol[]
     _with_worker_invalidation(o) do address
         dropped = lock(_SYNC_LOCK) do
-            copy(first(_sync!(o, IdDict{Any,Any}())))
+            _sync!(o)
         end
         isempty(dropped) || _forward_invalidation(address, :sync!)
         dropped
@@ -160,43 +162,174 @@ const _SYNC_BACKREFS = (:__parent__, :__self__)
 
 _settled_snapshot(c::AbstractThreadsafeDict) = lock(c.lock) do; collect(pairs(c.cache)); end
 
-# Returns `(dropped, targets, moved)`: the names dropped from memory, every name
-# found stale, and the slots whose kept value observed a change (a remount view
-# drops its own copies of the stale names, and its children's reads of both).
-const _NOTHING_STALE = (Symbol[], Set{Symbol}(), Set{Symbol}())
+# One call observes the retained graph before dropping anything. Object-version
+# nodes notify their readers through a work queue, so a back edge discovered
+# before its object changes is not lost. Each node notifies once and each object
+# advances once; final stamps are written only after propagation settles.
+mutable struct _SyncNode
+    source::Union{Nothing,_SyncRecord,Tuple{UInt64,UInt64}}
+    children::Vector{_SyncNode}
+    readers::Vector{_SyncNode}
+    slots::Vector{Any}
+    moved::Bool
+end
+_SyncNode(source) = _SyncNode(source, _SyncNode[], _SyncNode[], Any[], false)
 
-function _sync!(o, visited)
-    source, shared = _remount_source(o)
-    source === o || return _sync_view!(o, source, visited)
-    record = _sync_record(shared)
-    # Also the cycle guard: an object still being synced reports nothing.
-    haskey(visited, record) && return visited[record]
-    visited[record] = _NOTHING_STALE
-    changed = Set{Symbol}()
-    for field in fieldnames(typeof(o))
-        (field === :cache || field in _SYNC_BACKREFS) && continue
-        _observe_slot!(changed, record, field, field, getfield(o, field), visited)
+mutable struct _SyncVisit
+    object::Any
+    shared::ThreadsafeDict
+    record::_SyncRecord
+    changed::Set{Symbol}
+    pending::Set{Symbol}
+    dropped::Vector{Symbol}
+    stale::Set{Symbol}
+    bumped::Bool
+    queued::Bool
+end
+
+struct _SyncSlot
+    visit::_SyncVisit
+    slot::Any
+    name::Symbol
+    id::UInt
+    node::_SyncNode
+end
+
+struct _SyncWalk
+    visits::IdDict{_SyncRecord,_SyncVisit}
+    nodes::IdDict{Any,Any}
+    slots::Vector{_SyncSlot}
+    queue::Vector{_SyncVisit}
+    views::IdDict{Any,_SyncVisit}
+    facts::IdDict{Type,Any}
+end
+_SyncWalk() = _SyncWalk(IdDict{_SyncRecord,_SyncVisit}(), IdDict{Any,Any}(),
+    _SyncSlot[], _SyncVisit[], IdDict{Any,_SyncVisit}(), IdDict{Type,Any}())
+
+function _sync_changed!(walk, visit, name)
+    name in visit.changed && return
+    push!(visit.changed, name)
+    push!(visit.pending, name)
+    if !visit.queued
+        visit.queued = true
+        push!(walk.queue, visit)
     end
-    for (name, value) in _settled_snapshot(shared)
-        name in _SYNC_BACKREFS && continue
-        if value isa IndexableProperty
-            for (key, entry) in _settled_snapshot(value.cache)
-                _observe_slot!(changed, record, (name, key), name, entry, visited)
+    nothing
+end
+
+function _sync_moved!(walk::_SyncWalk, visit::_SyncVisit)
+    visit.bumped && return
+    visit.bumped = true
+    visit.record.generation += UInt64(1)
+    node = get(walk.nodes, visit.record, nothing)
+    node === nothing && return
+    pending = _SyncNode[node]
+    while !isempty(pending)
+        observed = pop!(pending)
+        observed.moved && continue
+        observed.moved = true
+        for slot in observed.slots
+            _sync_changed!(walk, slot.visit, slot.name)
+        end
+        append!(pending, observed.readers)
+    end
+    nothing
+end
+
+function _sync_collect!(o, walk)
+    source, shared = _remount_source(o)
+    record = _sync_record(shared)
+    visit = get(walk.visits, record, nothing)
+    if visit === nothing
+        visit = _SyncVisit(source, shared, record, Set{Symbol}(), Set{Symbol}(),
+                           Symbol[], Set{Symbol}(), false, false)
+        walk.visits[record] = visit # before following children: object cycle guard
+        for field in fieldnames(typeof(source))
+            (field === :cache || field in _SYNC_BACKREFS) && continue
+            _sync_slot!(walk, visit, field, field, getfield(source, field))
+        end
+        for (name, value) in _settled_snapshot(shared)
+            name in _SYNC_BACKREFS && continue
+            if value isa IndexableProperty
+                for (key, entry) in _settled_snapshot(value.cache)
+                    _sync_slot!(walk, visit, (name, key), name, entry)
+                end
+            else
+                _sync_slot!(walk, visit, name, name, value)
             end
-        else
-            _observe_slot!(changed, record, name, name, value, visited)
         end
     end
-    isempty(changed) && return _NOTHING_STALE
-    # Bump even when nothing here was cached: a holder may have derived from the
-    # changed slot through this object (`length(store.files)`).
-    record.generation += UInt64(1)
-    # `@state` is never derived, so no observed change makes it stale; its
-    # ordinary dependents still drop.
-    targets = setdiff!(_dependents_of(typeof(o), changed), _state_names(typeof(o)))
-    dropped, stale = _drop_targets!(o, shared, record, targets; moved=changed)
-    isempty(dropped) || _trace_invalidation!(:sync!, o, dropped)
-    visited[record] = (dropped, stale, changed)
+    source === o || (walk.views[o] = visit)
+    visit
+end
+
+function _sync_slot!(walk, visit, slot, name, value)
+    node = _observe(value, walk)
+    node === nothing && return
+    observed = _SyncSlot(visit, slot, name, objectid(value), node)
+    push!(node.slots, observed)
+    push!(walk.slots, observed)
+    nothing
+end
+
+function _sync!(o)
+    walk = _SyncWalk()
+    root = _sync_collect!(o, walk)
+    versions = IdDict{_SyncNode,Tuple{UInt64,UInt64}}()
+    for slot in walk.slots
+        current, baseline = _sync_versions(slot.node, versions)
+        previous = get(slot.visit.record.stamps, slot.slot, nothing)
+        reference = previous !== nothing && first(previous) == slot.id ? last(previous) : baseline
+        reference == current || _sync_changed!(walk, slot.visit, slot.name)
+    end
+    next = 1
+    while next <= length(walk.queue)
+        visit = walk.queue[next]
+        next += 1
+        visit.queued = false
+        changed = visit.pending
+        visit.pending = Set{Symbol}()
+        isempty(changed) && continue
+        _sync_moved!(walk, visit)
+        facts = _type_facts(walk.facts, typeof(visit.object))
+        targets = setdiff!(_dependents_in(facts.dependencies, changed), facts.state, visit.stale)
+        dropped, stale = _drop_targets!(visit.object, visit.shared, visit.record, targets;
+                                       moved=changed, facts=walk.facts, syncwalk=walk)
+        append!(visit.dropped, dropped)
+        union!(visit.stale, stale)
+        isempty(dropped) || _trace_invalidation!(:sync!, visit.object, dropped)
+    end
+    # Evaluate the frozen observations with their objects' final generations.
+    # No second filesystem poll, object walk, or whole-graph fixed-point pass.
+    empty!(versions)
+    for slot in walk.slots
+        slot.name in slot.visit.stale && continue
+        slot.visit.record.stamps[slot.slot] = (slot.id, first(_sync_versions(slot.node, versions)))
+    end
+    local_dropped = Symbol[]
+    for (view, visit) in walk.views
+        dropped = _drop_view_copies!(view, visit.stale)
+        isempty(dropped) || _trace_invalidation!(:sync!, view, dropped)
+        _drop_view_child_reads!(view, union(visit.stale, visit.changed), :sync!)
+        view === o && append!(local_dropped, dropped)
+    end
+    sort!(unique!(append!(copy(root.dropped), local_dropped)))
+end
+
+function _sync_versions(node::_SyncNode, memo)
+    get!(memo, node) do
+        source = node.source
+        source isa _SyncRecord && return (source.generation, UInt64(1))
+        current = baseline = UInt64(0)
+        for child in node.children
+            c, b = _sync_versions(child, memo)
+            current = UInt64(hash(c, UInt(current)))
+            baseline = UInt64(hash(b, UInt(baseline)))
+        end
+        source === nothing && return (current, baseline)
+        isempty(node.children) && return source
+        (UInt64(hash(first(source), UInt(current))), UInt64(hash(last(source), UInt(baseline))))
+    end
 end
 
 # Drop `targets` from a retained object (`_drop_property!`) and forget their sync
@@ -214,7 +347,7 @@ end
 # held a value (in memory, or on disk with `stored`), and every name now unset.
 function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
                         moved=(), stored::Bool=false, repath::Bool=false, verb::Symbol=:sync!,
-                        facts=IdDict{Type,Any}())
+                        facts=IdDict{Type,Any}(), syncwalk=nothing)
     T = typeof(o)
     f = _type_facts(facts, T)
     inputs = keys(getfield(o, :cache).seed)
@@ -237,14 +370,14 @@ function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
             union!(reach, rekey)
             rekeyed = true
         end
-        holders = _drop_child_reads!(o, shared, record, reach; stored, verb, facts)
+        holders = _drop_child_reads!(o, shared, record, reach; stored, verb, facts, syncwalk)
         targets = setdiff!(_dependents_in(f.dependencies, holders), f.state, inputs, stale)
         reach = copy(targets)
     end
     repath = repath && f.derives_path
     rekeyed && maybepop!(shared, :__version_tag__)
     (rekeyed || repath) && maybepop!(shared, :__cache_path__)
-    (rekeyed || repath) && _drop_child_reads!(o, shared, record, (); stored, repath=true, verb, facts)
+    (rekeyed || repath) && _drop_child_reads!(o, shared, record, (); stored, repath=true, verb, facts, syncwalk)
     (sort!(unique!(dropped)), stale)
 end
 
@@ -256,13 +389,13 @@ end
 # anything went. Returns the names of `o`'s slots holding a child that dropped
 # something: what `o` derived from those slots is stale too.
 function _drop_child_reads!(o, shared::ThreadsafeDict, record::_SyncRecord, reach;
-                            stored::Bool, repath::Bool=false, verb::Symbol, facts)
+                            stored::Bool, repath::Bool=false, verb::Symbol, facts, syncwalk=nothing)
     holders = Set{Symbol}()
     isempty(reach) && !repath && return holders
     moves = IdDict{Any,Any}()
     for (slot, name, value, child) in _held_children(o, shared)
         from = get!(moves, child) do
-            _drop_parent_reads!(child, o, shared, reach; stored, repath, verb, facts)
+            _drop_parent_reads!(child, o, shared, reach; stored, repath, verb, facts, syncwalk)
         end
         from === nothing && continue
         push!(holders, name)
@@ -282,16 +415,23 @@ end
 # (`__parent__`, index arguments, overrides) and `@state` stay. Returns the
 # child's `object_version` before it moved, or `nothing` when nothing went.
 function _drop_parent_reads!(child, parent, pshared::ThreadsafeDict, reach;
-                             stored::Bool, repath::Bool, verb::Symbol, facts)
+                             stored::Bool, repath::Bool, verb::Symbol, facts, syncwalk=nothing)
     source, shared = _remount_source(child)
     targets = _parent_read_targets(_type_facts(facts, typeof(source)), source, shared, parent, pshared, reach)
     isempty(targets) && !repath && return nothing
     record = _sync_record(shared)
-    dropped, _ = _drop_targets!(source, shared, record, targets; stored, repath, verb, facts)
+    dropped, stale = _drop_targets!(source, shared, record, targets; stored, repath, verb, facts, syncwalk)
     isempty(dropped) && return nothing
     _trace_invalidation!(verb, source, dropped)
     from = record.generation
-    record.generation += UInt64(1)
+    if syncwalk === nothing
+        record.generation += UInt64(1)
+    else
+        visit = syncwalk.visits[record]
+        append!(visit.dropped, dropped)
+        union!(visit.stale, stale)
+        _sync_moved!(syncwalk, visit)
+    end
     from
 end
 
@@ -529,17 +669,6 @@ _computed_version_names(T::Type) = has_versioned_fields(T) ?
 _slot_name(slot::Symbol) = slot
 _slot_name(slot::Tuple) = first(slot)
 
-# A view syncs its retained object, then drops its own (view-local) copies of the
-# stale names: a context-dependent property derived from a changed shared slot
-# lives only in the view, never on the retained object.
-function _sync_view!(view, source, visited)
-    dropped, targets, moved = _sync!(source, visited)
-    local_dropped = _drop_view_copies!(view, targets)
-    isempty(local_dropped) || _trace_invalidation!(:sync!, view, local_dropped)
-    _drop_view_child_reads!(view, union(targets, moved), :sync!)
-    (sort!(union(dropped, local_dropped)), targets, moved)
-end
-
 # The children a view holds are views too, each with its own copies of what it
 # read of the view: drop those of `reach`, and so on down. (Their shared work is
 # the retained children's, which `_drop_child_reads!` reached.)
@@ -591,65 +720,62 @@ function _drop_view_copies!(view, targets)
     local_dropped
 end
 
-function _observe_slot!(changed, record, slot, name, value, visited)
-    observed = _observe(value, visited)
-    observed === nothing && return nothing
-    current, baseline = observed
-    id = objectid(value)
-    previous = get(record.stamps, slot, nothing)
-    record.stamps[slot] = (id, current)
-    reference = previous !== nothing && first(previous) == id ? last(previous) : baseline
-    reference == current || push!(changed, name)
-    nothing
+# Snapshots share tracked nodes, so a file is polled once and a tracked
+# collection containing itself terminates. Object nodes read only generations;
+# their fields are collected separately by `_sync_collect!`.
+function _observe(value, walk)
+    observed = _observe_element(value, walk)
+    observed === nothing || return observed
+    elements = _container_elements(value)
+    isempty(elements) ? nothing : _observe_elements(elements, walk)
 end
 
-# `(current, baseline)` versions of whatever is observable in `value`, or
-# `nothing`. The baseline is what a holder that never stamped this value must
-# assume its dependents saw.
-function _observe(value, visited)
-    observed = _observe_element(value, visited)
-    observed === nothing ? _observe_container(value, visited) : observed
+function _observe_element(value, walk)
+    if _is_dynamic_object(value)
+        source, shared = _remount_source(value)
+        record = _sync_record(shared)
+        node = get!(() -> _SyncNode(record), walk.nodes, record)
+        _sync_collect!(value, walk)
+        return node
+    end
+    _observe_tracked(value, walk)
 end
 
-_observe_element(value, visited) =
-    _is_dynamic_object(value) ? _observe_object(value, visited) : _observe_tracked(value, visited)
-
-function _observe_object(child, visited)
-    _sync!(child, visited)
-    # A fresh object starts at generation 1, so 1 is what a holder that derived
-    # from it before ever stamping it can have seen.
-    (object_version(child), UInt64(1))
+_observe_tracked(::Any, walk) = nothing
+_observe_tracked(f::TrackedFile, walk) = get!(walk.nodes, f.state) do
+    _SyncNode((tracked_version(f), lock(f.state.lock) do; f.state.observed; end))
 end
 
-_observe_tracked(::Any, visited) = nothing
-_observe_tracked(f::TrackedFile, visited) =
-    (tracked_version(f), lock(f.state.lock) do; f.state.observed; end)
-# A directory's memoized values may be objects holding tracked files of their own.
-function _observe_tracked(d::TrackedDirectory, visited)
+function _observe_tracked(d::TrackedDirectory, walk)
+    haskey(walk.nodes, d.state) && return walk.nodes[d.state]
+    walk.nodes[d.state] = nothing
     version = tracked_version(d)
-    baseline = lock(d.state.lock) do; d.state.observed; end
-    children = _observe_elements(lock(d.state.lock) do; collect(values(d.values)); end, visited)
-    children === nothing && return (version, baseline)
-    (UInt64(hash(version, UInt(first(children)))), UInt64(hash(baseline, UInt(last(children)))))
+    baseline, elements = lock(d.state.lock) do
+        d.state.observed, collect(values(d.values))
+    end
+    walk.nodes[d.state] = _observe_elements(elements, walk, (version, baseline))
 end
 
-function _observe_tracked(d::TrackedDict{K,V}, visited) where {K,V}
-    # One snapshot per sync, also terminating a dictionary containing itself.
-    haskey(visited, d.state) && return visited[d.state]
-    visited[d.state] = nothing
+function _observe_tracked(d::TrackedDict{K,V}, walk) where {K,V}
+    haskey(walk.nodes, d.state) && return walk.nodes[d.state]
+    walk.nodes[d.state] = nothing
     version, baseline, elements = _read_tracked(d) do entries
         (d.state.version, d.state.observed,
             _may_hold_observable(V) ? collect(values(entries)) : ())
     end
-    children = _observe_elements(elements, visited)
-    observed = children === nothing ? (version, baseline) :
-        (UInt64(hash(version, UInt(first(children)))), UInt64(hash(baseline, UInt(last(children)))))
-    visited[d.state] = observed
+    walk.nodes[d.state] = _observe_elements(elements, walk, (version, baseline))
 end
 
-function _observe_container(value, visited)
-    elements = _container_elements(value)
-    isempty(elements) ? nothing : _observe_elements(elements, visited)
+function _observe_elements(elements, walk, source=nothing)
+    node = source === nothing ? nothing : _SyncNode(source)
+    for element in elements
+        child = _observe_element(element, walk)
+        child === nothing && continue
+        node === nothing && (node = _SyncNode(nothing))
+        push!(node.children, child)
+        push!(child.readers, node)
+    end
+    node
 end
 
 # One level only: the elements of an array, tuple or dict that may be objects or
@@ -666,17 +792,6 @@ _container_elements(::Any) = ()
 
 _may_hold_observable(::Type{T}) where {T} = !isconcretetype(T) || T <: TrackedValue ||
     (hasfield(T, :cache) && fieldtype(T, :cache) <: PropertyCache)
-
-function _observe_elements(elements, visited)
-    current = baseline = nothing
-    for element in elements
-        observed = _observe_element(element, visited)
-        observed === nothing && continue
-        current = UInt64(hash(first(observed), UInt(something(current, 0))))
-        baseline = UInt64(hash(last(observed), UInt(something(baseline, 0))))
-    end
-    current === nothing ? nothing : (current, baseline)
-end
 
 # Drop one property of a retained object: its memory value (every entry of an
 # indexed property, emptied in place so a mounted view or destructured handle

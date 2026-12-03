@@ -14,6 +14,21 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.57
+
+- **Breaking:** Versioned inline children now store entries below
+  `parent_path/child_segment/child_version`. Their version selects their own
+  directory, and keeping only the latest version prunes only that child's old
+  versions. Existing entries at the former unversioned child path are recomputed
+  once; callers inspecting these paths must include the child version. Parent
+  and sibling entries, nonversioned children, and explicit path overrides retain
+  their existing layout.
+- `sync!` settles cyclic object and tracked-collection graphs in one call,
+  including remount views. It observes the retained graph before invalidation
+  and stamps final object versions after propagation. Each affected object's
+  version advances at most once per call; a second call with unchanged inputs
+  leaves values and versions unchanged.
+
 ## 0.5.55
 
 - Export `TrackedDict{K,V}` for application-owned mutable collections with
