@@ -27,6 +27,29 @@ end
 end
 end
 
+@testitem "an object held by a collection still observes that same collection" setup=[CyclicSyncFixtures] tags=[:core] begin
+mktempdir() do dir
+    paths = [joinpath(dir, string(i)) for i in 1:3]
+    foreach(i -> write(paths[i], string(i)), eachindex(paths))
+    links = TrackedDict{Symbol,Any}()
+    a = RingNode(TrackedFile(paths[1]; read=read_number, version=:hash), links)
+    b = RingNode(TrackedFile(paths[2]; read=read_number, version=:hash), links)
+    c = RingNode(TrackedFile(paths[3]; read=read_number, version=:hash), TrackedDict{Symbol,Any}())
+    links[:held] = b
+    links[:next] = b
+    @test (a.other, b.other) == (2, 2)
+    sync!(a)
+    @test (a.other, b.other) == (2, 2)
+    links[:next] = c
+    sync!(a)
+    @test (a.other, b.other) == (3, 3)
+    after = object_version.((a, b, c))
+    @test isempty(sync!(b))
+    @test isempty(sync!(a))
+    @test object_version.((a, b, c)) == after
+end
+end
+
 @testitem "one sync settles sibling cycles from any entry point" setup=[CyclicSyncFixtures] tags=[:core] begin
 for reverse_read in (false, true), root in (:parent, :a, :b)
     mktempdir() do dir

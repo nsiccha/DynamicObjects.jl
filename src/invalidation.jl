@@ -172,8 +172,9 @@ mutable struct _SyncNode
     readers::Vector{_SyncNode}
     slots::Vector{Any}
     moved::Bool
+    building::Bool
 end
-_SyncNode(source) = _SyncNode(source, _SyncNode[], _SyncNode[], Any[], false)
+_SyncNode(source) = _SyncNode(source, _SyncNode[], _SyncNode[], Any[], false, false)
 
 mutable struct _SyncVisit
     object::Any
@@ -748,30 +749,39 @@ end
 
 function _observe_tracked(d::TrackedDirectory, walk)
     haskey(walk.nodes, d.state) && return walk.nodes[d.state]
-    walk.nodes[d.state] = nothing
     version = tracked_version(d)
     baseline, elements = lock(d.state.lock) do
         d.state.observed, collect(values(d.values))
     end
-    walk.nodes[d.state] = _observe_elements(elements, walk, (version, baseline))
+    _observe_collection(d.state, elements, walk, (version, baseline))
 end
 
 function _observe_tracked(d::TrackedDict{K,V}, walk) where {K,V}
     haskey(walk.nodes, d.state) && return walk.nodes[d.state]
-    walk.nodes[d.state] = nothing
     version, baseline, elements = _read_tracked(d) do entries
         (d.state.version, d.state.observed,
             _may_hold_observable(V) ? collect(values(entries)) : ())
     end
-    walk.nodes[d.state] = _observe_elements(elements, walk, (version, baseline))
+    _observe_collection(d.state, elements, walk, (version, baseline))
 end
 
-function _observe_elements(elements, walk, source=nothing)
-    node = source === nothing ? nothing : _SyncNode(source)
+function _observe_collection(state, elements, walk, source)
+    node = _SyncNode(source)
+    node.building = true
+    # Publish before following objects: a held object's slot can observe this
+    # same collection. Only collection-to-collection back edges are omitted.
+    walk.nodes[state] = node
+    _observe_elements(elements, walk, node)
+    node.building = false
+    node
+end
+
+function _observe_elements(elements, walk, node=nothing)
     for element in elements
         child = _observe_element(element, walk)
         child === nothing && continue
         node === nothing && (node = _SyncNode(nothing))
+        node.source !== nothing && child.building && continue
         push!(node.children, child)
         push!(child.readers, node)
     end
