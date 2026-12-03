@@ -41,21 +41,25 @@ jobs:
           git clone -b main https://github.com/nsiccha/Treebars.jl.git "$RUNNER_TEMP/ci-deps/Treebars.jl"
           git clone https://github.com/nsiccha/SelectiveTests.jl.git "$RUNNER_TEMP/ci-deps/SelectiveTests.jl"
           git clone -b dogfood https://github.com/nsiccha/PrecompileTools.jl.git "$RUNNER_TEMP/ci-deps/PrecompileTools.jl"
+          git clone -b dogfood https://github.com/nsiccha/arrow-julia.git "$RUNNER_TEMP/ci-deps/Arrow.jl"
           julia --project=. -e '
             using Pkg, TOML
             treebars = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "Treebars.jl")
             selective_tests = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "SelectiveTests.jl")
             precompile_tools = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "PrecompileTools.jl")
+            arrow = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "Arrow.jl")
             project_path = Base.active_project()
             project = TOML.parsefile(project_path)
             run(`git -C $selective_tests checkout --detach $(project["sources"]["SelectiveTests"]["rev"])`)
             run(`git -C $precompile_tools checkout --detach $(project["sources"]["PrecompileTools"]["rev"])`)
+            run(`git -C $arrow checkout --detach $(project["sources"]["Arrow"]["rev"])`)
             project["sources"]["Treebars"] = Dict("path" => treebars)
             project["sources"]["SelectiveTests"] = Dict("path" => selective_tests)
             project["sources"]["PrecompileTools"] = Dict("path" => precompile_tools)
+            project["sources"]["Arrow"] = Dict("path" => arrow)
             open(io -> TOML.print(io, project), project_path, "w")
             Pkg.develop([PackageSpec(path=treebars), PackageSpec(path=selective_tests),
-                         PackageSpec(path=precompile_tools)])
+                         PackageSpec(path=precompile_tools), PackageSpec(path=arrow)])
             Pkg.instantiate()'
       - name: Run tests
         run: julia --project=. --color=yes -e 'using Pkg; Pkg.test(; coverage=true)'
