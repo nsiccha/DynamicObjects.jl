@@ -332,3 +332,93 @@ type does, and the declaration may not read the version (snag
     @test hash_over_default_fields !== nothing
     @test occursin("`__hash__` (transitively) reads `@versioned` property `content_version`", hash_over_default_fields)
 end
+
+@testitem "versioned inline children own only their version directories" tags=[:versioned] begin
+    @dynamicstruct struct InlineVersionParent
+        name::String
+        @cached own() = "parent-own"
+        @struct rows(selection) = begin
+            @versioned revision = "v1"
+            @cached payload = (selection, name, revision)
+        end
+        @struct single = begin
+            @versioned revision = "v1"
+            @cached payload = revision
+        end
+        @struct plain(selection) = begin
+            @cached payload = selection
+        end
+    end
+    mktempdir() do base
+        p = InlineVersionParent("p"; __cache_base__=base, __status__=nothing)
+        @test p.own() == "parent-own"
+        own = DynamicObjects.get_cache_path(p, :own)
+        north, south = p.rows(:north), p.rows(:south)
+        @test north.payload == (:north, "p", "v1")
+        north_path = north.__cache_path__
+        @test south.payload == (:south, "p", "v1")
+        south_file = DynamicObjects.get_cache_path(south, :payload)
+        @test isfile(own)
+        @test isdir(north_path)
+        @test isfile(south_file)
+        @test dirname(north_path) == joinpath(p.__cache_path__, DynamicObjects.cache_segment(:rows, :north))
+        @test basename(north_path) == north.__version_tag__
+
+        newer = remake(north; revision="v2")
+        @test newer.__cache_path__ != north_path
+        @test dirname(newer.__cache_path__) == dirname(north_path)
+        @test newer.payload == (:north, "p", "v2")
+        @test !isdir(north_path)
+        @test isfile(own) && isfile(south_file)
+        @test north.payload == (:north, "p", "v1") # other live memos are untouched
+
+        kept = remake(newer; revision="v3", __hold_recent_version__=false)
+        @test kept.payload == (:north, "p", "v3")
+        @test isdir(newer.__cache_path__) && isdir(kept.__cache_path__)
+        @test isfile(own) && isfile(south_file)
+
+        @test p.single.payload == "v1"
+        @test p.single.__cache_path__ == joinpath(p.__cache_path__,
+            DynamicObjects.cache_segment(:single), p.single.__version_tag__)
+        plain = p.plain(:north)
+        @test plain.payload === :north
+        @test plain.__cache_path__ == joinpath(p.__cache_path__, DynamicObjects.cache_segment(:plain, :north))
+        @test isfile(own) && isfile(south_file)
+    end
+end
+
+@testitem "an inline child's tracked version rekeys only its own storage" tags=[:versioned] begin
+    @dynamicstruct struct TrackedInlineParent
+        root::String
+        @cached own = "parent"
+        @struct rows(key) = begin
+            source = TrackedFile(joinpath(root, string(key)); read=p -> read(p, String), version=:hash)
+            @versioned revision = read(source)
+            @cached payload = string(key, ":", revision)
+        end
+    end
+    mktempdir() do root
+        write(joinpath(root, "north"), "v1")
+        write(joinpath(root, "south"), "s1")
+        p = TrackedInlineParent(root; __cache_base__=joinpath(root, "cache"), __status__=nothing)
+        @test p.own == "parent"
+        north, south = p.rows(:north), p.rows(:south)
+        @test north.payload == "north:v1"
+        @test south.payload == "south:s1"
+        own = DynamicObjects.get_cache_path(p, :own)
+        south_file = DynamicObjects.get_cache_path(south, :payload)
+        old = north.__cache_path__
+        sync!(p)
+        write(joinpath(root, "north"), "v2")
+        sync!(p)
+        @test north.payload == "north:v2"
+        @test north.__cache_path__ != old
+        @test !isdir(old)
+        @test isfile(own) && isfile(south_file)
+        @test south.payload == "south:s1"
+        @test isempty(sync!(p))
+        fresh_parent = TrackedInlineParent(root; __cache_base__=joinpath(root, "cache"), __status__=nothing)
+        @test fresh_parent.rows(:north).payload == "north:v2"
+        @test isfile(own) && isfile(south_file)
+    end
+end

@@ -407,7 +407,13 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             push!(seg_call_args, QuoteNode(prop_name))
             append!(seg_call_args, index_params)
             seg_call = Expr(:call, seg_call_args...)
-            push!(prepend, :(__cache_path__ = joinpath(__parent__.__cache_path__, $seg_call)))
+            # A versioned child owns the versions BELOW its segment. Without
+            # that final component, hold-most-recent prunes the parent's files
+            # and sibling children, and the child's version never selects a key.
+            push!(prepend, :(__cache_path__ =
+                DynamicObjects.has_versioned_fields(typeof(__self__)) ?
+                    joinpath(__parent__.__cache_path__, $seg_call, __self__.__version_tag__) :
+                    joinpath(__parent__.__cache_path__, $seg_call)))
         end
         child_body.args = vcat(prepend, child_body.args)
         push!(extracted_structs, child_struct)
