@@ -1,16 +1,28 @@
 [deps]
 AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
-DocumenterTools = "35a29f4d-8980-5a13-9543-d66fff28ecb8"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
+NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
+
+[sources.DocumenterVitepress]
+url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
+rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"
+
+[sources.NodeJS]
+url = "https://github.com/nsiccha/NodeJS.jl.git"
+rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
+
+[sources.AlgebraOfVega]
+rev = "9c981973de4f83272c922ce528baab016cb20e8f"
+url = "https://github.com/nsiccha/AlgebraOfVega.jl.git"
 
 [sources.DynamicObjects]
 path = ".."
-
-[sources.AlgebraOfVega]
-url = "https://github.com/nsiccha/AlgebraOfVega.jl"
-rev = "dev"
-
 [compat]
-AlgebraOfVega = "0.2.29"
+AlgebraOfVega = "0.2.96"
+Documenter = "1.20"
+DocumenterVitepress = "0.3.14"
+DynamicObjects = "0.5.54"
+NodeJS = "2.0.2"
+julia = "1.10"

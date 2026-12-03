@@ -21,19 +21,21 @@ DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 DataFramesArrowExt = ["Arrow", "DataFrames"]
 
 [sources]
+Arrow = {url = "https://github.com/nsiccha/arrow-julia.git", rev = "78b93c0a1f9475dbf09143b037e1ec2ea58012a9"}
+PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
-Treebars = {url = "https://github.com/nsiccha/Treebars.jl"}
+Treebars = {url = "https://github.com/nsiccha/Treebars.jl", rev = "main"}
 
 [compat]
 OrderedCollections = "1, 2"
-PrecompileTools = "1"
+PrecompileTools = "1.4"
 Arrow = "2"
 DataFrames = "1"
 Malt = "1.5"
 ScopedValues = "1.6"
 SelectiveTests = "0.1.1"
 TestItemRunner = "1"
-Treebars = "0.1.6"
+Treebars = "0.1.8"
 julia = "1.10"
 
 [extras]

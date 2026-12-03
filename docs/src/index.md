@@ -6,12 +6,16 @@ Install this documentation's development line from a terminal:
 
 ```sh
 julia -e 'using Pkg; Pkg.add([
+    PackageSpec(url="https://github.com/nsiccha/PrecompileTools.jl",
+                rev="e1198b45970f68eb507df5088696ce49684c7eff"),
     PackageSpec(url="https://github.com/nsiccha/Treebars.jl",
                 rev="main"),
     PackageSpec(url="https://github.com/nsiccha/DynamicObjects.jl",
                 rev="pre-inference")
 ])'
 ```
+
+The explicit PrecompileTools source preserves Julia 1.10 support.
 
 ```@example start
 using DynamicObjects
