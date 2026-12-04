@@ -27,6 +27,7 @@ SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev 
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl", rev = "main"}
 
 [compat]
+Mmap = "1.10"
 OrderedCollections = "1, 2"
 PrecompileTools = "1.4"
 Arrow = "2"
