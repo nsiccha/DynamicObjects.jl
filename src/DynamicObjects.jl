@@ -105,11 +105,19 @@ load(::Val{:serial}, path::AbstractString, ::Any) = Serialization.deserialize(pa
 
 # Serialize to a sibling file, then atomically replace the destination. Julia's
 # mv(force=true) first unlinks the destination, which a reader in another worker can see.
-function _atomic_save(fmt::Val, path::AbstractString, x, guard=nothing)
-    tmp = tempname(dirname(path); cleanup=false)
+_atomic_save(fmt::Val, path::AbstractString, x, guard=nothing) =
+    _atomic_write(tmp -> save(fmt, tmp, x), path, guard)
+
+# `write_tmp(tmp)` writes the complete new content to a fresh sibling of `path`;
+# only once it returns is that file renamed over `path`, so a writer that throws
+# or dies leaves `path` as it was. A bare file name lives in the working
+# directory, which `tempname` must be given as ".".
+function _atomic_write(write_tmp, path::AbstractString, guard=nothing)
+    dir = dirname(path)
+    tmp = tempname(isempty(dir) ? "." : dir; cleanup=false)
     published = false
     try
-        save(fmt, tmp, x)
+        write_tmp(tmp)
         published = if guard === nothing
             _replace_cache_file(tmp, path)
         else
@@ -127,7 +135,7 @@ end
 
 function _replace_cache_file(tmp, path)
     err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), tmp, path)
-    err < 0 && Base.uv_error("renaming cache file to $path", err)
+    err < 0 && Base.uv_error("renaming the written file to $path", err)
     true
 end
 
@@ -2828,6 +2836,51 @@ function subcache(pc::PropertyCache{<:MountedThreadsafeDict}, owner, ::Val{name}
     source_ip.cache
 end
 
+# --- Persistent stores ---
+#
+# `PersistentSet`, `LazyPersistentDict` and `SharedFileTracker` keep their data in one
+# serialized file and rewrite the whole file on every change, as `@persist` rewrites a
+# mutated cache entry. Unlike a computed disk-cache entry, such a file has no recompute
+# path: a torn write loses the data and makes the next load throw (snag
+# `persistentset-re-d5536a91`). Each change therefore writes the store's next content
+# through `_atomic_write` and applies it in memory only once the file is in place.
+
+# Raises when the wrapped stream takes fewer bytes than asked. A write larger than an
+# IOStream's buffer goes straight to the file, and on a full disk it can return normally
+# having written nothing (a 1 MiB array on Linux did); `Serialization` ignores the count,
+# so without this check a truncated store file would be renamed into place.
+struct _CheckedWrites{T<:IO} <: IO
+    io::T
+end
+_wrote(got, want) = got == want ? got :
+    error("incomplete write: the stream took $got of $want bytes (is the disk full?)")
+Base.write(w::_CheckedWrites, b::UInt8) = _wrote(write(w.io, b), 1)
+Base.unsafe_write(w::_CheckedWrites, p::Ptr{UInt8}, n::UInt) = _wrote(unsafe_write(w.io, p, n), n)
+
+# The bytes `Serialization.serialize(path, data)` writes, checked complete once closed.
+function _save_store_file(path::AbstractString, data)
+    n = open(path, "w") do io
+        Serialization.serialize(_CheckedWrites(io), data)
+        position(io)
+    end
+    filesize(path) == n ||
+        error("incomplete write to $path: wrote $n bytes, but the file holds $(filesize(path))")
+    nothing
+end
+
+# Replace the store file at `path` with `data`, all or nothing. A symlinked store file is
+# replaced at its target, as the former in-place write did, and the new file keeps the
+# old one's permission bits.
+function _persist_store(path::AbstractString, data)
+    target = islink(path) && isfile(path) ? realpath(path) : path
+    mode = isfile(target) ? filemode(target) & 0o7777 : nothing
+    _atomic_write(target) do tmp
+        _save_store_file(tmp, data)
+        mode === nothing || chmod(tmp, mode)
+    end
+    nothing
+end
+
 # --- PersistentSet ---
 
 """
@@ -2835,6 +2888,14 @@ end
 
 A thread-safe `Set` that persists to disk via `Serialization`. Loads existing
 data from `path` on construction, or starts empty if the file doesn't exist.
+
+Each `push!` and `pop!` writes the whole set to a temporary file beside `path`
+and renames it over `path`, so the file always holds a complete set: a process
+that crashes or is killed mid-write, or a disk that fills, leaves the previous
+content in place. A write that throws leaves both the file and the in-memory
+set unchanged. A symlinked `path` is written at its target, and the file keeps
+its permission bits. The new file is not flushed to the device (`fsync`) before
+the rename, so an operating-system crash or power loss is outside this guarantee.
 """
 struct PersistentSet{P<:AbstractString,S<:AbstractSet}
     lock::ReentrantLock
@@ -2848,12 +2909,15 @@ end
 Base.push!(s::PersistentSet, item) = @lock s.lock begin
     item in s.data && return s
     isfile(s.path) && union!(s.data, Serialization.deserialize(s.path))
-    Serialization.serialize(s.path, push!(s.data, item))
+    _persist_store(s.path, push!(copy(s.data), item))
+    push!(s.data, item)
     s
 end
 Base.pop!(s::PersistentSet, item) = @lock s.lock begin
+    next = copy(s.data)
+    pop!(next, item)
+    _persist_store(s.path, next)
     pop!(s.data, item)
-    Serialization.serialize(s.path, s.data)
     s
 end
 Base.in(item, s::PersistentSet) = @lock s.lock item in s.data
@@ -2875,6 +2939,11 @@ itself is precompile-safe (no `mkpath`, no file I/O). The on-disk file is
 loaded on the first operation (double-checked under the lock), and the
 optional `seed!(data)` callback runs once after load if the dict is empty.
 Mutations persist to disk synchronously under the lock.
+
+Each mutation writes the whole dict to a temporary file beside the backing file
+and renames it over that file, as [`PersistentSet`](@ref) does: a crash, kill
+or full disk mid-write leaves the previous content, and a write that throws
+leaves both the file and the in-memory dict unchanged.
 
 `path` may be an `AbstractString` (fixed path) or a 0-arg function returning
 a `String`. Pass an ordered backing dict (e.g. `OrderedDict{K,V}()`) to
@@ -2922,17 +2991,24 @@ function _ensure_loaded!(d::LazyPersistentDict)
         if isempty(d.data)
             d.seed!(d.data)
             if !isempty(d.data)
-                _persist_unlocked!(d)
+                try
+                    _persist_unlocked!(d)
+                catch
+                    empty!(d.data)  # unseeded, so the next operation seeds again
+                    rethrow()
+                end
             end
         end
         d.loaded = true
     end
 end
 
-function _persist_unlocked!(d::LazyPersistentDict)
+# Persist `data`, the dict's content after a mutation the caller applies only once
+# this returns.
+function _persist_unlocked!(d::LazyPersistentDict, data=d.data)
     p = d.path_fn()
     mkpath(dirname(p))
-    Serialization.serialize(p, d.data)
+    _persist_store(p, data)
 end
 
 Base.keys(d::LazyPersistentDict) = (_ensure_loaded!(d); @lock d.lock collect(keys(d.data)))
@@ -2965,8 +3041,8 @@ Base.eltype(::Type{LazyPersistentDict{D}}) where {D<:AbstractDict} = eltype(D)
 function Base.setindex!(d::LazyPersistentDict, v, k)
     _ensure_loaded!(d)
     @lock d.lock begin
+        _persist_unlocked!(d, setindex!(copy(d.data), v, k))
         d.data[k] = v
-        _persist_unlocked!(d)
     end
     v
 end
@@ -2974,8 +3050,8 @@ end
 function Base.delete!(d::LazyPersistentDict, k)
     _ensure_loaded!(d)
     @lock d.lock begin
+        _persist_unlocked!(d, delete!(copy(d.data), k))
         delete!(d.data, k)
-        _persist_unlocked!(d)
     end
     d
 end
@@ -2985,8 +3061,8 @@ function Base.get!(f::Function, d::LazyPersistentDict, k)
     @lock d.lock begin
         haskey(d.data, k) && return d.data[k]
         rv = f()
+        _persist_unlocked!(d, setindex!(copy(d.data), rv, k))
         d.data[k] = rv
-        _persist_unlocked!(d)
         rv
     end
 end
@@ -3258,7 +3334,10 @@ abstract type KeyTracker end
     SharedFileTracker(path)
 
 Default strategy: all pods/processes share a single `_keys.sjl` file.
-Simple, but not safe for concurrent multi-process writes to NFS.
+Simple, but not safe for concurrent multi-process writes to NFS: each
+[`record!`](@ref) rewrites the file (through a temporary file renamed over it,
+so a reader never sees a partial file), and two processes recording at once can
+each drop the other's key.
 """
 struct SharedFileTracker <: KeyTracker
     path::String
@@ -3285,7 +3364,7 @@ function _record_key_to_path(path, key)
         existing = isfile(path) ? Serialization.deserialize(path) : Set()
         key in existing && return
         push!(existing, key)
-        Serialization.serialize(path, existing)
+        _persist_store(path, existing)
     end
     nothing
 end
@@ -3341,7 +3420,8 @@ function record_access!(ip::IndexableProperty{name}, key) where {name}
 end
 
 # Internal: record accessed key from getorcomputeproperty context
-# Disabled: key tracking files are not concurrency-safe and cause EOFError crashes
+# Disabled: key tracking files are not concurrency-safe: concurrent processes drop each
+# other's keys (before 0.5.58, a reader could also hit EOFError on a half-written file)
 function _record_accessed_key(o, name::Symbol, indices, kwargs)
     # record!(key_tracker(o, Val(name)), (indices, (;kwargs...)))
     nothing
@@ -3847,6 +3927,9 @@ Write the in-memory value of `o.prop` (or the indexed entry `o.prop(indices...)`
 back to its disk cache. Use after mutating a value in place when the property
 was declared with `@cached` and the on-disk copy is now stale relative to the
 in-memory copy.
+
+The value is written to a temporary file beside the cache entry and renamed over
+it, so a crash, kill or full disk mid-write leaves the previous entry in place.
 
 The legacy bracket form (`@persist o.prop[indices...]`) still works but is
 discouraged in new code — prefer call syntax.
@@ -4594,12 +4677,9 @@ macro dynamic_progress(progress_var, body)
     esc(_progress_rewrite(progress_var, body))
 end
 
-persist(v, args...; kwargs...) = begin
-    Serialization.serialize(
-        get_cache_path(args...; kwargs...),
-        v
-    )
-end
+# A value mutated in place since it was computed has no recompute path either: a
+# torn write would be recomputed from scratch, silently dropping the mutation.
+persist(v, args...; kwargs...) = _persist_store(get_cache_path(args...; kwargs...), v)
 
 """
     DynamicObjects.clear_cache!(o, name::Symbol) -> Vector{Symbol}

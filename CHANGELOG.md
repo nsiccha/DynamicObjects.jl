@@ -14,6 +14,21 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.58
+
+- `PersistentSet`, `LazyPersistentDict`, `SharedFileTracker` and `@persist`
+  write a store file all or nothing: each change writes the whole content to a
+  temporary file beside the store and renames it over the store. A process that
+  crashes or is killed mid-write, or a disk that fills, leaves the previous
+  content, where before it left a truncated file that the next load (for
+  example `PersistentSet(path)`) failed to read. A write the disk accepts only
+  in part (a full disk) now raises instead of being renamed into place. A
+  mutation whose write throws leaves the in-memory set or dict unchanged too.
+  The store file keeps its permission bits, and a symlinked store file is
+  written at its target. The new file is not flushed to the device (`fsync`)
+  before the rename, so an operating-system crash or power loss is outside this
+  guarantee.
+
 ## 0.5.57
 
 - **Breaking:** Versioned inline children now store entries below
