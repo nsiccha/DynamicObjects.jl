@@ -680,6 +680,13 @@ function report_stall(conn, w, pid, n, forwarded, call)
     println("  worker pid $pid exists: $alive; this process's handle: process_exited=",
             process_exited(proc), " exitcode=", proc.exitcode, " termsignal=", proc.termsignal)
     println("  stderr reader finished: ", istaskdone(w.stderr_task), "; toy lines forwarded: $forwarded of $n")
+    # Malt's exit loop polls `isrunning` each second and then fails the calls still waiting for
+    # a reply. On 1.10 aarch64 macOS its `sleep` has been woken with an error (Malt #97); an
+    # error other than EOFError ends that loop for good, and no call learns of the exit.
+    h = w.handle
+    replies = collect(values(h.expected_replies))
+    println("  Malt: isrunning=", DO.Malt.isrunning(h), ", replies awaited=", length(replies),
+            ", of them delivered=", count(isready, replies))
     # A worker that dies before acknowledging the request has it sent on to a fresh one.
     state = lock(conn.lock) do
         spawning = conn.spawning === nothing ? nothing : istaskdone(conn.spawning) ? :done : :running
@@ -694,15 +701,30 @@ function report_stall(conn, w, pid, n, forwarded, call)
         run(ignorestatus(`ps -o pid,ppid,stat,etime,wchan,command -p $pid`))
         # Native stacks of every worker thread; JIT frames show as addresses.
         Sys.isapple() && run(ignorestatus(`sample $pid 3 -mayDie`))
+    end
+    # Taken before anything is ended: Malt's exit loop stops by itself once it sees the worker
+    # gone. While it still runs it waits in `sleep` under `_exit_loop` (Malt.jl).
+    println("  this process's tasks, as the stall left them:")
+    flush(stdout)
+    ccall(:jl_print_task_backtraces, Cvoid, (Cint,), 0)   # to fd 2; 1.10 takes no argument
+    if alive
         println("  ending the worker with SIGKILL")
         ccall(:kill, Cint, (Cint, Cint), pid, 9)
         recovered = settles(() -> istaskdone(call), 60.0)
         println("  after SIGKILL the call ", recovered ? "returned $(outcome(fetch(call)))" : "still waits")
     end
-    if !istaskdone(call)
-        println("  this process's tasks:")
-        flush(stdout)
-        ccall(:jl_print_task_backtraces, Cvoid, (Cint,), 0)   # to fd 2; 1.10 takes no argument
+    # With the worker gone, only a dead exit loop leaves a reply unanswered. Answer them as that
+    # loop would: if the call then returns, the dead loop was the whole stall.
+    if !istaskdone(call) && !DO.Malt.isrunning(h)
+        waiting = filter(!isready, collect(values(h.expected_replies)))
+        if isempty(waiting)
+            println("  Malt answered every reply for the exited worker; the call still waits on DynamicObjects")
+        else
+            foreach(c -> put!(c, DO.Malt.WorkerResult(DO.Malt.MsgType.special_worker_terminated, nothing)), waiting)
+            recovered = settles(() -> istaskdone(call), 60.0)
+            println("  Malt never answered $(length(waiting)) replies for the exited worker; answered here, the call ",
+                    recovered ? "returned $(outcome(fetch(call)))" : "still waits")
+        end
     end
     flush(stdout)
 end
