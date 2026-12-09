@@ -661,8 +661,51 @@ end
 
 # Malt's own forwarding stopped reading once the worker was gone: of 200 lines written right
 # before a `SIGKILL`, 2 arrived. A crash report is written the same way.
+#
+# On Julia 1.10 aarch64 macOS (GitHub's macOS-latest), about one run in five never returned
+# from `t.shouts(n)`, and the job hung silently until GitHub's 6 h cancel (todo `1cktdqq`).
+# So the call is bounded. A stall prints what each process was doing, ends the worker and
+# fails the item. The report says whether the worker never died, or died unnoticed.
 @testitem "workers: what a worker wrote to stderr before it was killed is all printed here" setup=[WorkerFixtures] tags=[:core, :workers] begin
 using DynamicObjects
+const DO = DynamicObjects
+const STALL_SECONDS = 120.0
+outcome(x) = x isa ComputeAbandoned ? "ComputeAbandoned: " * x.reason : repr(x)
+pid_of(w) = w isa DO._QueueWorker ? w.handle.proc_pid : w
+function report_stall(conn, w, pid, n, forwarded, call)
+    proc = w.handle.proc
+    alive = ccall(:kill, Cint, (Cint, Cint), pid, 0) == 0   # also true for an unreaped zombie
+    println("STALL: Toy.shouts($n) did not return within $STALL_SECONDS s (todo 1cktdqq)")
+    println("  worker_status: ", DO.worker_status())
+    println("  worker pid $pid exists: $alive; this process's handle: process_exited=",
+            process_exited(proc), " exitcode=", proc.exitcode, " termsignal=", proc.termsignal)
+    println("  stderr reader finished: ", istaskdone(w.stderr_task), "; toy lines forwarded: $forwarded of $n")
+    # A worker that dies before acknowledging the request has it sent on to a fresh one.
+    state = lock(conn.lock) do
+        spawning = conn.spawning === nothing ? nothing : istaskdone(conn.spawning) ? :done : :running
+        ["  connection: worker=$(pid_of(conn.worker)) starting=$(pid_of(conn.starting_worker)) " *
+         "spawning=$spawning actor queue=$(Base.n_avail(conn.ops))";
+         ["  request $(r.id) $(r.call): sent to $(pid_of(r.worker)), settled=$(r.settled), " *
+          "unread events=$(Base.n_avail(r.events))" for r in values(conn.inflight)]]
+    end
+    foreach(println, state)
+    flush(stdout)
+    if alive
+        run(ignorestatus(`ps -o pid,ppid,stat,etime,wchan,command -p $pid`))
+        # Native stacks of every worker thread; JIT frames show as addresses.
+        Sys.isapple() && run(ignorestatus(`sample $pid 3 -mayDie`))
+        println("  ending the worker with SIGKILL")
+        ccall(:kill, Cint, (Cint, Cint), pid, 9)
+        recovered = settles(() -> istaskdone(call), 60.0)
+        println("  after SIGKILL the call ", recovered ? "returned $(outcome(fetch(call)))" : "still waits")
+    end
+    if !istaskdone(call)
+        println("  this process's tasks:")
+        flush(stdout)
+        ccall(:jl_print_task_backtraces, Cvoid, (Cint,), 0)   # to fd 2; 1.10 takes no argument
+    end
+    flush(stdout)
+end
 if Sys.iswindows()
     @test_skip "the toy kills its worker with POSIX kill"
 else
@@ -670,15 +713,23 @@ else
         t = Toy(5, mktempdir())
         @test t.square(1).pid == worker_pid()
         pid = worker_pid()
+        conn = only(DO.job_queue().conns)
+        w = lock(() -> conn.worker, conn.lock)
         n = 200
         path, io = mktemp()
         lines() = filter(l -> occursin("toy line", l), readlines(path))
-        err = redirect_stderr(io) do
-            e = try t.shouts(n); nothing catch e; unwrap_error(e) end
+        call = nothing
+        returned = redirect_stderr(io) do
+            call = @async try t.shouts(n); nothing catch e; unwrap_error(e) end
+            done = settles(() -> istaskdone(call), STALL_SECONDS)
             settles(() -> length(lines()) == n, 30.0)
-            e
+            done
         end
         close(io)
+        returned || report_stall(conn, w, pid, n, length(lines()), call)
+        @test returned
+        returned || return   # the report above holds what this run can tell
+        err = fetch(call)
         @test err isa ComputeAbandoned
         @test occursin("killed by signal 9 (SIGKILL)", sprint(showerror, err))
         @test split(err.worker_stderr, '\n') ==
