@@ -14,6 +14,24 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.59
+
+- `TrackedDict{K,V}(pairs...; path)` keeps an application-owned dictionary in a
+  file, so it survives a restart. The file is read at the first access, not at
+  construction; the given pairs are the initial content, written only when the
+  file does not exist yet, so a dictionary emptied before a restart stays empty.
+  Each change (`setindex!`, `delete!`, `get!` inserting, `pop!`, `empty!`,
+  `notify_change!`) is applied to a fresh copy that is written to a temporary
+  file and renamed over the store before the change becomes visible: a write
+  that throws leaves the file, the entries and `tracked_version` unchanged, and
+  a process killed mid-write leaves the previous file. `sync!`, `on_change!` and
+  `tracked_version` work as for an in-memory `TrackedDict`. Constructing a
+  dictionary for a file whose dictionary is still reachable in this process
+  returns that dictionary, so a store constructed per request shares every
+  change; differing key or value types throw an `ArgumentError`. Writers in
+  other processes are not coordinated, and the file is not flushed to the device
+  (`fsync`) before the rename.
+
 ## 0.5.58
 
 - `PersistentSet`, `LazyPersistentDict`, `SharedFileTracker` and `@persist`
