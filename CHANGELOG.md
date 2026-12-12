@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.62
+
+- `declaration_graph(base, contributions)` extends a previous graph without
+  reflecting its types or calling metadata hooks again. It preserves existing
+  fragments, lookup data and declaration order. The original graph is unchanged.
+- Graph construction and selection share more compiled code across application
+  types and allocate fewer temporary collections.
+
 ## 0.5.61
 
 - On Linux with glibc, process memory checks skip the measuring collection

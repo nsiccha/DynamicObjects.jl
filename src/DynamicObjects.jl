@@ -5603,13 +5603,15 @@ _type_description(::Type, args...; kwargs...) = nothing
 # in `Base.Docs.meta`, so this only fires when the user explicitly attached a
 # docstring via `"…"` syntax. Shared by `_resolve_type_description` (which
 # formats it with construction args) and the public `type_descriptor`.
-function _type_docstring(::Type{T}) where {T}
+function _type_docstring(@nospecialize(T::Type))
     binding  = Base.Docs.Binding(parentmodule(T), nameof(T))
     docs_meta = Base.Docs.meta(binding.mod)
     multidoc = get(docs_meta, binding, nothing)
     (multidoc === nothing || isempty(multidoc.docs)) && return nothing
     raw = first(values(multidoc.docs))
-    txt = raw isa Base.Docs.DocStr ? join(raw.text, "") : string(raw)
+    # Docs may contain arbitrary objects. Narrow the result before strip so
+    # adding methods for unrelated string types cannot invalidate reflection.
+    txt::String = raw isa Base.Docs.DocStr ? join(raw.text, "") : string(raw)
     label = strip(txt)
     isempty(label) ? nothing : label
 end

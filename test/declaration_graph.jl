@@ -4,7 +4,8 @@ using TestItemRunner
 using DynamicObjects
 export DeclarationGraphFixture, DeclarationObservationFixture,
     DECLARATION_OBSERVATION_CALLS, DeclarationSelectionFixture,
-    DeclarationSelectionMethods, DeclarationSelectionUnknowns
+    DeclarationSelectionMethods, DeclarationSelectionUnknowns,
+    DeclarationSnapshotFixture, SNAPSHOT_READS
 
 """A root application declaration used to prove graph reflection."""
 @dynamicstruct struct DeclarationGraphFixture
@@ -35,6 +36,15 @@ DynamicObjects.declaration_metadata(
     ::Type{DeclarationGraphFixture}, ::Val{:calculate}) = (;
         category=:calculation,
     )
+
+const SNAPSHOT_READS = Ref(0)
+@dynamicstruct struct DeclarationSnapshotFixture
+    value = error("reflection must not compute the value")
+end
+function DynamicObjects.declaration_metadata(::Type{DeclarationSnapshotFixture}, ::Val{:value})
+    SNAPSHOT_READS[] += 1
+    (;revision=SNAPSHOT_READS[])
+end
 
 const DECLARATION_OBSERVATION_CALLS = Ref(0)
 
@@ -168,6 +178,35 @@ mode_id = declaration_node_id(graph, DeclarationGraphFixture, :mode)
     edge.from == mode_domain.id && edge.to == seed_id, graph.edges)
 end
 
+@testitem "extend the original declaration snapshot" tags=[:declaration_graph] setup=[DeclarationGraphFixtures] begin
+using DynamicObjects
+
+SNAPSHOT_READS[] = 0
+base = declaration_graph(DeclarationSnapshotFixture)
+value = declaration_node_id(base, DeclarationSnapshotFixture, :value)
+request = (;namespace="example",
+    nodes=[(;id="request", kind=:operation, label="Request", metadata=(;))],
+    edges=[(;id="read", kind=:depends_on, from="request", to=value, metadata=(;))])
+graph = declaration_graph(base, request)
+@test SNAPSHOT_READS[] == 1
+@test declaration_node_id(graph, DeclarationSnapshotFixture, :value) == value
+selected = declaration_selection(graph, "request")
+@test selected.required == [value, "request"]
+@test only(filter(n -> n.id == value, selected.nodes)).metadata.extensions == (;revision=1)
+@test graph.metadata.lookup === base.metadata.lookup
+@test graph.nodes !== base.nodes
+@test graph.edges !== base.edges
+@test graph.metadata.fragments !== base.metadata.fragments
+@test length(base.metadata.fragments) == 1
+@test isequal(declaration_graph(base, ()), base)
+@test SNAPSHOT_READS[] == 1
+# One positional argument still reflects an object, even a graph-shaped one.
+@test isequal(declaration_graph(base), declaration_graph(typeof(base)))
+@test_throws ErrorException declaration_graph(base; contributions=request)
+@test_throws ArgumentError declaration_graph(merge(base, (;schema="unknown")), request)
+@test_throws ArgumentError declaration_graph((;), request)
+end
+
 """External fragments preserve their vocabulary and reject ambiguous IDs."""
 @testitem "declaration graph contributions" tags=[:declaration_graph] setup=[DeclarationGraphFixtures] begin
 using DynamicObjects
@@ -193,6 +232,8 @@ domain = (;
 )
 
 graph = declaration_graph(DeclarationGraphFixture; contributions=(domain,))
+extended = declaration_graph(base, domain)
+@test isequal(extended, graph)
 external = only(filter(node -> node.id == "example:descriptor:result", graph.nodes))
 @test external.kind === :descriptor
 @test external.href == "#result"
@@ -229,6 +270,13 @@ cross = declaration_graph(
 @test getproperty.(last(cross.nodes, 2), :id) ==
     ["example:first", "example:second"]
 
+@test isequal(declaration_graph(base, (first_fragment, second_fragment)), cross)
+chained = declaration_graph(extended, [first_fragment, second_fragment])
+@test isequal(chained, declaration_graph(DeclarationGraphFixture;
+    contributions=(domain, first_fragment, second_fragment)))
+@test declaration_node_id(chained, DeclarationGraphFixture, :calculate) == calculate_id
+@test isequal(extended, graph)
+
 collision = (;
     namespace="example.collision",
     nodes=[(;id=base.root, kind=:descriptor, label="Collision", metadata=(;))],
@@ -250,6 +298,15 @@ dangling = (;
 )
 @test_throws ErrorException declaration_graph(
     DeclarationGraphFixture; contributions=(dangling,))
+@test_throws ErrorException declaration_graph(base, collision)
+@test_throws ErrorException declaration_graph(base, dangling)
+@test_throws ErrorException declaration_graph(extended, domain)
+@test_throws ErrorException declaration_graph(base, (domain, first_fragment))
+edge_collision = merge(second_fragment, (;nodes=[merge(only(second_fragment.nodes),
+    (;id=only(domain.edges).id))]))
+@test_throws ErrorException declaration_graph(extended, edge_collision)
+@test isequal(extended, graph)
+@test isequal(base, declaration_graph(DeclarationGraphFixture))
 end
 
 @testitem "declaration selection stops at explicit boundaries" tags=[:declaration_graph] setup=[DeclarationGraphFixtures] begin
@@ -320,6 +377,9 @@ end
 using DynamicObjects
 
 graph = declaration_graph(DeclarationSelectionMethods)
+second = declaration_node_id(graph, DeclarationSelectionMethods, :choose; declaration=2)
+extended = declaration_graph(graph, (;namespace="example", nodes=(), edges=()))
+@test declaration_node_id(extended, DeclarationSelectionMethods, :choose; declaration=2) == second
 root = declaration_node_id(graph, DeclarationSelectionMethods, :result)
 selected = declaration_selection(graph, root)
 for occurrence in 1:2
@@ -382,7 +442,12 @@ fragment = (;namespace="example.selection",
         metadata=(;dependency_analysis="framework-private"))],
     edges=[(;id="example:call", kind=:depends_on, from="example:root",
         to=node(:opaque), metadata=(;transport=:http))])
-extended = declaration_graph(DeclarationSelectionUnknowns; contributions=fragment)
+extended = declaration_graph(graph, fragment)
+rebuilt = declaration_graph(DeclarationSelectionUnknowns; contributions=fragment)
+for stops in ((), [node(:opaque)])
+    @test isequal(declaration_selection(extended, "example:root"; boundaries=stops),
+        declaration_selection(rebuilt, "example:root"; boundaries=stops))
+end
 cut = declaration_selection(extended, "example:root"; boundaries=node(:opaque))
 @test isempty(cut.unresolved)
 @test cut.boundaries == [node(:opaque)]
@@ -428,8 +493,8 @@ context_edges = [
     (;id="example:context:2", kind=:contains, from="example:5", to="example:4", metadata=(;)),
     (;id="example:context:3", kind=:contains, from="example:4", to="example:5", metadata=(;)),
 ]
-with_context = declaration_graph(DeclarationObservationFixture;
-    contributions=(fragment, (;namespace="example.context", nodes=NamedTuple[], edges=context_edges)))
+with_context = declaration_graph(graph,
+    (;namespace="example.context", nodes=NamedTuple[], edges=context_edges))
 selection = declaration_selection(with_context, "example:1"; boundaries="example:3")
 @test selection.context == ["example:4", "example:5"]
 @test selection.required == cut.required
