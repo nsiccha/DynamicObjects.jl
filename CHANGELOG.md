@@ -14,6 +14,15 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.61
+
+- On Linux with glibc, process memory checks skip the measuring collection
+  when the cache index has no cold entry. If measurement alone clears pressure,
+  repeated probes back off until a poll reaches the 80% target. An eviction
+  attempt that finds nothing to release also backs off without another
+  collection. New eligible bytes can still shorten the wait, and Julia heap
+  checks remain independent.
+
 ## 0.5.60
 
 - `TrackedDict` and `PersistentSet` share one live handle per destination and

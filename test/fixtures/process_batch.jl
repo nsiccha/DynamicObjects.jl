@@ -31,6 +31,30 @@ function check!(hit, samples...)
     DO._NEXT_PROCESS_CHECK[] = typemax(UInt64)
 end
 releases() = DO._MEMO_EVICTED[].memory
+collections() = DO._FULL_COLLECTIONS[]
+
+@testset "only a cold candidate warrants a measuring collection" begin
+    DO._PROCESS_BUDGET[] = 100MiB
+    retry = DO._PROCESS_RETRY
+    before, n = releases(), collections()
+    check!(DO._check_memo_pressure!, 100MiB)  # empty
+    store = BatchStore()
+    store.item(1)
+    check!(() -> store.item(1), 110MiB)  # only the protected newest entry
+    @test collections() == n && retry.delay_ns == 0
+
+    # A cold ticket can outlive its entry. Discovering that during the batch
+    # costs one collection to decide, none to measure relief, and starts a wait.
+    store.item(2)
+    invalidate!(store.item, 1)
+    check!(() -> store.item(2), 120MiB, 110MiB)
+    @test releases() == before && collections() == n + 1
+    @test retry.delay_ns == 5_000_000_000
+    @test retry.last_excess == 30MiB
+    check!(DO._check_memo_pressure!, 80MiB)
+    @test retry.delay_ns == 0
+    clear_mem_caches!(store)
+end
 
 @testset "a footprint batch covers the excess when the cold cache can" begin
     @test DO._PROCESS_BATCH[] == 1024
@@ -82,8 +106,6 @@ releases() = DO._MEMO_EVICTED[].memory
     DO._PROCESS_BATCH[] = 1024
 end
 
-collections() = DO._FULL_COLLECTIONS[]
-
 @testset "a footprint batch is decided on the footprint a collection leaves" begin
     DO._PROCESS_BUDGET[] = 100MiB
     store = BatchStore()
@@ -112,10 +134,36 @@ collections() = DO._FULL_COLLECTIONS[]
     check!(hit, 95MiB, 85MiB)
     @test releases() == before && collections() - n == 1
     @test retry.measured == 85MiB
+    @test retry.delay_ns == 5_000_000_000
+    @test retry.bytes_until_retry == cld(15MiB, 20)
 
-    # Within a tenth of the budget of that reading, it stands: no collection.
+    # The next cheap poll sees the same dip. Crossing a full measurement
+    # step again during the wait must not force another collection.
+    retry.retry_at = typemax(UInt64)
+    check!(hit, 85MiB)
+    check!(hit, 110MiB)
+    @test collections() == n + 1 && retry.delay_ns == 5_000_000_000
+
+    # When due, reusing a reading within a tenth of the budget costs nothing
+    # and does not count as another failed attempt.
+    retry.retry_at = 0
     check!(hit, 93MiB)
     @test releases() == before && collections() - n == 1
+    @test retry.delay_ns == 5_000_000_000 && retry.retry_at == 0
+    check!(hit, 100MiB, 85MiB)
+    @test retry.delay_ns == 10_000_000_000 && collections() == n + 2
+    @test retry.bytes_until_retry == MiB
+
+    # One new ordinary result covers 5% of the original gap and earns an
+    # early attempt. Reaching the target on a later poll ends the wait.
+    retry.retry_at = typemax(UInt64)
+    store.item(201)
+    @test retry.bytes_until_retry == 0
+    check!(hit, 110MiB, 85MiB)
+    @test retry.delay_ns == 20_000_000_000 && collections() == n + 3
+    @test releases() == before
+    check!(hit, 80MiB)
+    @test retry.delay_ns == retry.retry_at == retry.bytes_until_retry == 0
 
     # A batch that leaves the footprint over the trigger: its post-batch
     # reading decides the next one, which needs only its own collection.
@@ -141,7 +189,13 @@ collections() = DO._FULL_COLLECTIONS[]
     n = collections()
     check!(hit, 580MiB)
     @test collections() == n
-    check!(hit, 85MiB)  # below the trigger: the episode ends
+    # A fresh measurement alone clearing pressure must not wipe the wait
+    # that the ineffective release just earned.
+    retry.retry_at = 0
+    check!(hit, 600MiB, 85MiB)
+    check!(hit, 85MiB)
+    @test retry.delay_ns == 10_000_000_000 && collections() == n + 1
+    check!(hit, 80MiB)
     @test retry.delay_ns == 0
 end
 
