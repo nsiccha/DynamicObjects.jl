@@ -6,6 +6,7 @@
 @cache_status
 @is_cached
 @cache_path
+with_cache_entry
 entries
 cached_entries
 mem_cache_entries

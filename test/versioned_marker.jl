@@ -333,7 +333,108 @@ type does, and the declaration may not read the version (snag
     @test occursin("`__hash__` (transitively) reads `@versioned` property `content_version`", hash_over_default_fields)
 end
 
+@testitem "with_cache_entry prunes only after a validated disk read" tags=[:versioned] begin
+    using Serialization: serialize, deserialize
+
+    const runs = Ref(0)
+    @dynamicstruct struct SavedReport
+        label::String
+        @versioned revision::Int
+        @cached summary = (runs[] += 1; (key=revision, value=:computed))
+        @cached v"2" table(i; scale=1) = (runs[] += 1; i * scale)
+    end
+
+    mktempdir() do base
+        report(label, rev; kwargs...) = SavedReport(label, rev; __cache_base__=base, kwargs...)
+        old, current, other = report("a", 1), report("a", 2), report("b", 1)
+        prior = @cache_path old.summary
+        path = @cache_path current.summary
+        unrelated = @cache_path other.summary
+        for file in (prior, unrelated)
+            mkpath(dirname(file))
+            serialize(file, (key=1, value=:old))
+        end
+
+        # A miss reaches the reader. A normal return without a file, or
+        # with only an empty placeholder, cannot authorize cleanup.
+        @test with_cache_entry(identity, current, :summary) == path
+        @test !ispath(path) && isfile(prior)
+        mkpath(dirname(path))
+        touch(path)
+        @test with_cache_entry(filesize, current, :summary) == 0
+        @test isfile(prior)
+        if Sys.isunix()
+            rm(path)
+            symlink(prior, path)
+            @test with_cache_entry(deserialize, current, :summary).key == 1
+            @test isfile(prior)
+            rm(path)
+        end
+
+        function checked(file)
+            @test file == path && isfile(prior)
+            saved = deserialize(file)
+            saved.key == current.revision || throw(ArgumentError("wrong key"))
+            return saved.value
+        end
+        write(path, b"7JL")
+        @test @is_cached current.summary
+        @test_throws EOFError with_cache_entry(checked, current, :summary)
+        @test read(path) == b"7JL" && isfile(prior)
+        cp(prior, path; force=true)
+        @test_throws ArgumentError with_cache_entry(checked, current, :summary)
+        @test deserialize(path) == deserialize(prior)
+
+        serialize(path, (key=2, value=:local))
+        @test with_cache_entry(checked, report("a", 2; __hold_recent_version__=false), :summary) === :local
+        @test isfile(prior)
+        @test with_cache_entry(checked, current, :summary) === :local
+        @test !isdir(dirname(prior)) && isfile(path) && isfile(unrelated)
+        @test materialization_state(current, :summary) === :stored
+
+        # A failed restore can leave a nonempty target. Only a successful
+        # retry may retire the last good version, including its other keys.
+        next = report("a", 3)
+        target = @cache_path next.table(4; scale=2)
+        function interrupted(file)
+            @test file == target && !ispath(file)
+            mkpath(dirname(file))
+            write(file, b"7JL")
+            error("restore interrupted")
+        end
+        @test_throws "restore interrupted" with_cache_entry(interrupted, next, :table, 4; scale=2)
+        @test isfile(path) && isfile(unrelated)
+        rm(target)
+        result = with_cache_entry(next, :table, 4; scale=2) do file
+            @test file == target && !ispath(file)
+            serialize(file, 8)
+            @test isfile(path)
+            deserialize(file)
+        end
+        @test result == 8
+        @test !isdir(dirname(path)) && isfile(target) && isfile(unrelated)
+        @test materialization_state(next, :table, 4; scale=2) === :stored
+        @test runs[] == 0
+
+        # An ordinary read still computes a miss. A later independent read
+        # must neither use that warm result nor overwrite it.
+        warm = next.summary
+        @test runs[] == 1
+        serialize((@cache_path next.summary), (key=3, value=:disk))
+        @test with_cache_entry(deserialize, next, :summary).value === :disk
+        @test next.summary === warm && runs[] == 1
+
+        # A custom directory with no version segment can have other
+        # identities as siblings. It is not a version directory.
+        custom = report("a", 4; __cache_path__=mkdir(joinpath(base, "custom")))
+        serialize((@cache_path custom.summary), (key=4, value=:custom))
+        @test with_cache_entry(deserialize, custom, :summary).value === :custom
+        @test isfile(target) && isfile(unrelated)
+    end
+end
+
 @testitem "versioned inline children own only their version directories" tags=[:versioned] begin
+    using Serialization: serialize, deserialize
     @dynamicstruct struct InlineVersionParent
         name::String
         @cached own() = "parent-own"
@@ -376,6 +477,19 @@ end
         @test kept.payload == (:north, "p", "v3")
         @test isdir(newer.__cache_path__) && isdir(kept.__cache_path__)
         @test isfile(own) && isfile(south_file)
+
+        restored = remake(newer; revision="v4")
+        result = with_cache_entry(restored, :payload) do file
+            mkpath(dirname(file))
+            serialize(file, (:north, "p", "v4"))
+            deserialize(file)
+        end
+        @test result == (:north, "p", "v4")
+        @test !isdir(newer.__cache_path__) && !isdir(kept.__cache_path__)
+        @test isfile(own) && isfile(south_file)
+        @test newer.payload == (:north, "p", "v2")
+        @test with_cache_entry(deserialize, p, :own) == "parent-own"
+        @test isfile(@cache_path restored.payload) && isfile(south_file)
 
         @test p.single.payload == "v1"
         @test p.single.__cache_path__ == joinpath(p.__cache_path__,

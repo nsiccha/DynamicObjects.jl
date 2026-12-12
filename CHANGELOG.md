@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.63
+
+- `with_cache_entry(reader, object, :property, args...; kwargs...)` lets a
+  reader validate or restore a disk entry without computing the property or
+  changing its memory cache. On a versioned object, cleanup waits until the
+  reader returns successfully and the selected file exists and is nonempty.
+
 ## 0.5.62
 
 - `declaration_graph(base, contributions)` extends a previous graph without
