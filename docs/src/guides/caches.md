@@ -181,9 +181,8 @@ preserves disk entries, object versions and work in flight.
 
 ## Disk
 
-Mark a property `@cached` to serialize its value. Put the cache in a location
-you control with `__cache_base__`. This example uses a temporary directory,
-so each documentation build starts with an empty disk cache.
+Mark a property `@cached` to serialize it. Set `__cache_base__` to choose
+the directory. Here each build starts with an empty cache.
 
 ```@example caches
 @dynamicstruct struct DiskSummary
@@ -202,14 +201,11 @@ show(stdout, MIME"text/plain"(), __docs_output__) # hide
 println() # hide
 ```
 
-The path is selected from the object's content identity, the property name,
-and any indexed arguments or version markers. Fixed fields and relevant
-constructor overrides participate in the default identity. Keep the identity
-inputs immutable. Change the declared cache version when a formula changes
-and existing files must no longer be reused.
+The path encodes object identity, property name, indexed arguments and version
+markers. Keep identity inputs (by default, fixed fields and relevant constructor
+overrides) immutable. Bump the property's version when its formula changes.
 
-A memory clear retains disk files. The trace records a disk read when the value
-is requested again.
+Clearing memory retains files. The trace shows the next disk read.
 
 ```@example caches
 clear_mem_caches!(summary)
@@ -223,9 +219,29 @@ show(stdout, MIME"text/plain"(), __docs_output__) # hide
 println() # hide
 ```
 
-`@mmap` is the disk marker for supported memory-mapped values, including numeric
-arrays. Use it when retaining such arrays on disk is part of the application;
-keep its returned mapping read-only, like any other cached value.
+Use `@mmap` for supported memory-mapped values such as numeric arrays.
+Keep the mapping read-only.
+
+### Reading without computing
+
+[`@is_cached`](@ref) checks only for a nonempty file. Ordinary reads can
+prune versions before decoding and recompute on failure. To require a saved
+result, validate the trusted file inside [`with_cache_entry`](@ref).
+
+```@example caches
+clear_mem_caches!(summary)
+saved = with_cache_entry(summary, :total) do path
+    total = DynamicObjects.load(Val(:serial), path)
+    total isa Float64 && isfinite(total) || error("Invalid saved total")
+    total
+end
+@assert saved == 6.0 # hide
+@assert materialization_state(summary, :total) === :stored # hide
+println(saved)
+```
+
+The reader can restore a missing file. **Throw on failure.** Any normal
+return permits `@versioned` cleanup of other versions if the file is nonempty.
 
 ## Invalidation scope
 

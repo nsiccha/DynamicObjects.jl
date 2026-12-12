@@ -11,6 +11,7 @@ export @dynamicstruct, @cache_status, @is_cached, @cache_path, @clear_cache!, in
 using OrderedCollections: OrderedDict
 
 export memo_retention_stats
+export with_cache_entry
 
 import SHA, Serialization, Mmap, Treebars, ScopedValues, Malt
 
@@ -745,11 +746,20 @@ compute_property(o, ::Val{:__cache_path__}) =
 # NOTE: if two versions of one object are alive AND both compute, they take
 # turns pruning each other — expected under "hold only the most recent".
 compute_property(o, ::Val{:__hold_recent_version__}) = has_versioned_fields(typeof(o))
-function _prune_stale_versions!(o)
+function _prune_stale_versions!(o; validated_path=nothing)
     getorcomputeproperty(o, :__hold_recent_version__) || return nothing
     dir = o.__cache_path__            # base/<identity>/<version>
     keep = basename(dir)
     isempty(keep) && return nothing   # not actually versioned → nothing to prune
+    if validated_path !== nothing
+        # A reader can restore a missing file or even trigger a rekey. Only
+        # the version it actually read may authorize removing its siblings.
+        has_versioned_fields(typeof(o)) || return nothing
+        dirname(validated_path) == dir || return nothing
+        keep == o.__version_tag__ || return nothing
+        (islink(dir) || islink(validated_path)) && return nothing
+        get_cache_status(validated_path) === :ready || return nothing
+    end
     identity_dir = dirname(dir)       # base/<identity>
     isdir(identity_dir) || return nothing
     entries = try readdir(identity_dir) catch; return nothing end
@@ -3667,10 +3677,13 @@ end
     @is_cached object.property
     @is_cached object.property(arguments...)
 
-Return whether the selected disk entry is ready, equivalent to comparing
-[`@cache_status`](@ref) with `:ready`. This is not a test for an in-memory hit:
-it stays `false` for a property that is not stored on disk, however often it
-was computed. To ask whether an entry is in memory, computing or on disk, read
+Return whether the selected disk entry is a nonempty file, equivalent to
+comparing [`@cache_status`](@ref) with `:ready`. This does not validate its
+contents. An ordinary read can still recompute after a decode failure. Use
+[`with_cache_entry`](@ref) to read the file independently.
+
+A memory-only property returns `false` however often it was computed.
+To ask whether an entry is in memory, computing or on disk, read
 [`materialization_state`](@ref) with the object, property name, and arguments.
 Inside a `@dynamicstruct` body the object prefix may be omitted.
 """
@@ -3690,6 +3703,34 @@ omitted.
 macro cache_path(x)
     cache_f_expr(x; f=get_cache_path) |> esc
 end
+
+"""
+    with_cache_entry(reader, object, name::Symbol, args...; kwargs...)
+
+Call `reader(path)` once with the path selected by [`@cache_path`](@ref), even
+when the file is absent. Return the reader's result without evaluating the
+requested property or reading or filling its memory cache. Resolving the path
+can evaluate key inputs such as a computed `@versioned` property.
+
+The reader is responsible for decoding and validating the file, optionally
+restoring it first. **Throw on failure.** Exceptions propagate without
+cleanup or a fallback computation. Any normal return signals success, even
+`false` or `nothing`.
+
+After success, if the selected entry is still a nonempty regular file in
+the current version directory, apply the object's usual best-effort removal
+of sibling version directories. This affects all entries in those versions.
+Cleanup skips symlinks and custom layouts without a final version tag.
+The callback runs without a disk lock. Coordinate concurrent restores or set
+`__hold_recent_version__ = false` to retain other versions.
+"""
+function with_cache_entry(reader, object, name::Symbol, args...; kwargs...)
+    path = get_cache_path(object, name, args...; kwargs...)
+    result = reader(path)
+    _prune_stale_versions!(object; validated_path=path)
+    return result
+end
+
 """
     @persist o.prop
     @persist o.prop(indices...)
