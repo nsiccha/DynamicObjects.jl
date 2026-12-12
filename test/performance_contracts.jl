@@ -85,6 +85,22 @@ end
     @test indexed.indexed && only(indexed.indices) == :(i::Int)
 end
 
+@testitem "attaching a fragment avoids the cost of reflection" tags=[:core] setup=[PerformanceFixtures] begin
+    base = declaration_graph(CachedReads)
+    id = declaration_node_id(base, CachedReads, :value)
+    fragment = (;namespace="example",
+        nodes=[(;id="consumer", kind=:operation, label="Consumer", metadata=(;))],
+        edges=[(;id="read", kind=:depends_on, from="consumer", to=id, metadata=(;))])
+    function costs(graph, contribution)
+        reuse = @allocated declaration_graph(graph, contribution)
+        rebuild = @allocated declaration_graph(CachedReads; contributions=contribution)
+        (;reuse, rebuild)
+    end
+    costs(base, fragment)
+    measured = costs(base, fragment)
+    @test measured.reuse < measured.rebuild ÷ 2
+end
+
 @testitem "constant fixed-field reads infer without constraining overrides" tags=[:core] setup=[PerformanceFixtures] begin
     read_input(o) = o.input
     o = AccessInference(1000; __status__=nothing)

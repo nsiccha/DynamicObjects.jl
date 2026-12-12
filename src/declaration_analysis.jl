@@ -73,9 +73,12 @@ struct _DeclarationAnalysis
 end
 
 function _DeclarationAnalysis(T::Type)
-    entries = applicable(meta, T) ?
-        Pair{Symbol,NamedTuple}[name => info for (name, info) in meta(T)] :
-        Pair{Symbol,NamedTuple}[]
+    entries = Pair{Symbol,NamedTuple}[]
+    if applicable(meta, T)
+        for (name, info) in meta(T)
+            push!(entries, Pair{Symbol,NamedTuple}(name, info))
+        end
+    end
     first = Dict{Symbol,NamedTuple}()
     order = Dict{Symbol,Int}()
     dependencies = Dict{Symbol,Set{Symbol}}()
@@ -87,8 +90,13 @@ function _DeclarationAnalysis(T::Type)
         first[name] = info
         order[name] = length(order) + 1
         deps = get(info, :dependson, nothing)
-        dependencies[name] = deps === nothing ? Set{Symbol}() :
-            Set{Symbol}(dep for dep in deps if dep isa Symbol)
+        declared = Set{Symbol}()
+        if deps !== nothing
+            for dep in deps
+                dep isa Symbol && push!(declared, dep)
+            end
+        end
+        dependencies[name] = declared
         get(info, :rhs, nothing) === nothing && push!(fixed, name)
     end
     # Reflection follows the FIRST declaration of a dependency, as metafirst

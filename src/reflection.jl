@@ -451,9 +451,15 @@ _descriptor_input(arg::NamedTuple, kind::Symbol, declarations=nothing) = (;
 )
 
 function _merge_semantic_dependency_inputs(context_inputs, direct_inputs)
+    isempty(context_inputs) && return direct_inputs
     merged = NamedTuple[]
-    direct_by_name = Dict(input.name => input for input in direct_inputs)
+    direct_by_name = Dict{Union{Nothing,Symbol},NamedTuple}()
+    for input in direct_inputs
+        direct_by_name[input.name] = input
+    end
+    context_names = Set{Symbol}()
     for context in context_inputs
+        push!(context_names, context.name)
         direct = get(direct_by_name, context.name, nothing)
         if direct === nothing
             push!(merged, context)
@@ -461,10 +467,13 @@ function _merge_semantic_dependency_inputs(context_inputs, direct_inputs)
         end
         context.type !== nothing && direct.type !== nothing && context.type != direct.type &&
             error("semantic dependency input `$(context.name)` type $(context.type) conflicts with the property signature type $(direct.type)")
-        push!(merged, merge(context, direct, (;domain=context.domain)))
+        # Keep both merge calls on NamedTuples, even with heterogeneous inputs.
+        fields = merge(context, direct)::NamedTuple
+        push!(merged, merge(fields, (;domain=context.domain)))
     end
-    context_names = Set(input.name for input in context_inputs)
-    append!(merged, (input for input in direct_inputs if !(input.name in context_names)))
+    for input in direct_inputs
+        input.name in context_names || push!(merged, input)
+    end
     merged
 end
 
@@ -497,7 +506,10 @@ function _materialization_flags(info)
         mmap=Symbol("@mmap") in macros)
 end
 
-function property_descriptor(analysis::_DeclarationAnalysis, prop::Symbol, info::NamedTuple)
+property_descriptor(analysis::_DeclarationAnalysis, prop::Symbol, info::NamedTuple) =
+    _property_descriptor(analysis, prop, info, property_signature(info, parentmodule(analysis.type)))
+
+function _property_descriptor(analysis::_DeclarationAnalysis, prop::Symbol, info::NamedTuple, signature)
     T = analysis.type
     mod = parentmodule(T)
     (;fixed, indexed, fresh, cached, mmap) = _materialization_flags(info)
@@ -511,7 +523,6 @@ function property_descriptor(analysis::_DeclarationAnalysis, prop::Symbol, info:
     pending = memoized
     progress = computed
     result_type = _resolve_arg_type(_descriptor_result_type_expr(info), mod)
-    signature = property_signature(info, mod)
     declarations = analysis.options
     inferred_inputs = if fixed
         NamedTuple[_descriptor_input((;
@@ -718,7 +729,10 @@ _declaration_properties(T::Type) = applicable(meta, T) ? meta(T) : Pair[]
 # public result must never inherit Set iteration order.
 function _declaration_types(root::Type)
     types = Type[root]
-    seen = Set{Type}((root,))
+    # A tuple key keeps dictionary operations shared across application types.
+    # Passing a type directly specializes setindex! on each Type{T}.
+    ids = Dict{Tuple{Type},String}()
+    ids[(root,)] = _declaration_type_id(root)
     cursor = 1
     while cursor <= length(types)
         T = types[cursor]
@@ -730,15 +744,15 @@ function _declaration_types(root::Type)
             nested = _walk_nested_type(T, name)
             nested isa Type || continue
             applicable(meta, nested) || continue
-            nested in seen && continue
-            push!(seen, nested)
+            haskey(ids, (nested,)) && continue
+            ids[(nested,)] = _declaration_type_id(nested)
             push!(types, nested)
         end
     end
-    types
+    types, ids
 end
 
-function _declaration_expression_string(expression)
+function _declaration_expression_string(@nospecialize(expression))
     expression === nothing && return nothing
     normalized = expression isa Expr ?
         Base.remove_linenums!(deepcopy(expression)) : expression
@@ -750,7 +764,11 @@ function _declaration_source(name::Symbol, info::NamedTuple)
     lhs = get(info, :lhs, name)
     signature = isempty(indices) ? string(lhs) :
         string(lhs, "(", join(indices, ", "), ")")
-    macros = sort!(string.(collect(get(info, :macros, Set{Symbol}()))))
+    macros = String[]
+    for marker in get(info, :macros, ())
+        push!(macros, string(marker))
+    end
+    sort!(macros)
     expression = get(info, :rhs, nothing)
     rhs = _declaration_expression_string(expression)
     prefix = isempty(macros) ? "" : string(join(macros, " "), " ")
@@ -775,7 +793,7 @@ function _declaration_source(name::Symbol, info::NamedTuple)
     )
 end
 
-_declaration_node(id, kind, label, metadata) = (;
+_declaration_node(id, kind, label, @nospecialize(metadata)) = (;
     id=String(id),
     kind,
     label=String(label),
@@ -783,7 +801,7 @@ _declaration_node(id, kind, label, metadata) = (;
     fragment=_DECLARATION_FRAGMENT,
 )
 
-_declaration_edge(id, kind, from, to, metadata) = (;
+_declaration_edge(id, kind, from, to, @nospecialize(metadata)) = (;
     id=String(id),
     kind,
     from=String(from),
@@ -793,8 +811,7 @@ _declaration_edge(id, kind, from, to, metadata) = (;
 )
 
 function _base_declaration_graph(root::Type)
-    types = _declaration_types(root)
-    type_ids = Dict(T => _declaration_type_id(T) for T in types)
+    types, type_ids = _declaration_types(root)
     nodes = NamedTuple[]
     edges = NamedTuple[]
     property_records = NamedTuple[]
@@ -806,13 +823,13 @@ function _base_declaration_graph(root::Type)
     domain_lookup = NamedTuple[]
 
     for T in types
-        type_id = type_ids[T]
+        type_id = type_ids[(T,)]
         analysis = _DeclarationAnalysis(T)
         type_key = _declaration_type_key(T)
         opaque = _remount_opaque_properties(T)
         declared_names = Set(first(entry) for entry in analysis.entries)
         nested_names = Set(name for name in declared_names
-            if haskey(type_ids, _walk_nested_type(T, name)))
+            if haskey(type_ids, (_walk_nested_type(T, name),)))
         extensions = _checked_declaration_metadata(
             declaration_metadata(T), "type $T")
         push!(nodes, _declaration_node(type_id, :type, string(nameof(T)), (;
@@ -828,7 +845,8 @@ function _base_declaration_graph(root::Type)
             occurrences[name] = declaration
             property_id = _declaration_property_id(type_id, name, declaration)
             push!(get!(() -> String[], property_ids, (type_id, name)), property_id)
-            descriptor = property_descriptor(analysis, name, info)
+            signature = property_signature(info, parentmodule(T))
+            descriptor = _property_descriptor(analysis, name, info, signature)
             source = _declaration_source(name, info)
             extensions = _checked_declaration_metadata(
                 declaration_metadata(T, Val(name), Val(declaration)),
@@ -839,7 +857,7 @@ function _base_declaration_graph(root::Type)
                 name,
                 declaration,
                 descriptor,
-                signature=property_signature(info, parentmodule(T)),
+                signature,
                 source,
                 extensions,
                 dependency_analysis=(;
@@ -915,8 +933,8 @@ function _base_declaration_graph(root::Type)
             contains_id, :contains, record.owner, record.id, (;role=:property)))
 
         nested = _walk_nested_type(record.type, record.name)
-        if nested isa Type && haskey(type_ids, nested)
-            child_id = type_ids[nested]
+        if nested isa Type && haskey(type_ids, (nested,))
+            child_id = type_ids[(nested,)]
             edge_id = _declaration_edge_id(
                 :contains, record.id, child_id,
                 (:nested_type, record.name, record.declaration))
@@ -928,7 +946,7 @@ function _base_declaration_graph(root::Type)
             # A sibling read names a property, not a dispatch signature. Keep
             # every declaration of that name; choosing only the first loses
             # requirements of other methods before a selector can see them.
-            for dependency_id in get(property_ids, (record.owner, dependency), String[])
+            for dependency_id in get(property_ids, (record.owner, dependency), ())
                 edge_id = _declaration_edge_id(
                     :depends_on, record.id, dependency_id, dependency)
                 push!(edges, _declaration_edge(
@@ -972,7 +990,7 @@ function _base_declaration_graph(root::Type)
         push!(edges, _declaration_edge(
             contains_id, :contains, record.owner, record.id, (;role=:domain)))
         for dependency in record.declaration.dependencies
-            for dependency_id in get(property_ids, (record.owner, dependency), String[])
+            for dependency_id in get(property_ids, (record.owner, dependency), ())
                 edge_id = _declaration_edge_id(
                     :depends_on, record.id, dependency_id, dependency)
                 push!(edges, _declaration_edge(
@@ -987,7 +1005,7 @@ function _base_declaration_graph(root::Type)
         properties=property_lookup,
         domains=domain_lookup,
     )
-    root_id = type_ids[root]
+    root_id = type_ids[(root,)]
     (;root=root_id, nodes, edges, lookup)
 end
 
@@ -1036,7 +1054,7 @@ function _normalize_declaration_edge(edge::NamedTuple, namespace::String)
 end
 
 function _validate_declaration_graph(root, nodes, edges)
-    owners = Dict{String,String}()
+    owners = sizehint!(Dict{String,String}(), length(nodes) + length(edges))
     for item in Iterators.flatten((nodes, edges))
         id = item.id
         previous = get(owners, id, nothing)
@@ -1044,7 +1062,10 @@ function _validate_declaration_graph(root, nodes, edges)
             "duplicate declaration id `$id` in fragments `$previous` and `$(item.fragment)`")
         owners[id] = item.fragment
     end
-    node_ids = Set(node.id for node in nodes)
+    node_ids = sizehint!(Set{String}(), length(nodes))
+    for node in nodes
+        push!(node_ids, node.id)
+    end
     root in node_ids || error("declaration graph root `$root` is not a node")
     for edge in edges
         edge.from in node_ids || error(
@@ -1052,12 +1073,13 @@ function _validate_declaration_graph(root, nodes, edges)
         edge.to in node_ids || error(
             "declaration edge `$(edge.id)` has unknown `to` node `$(edge.to)`")
     end
-    nothing
+    node_ids
 end
 
 """
     declaration_graph(root::Type; contributions=())
     declaration_graph(object; contributions=())
+    declaration_graph(base::NamedTuple, contributions)
 
 Build a deterministic, non-evaluating application declaration graph from
 DynamicObjects metadata. The object overload reflects `typeof(object)`; it does
@@ -1080,6 +1102,12 @@ Sibling dependency edges target every same-name declaration conservatively;
 the graph does not determine runtime dispatch. Use [`declaration_selection`](@ref)
 to select requirements and explicit boundaries without computing properties.
 
+Pass a previous result as `declaration_graph(base, contributions)` to extend
+that snapshot without reflecting the type or calling metadata hooks again.
+The result has independent node, edge and fragment lists. It shares the
+lookup and individual records with `base`, so treat their contents as read-only.
+The single positional argument form still reflects its argument as an object.
+
 Each contribution is a pure-data
 `(;namespace::String, nodes, edges)` fragment using the same envelopes. Base DO
 data comes first; fragments and the node/edge vectors inside each fragment keep
@@ -1094,14 +1122,29 @@ part of this graph; see [`declaration_observations`](@ref).
 """
 function declaration_graph(root::Type; contributions=())
     base = _base_declaration_graph(root)
-    nodes = copy(base.nodes)
-    edges = copy(base.edges)
     fragments = NamedTuple[(;
         namespace=_DECLARATION_FRAGMENT,
-        nodes=length(nodes),
-        edges=length(edges),
+        nodes=length(base.nodes),
+        edges=length(base.edges),
     )]
+    metadata = (;namespace=_DECLARATION_FRAGMENT, fragments, lookup=base.lookup)
+    _assemble_declaration_graph(base.root, base.nodes, base.edges, metadata, contributions)
+end
 
+declaration_graph(object; contributions=()) =
+    declaration_graph(typeof(object); contributions)
+
+function declaration_graph(base::NamedTuple, contributions)
+    get(base, :schema, nothing) == _DECLARATION_GRAPH_SCHEMA ||
+        throw(ArgumentError("expected a dynamicobjects.declaration-graph/v1 graph"))
+    metadata = merge(base.metadata, (;fragments=copy(base.metadata.fragments)))
+    _assemble_declaration_graph(base.root, copy(base.nodes), copy(base.edges),
+                                metadata, contributions)
+end
+
+# Both callers supply private vectors. Validate once after every fragment is
+# present, since a contributed edge can target a node in a later fragment.
+function _assemble_declaration_graph(root, nodes, edges, metadata, contributions)
     for contribution in _declaration_contributions(contributions)
         contribution isa NamedTuple || error(
             "a declaration contribution must be a NamedTuple, got $(typeof(contribution))")
@@ -1115,51 +1158,32 @@ function declaration_graph(root::Type; contributions=())
             "declaration contribution `$namespace` requires `nodes`")
         contribution_edges === nothing && error(
             "declaration contribution `$namespace` requires `edges`")
-        normalized_nodes = NamedTuple[
-            _normalize_declaration_node(node, namespace)
-            for node in contribution_nodes
-        ]
-        normalized_edges = NamedTuple[
-            _normalize_declaration_edge(edge, namespace)
-            for edge in contribution_edges
-        ]
-        append!(nodes, normalized_nodes)
-        append!(edges, normalized_edges)
-        push!(fragments, (;
-            namespace,
-            nodes=length(normalized_nodes),
-            edges=length(normalized_edges),
-        ))
+        n = length(nodes)
+        m = length(edges)
+        for node in contribution_nodes
+            push!(nodes, _normalize_declaration_node(node, namespace))
+        end
+        for edge in contribution_edges
+            push!(edges, _normalize_declaration_edge(edge, namespace))
+        end
+        push!(metadata.fragments, (;namespace, nodes=length(nodes) - n, edges=length(edges) - m))
     end
 
-    _validate_declaration_graph(base.root, nodes, edges)
-    (;
-        schema=_DECLARATION_GRAPH_SCHEMA,
-        root=base.root,
-        nodes,
-        edges,
-        metadata=(;
-            namespace=_DECLARATION_FRAGMENT,
-            fragments,
-            lookup=base.lookup,
-        ),
-    )
+    _validate_declaration_graph(root, nodes, edges)
+    (;schema=_DECLARATION_GRAPH_SCHEMA, root, nodes, edges, metadata)
 end
-
-declaration_graph(object; contributions=()) =
-    declaration_graph(typeof(object); contributions)
 
 function _declaration_selection_ids(ids, known, label)
     selected = Set{String}()
     for id in (ids isa AbstractString ? (ids,) : ids)
         id isa AbstractString || throw(ArgumentError("$label must contain node ID strings"))
-        haskey(known, id) || throw(ArgumentError("unknown $label node `$id`"))
+        id in known || throw(ArgumentError("unknown $label node `$id`"))
         push!(selected, String(id))
     end
     selected
 end
 
-function _declaration_selection_diagnostics!(unresolved, node)
+function _declaration_selection_diagnostics!(unresolved, @nospecialize(node::NamedTuple))
     node.fragment == _DECLARATION_FRAGMENT && node.kind in (:property, :domain) || return
     metadata = node.metadata
     analysis = metadata isa NamedTuple ? get(metadata, :dependency_analysis, nothing) : nothing
@@ -1230,8 +1254,7 @@ conservatively because a declared edge does not determine runtime dispatch.
 function declaration_selection(graph, roots; boundaries=())
     get(graph, :schema, nothing) == _DECLARATION_GRAPH_SCHEMA ||
         throw(ArgumentError("expected a dynamicobjects.declaration-graph/v1 graph"))
-    _validate_declaration_graph(graph.root, graph.nodes, graph.edges)
-    known = Dict(node.id => node for node in graph.nodes)
+    known = _validate_declaration_graph(graph.root, graph.nodes, graph.edges)
     root_ids = _declaration_selection_ids(roots, known, "root")
     stops = _declaration_selection_ids(boundaries, known, "boundary")
     isdisjoint(root_ids, stops) ||
@@ -1246,7 +1269,14 @@ function declaration_selection(graph, roots; boundaries=())
             push!(get!(() -> String[], parents, edge.to), edge.from)
         end
     end
-    ordered_roots = String[node.id for node in graph.nodes if node.id in root_ids]
+    ordered_roots = String[]
+    reasons = NamedTuple[]
+    for node in graph.nodes
+        id = node.id
+        id in root_ids || continue
+        push!(ordered_roots, id)
+        push!(reasons, (;node=id, kind=:root, from=nothing, edge=nothing))
+    end
     queue = copy(ordered_roots)
     reached = copy(root_ids)
     cursor = 1
@@ -1260,8 +1290,6 @@ function declaration_selection(graph, roots; boundaries=())
             push!(queue, dependency)
         end
     end
-    boundary_ids = intersect(reached, stops)
-    required = setdiff(reached, boundary_ids)
 
     # Ancestors supply structural context only. Never feed them back into the
     # requirement queue: that would silently select unrelated local work.
@@ -1276,31 +1304,45 @@ function declaration_selection(graph, roots; boundaries=())
             push!(queue, parent)
         end
     end
-    context = setdiff(retained, reached)
-    reasons = NamedTuple[(;node=id, kind=:root, from=nothing, edge=nothing)
-        for id in ordered_roots]
-    for edge in graph.edges
-        if edge.kind in (:depends_on, :describes) && edge.from in required
-            push!(reasons, (;node=edge.to, kind=edge.kind, from=edge.from, edge=edge.id))
-        elseif edge.kind === :contains && edge.to in retained
-            push!(reasons, (;node=edge.from, kind=:context, from=edge.to, edge=edge.id))
-        end
-    end
+    # Emit each partition in graph order. Keep the heterogeneous records out
+    # of filter closures, which compile separately for each metadata shape.
+    required = String[]
+    boundary_ids = String[]
+    context = String[]
+    nodes = NamedTuple[]
     unresolved = NamedTuple[]
     for node in graph.nodes
-        node.id in required || continue
-        _declaration_selection_diagnostics!(unresolved, node)
+        id = node.id
+        id in retained || continue
+        push!(nodes, node)
+        if !(id in reached)
+            push!(context, id)
+        elseif id in stops
+            push!(boundary_ids, id)
+        else
+            push!(required, id)
+            _declaration_selection_diagnostics!(unresolved, node)
+        end
+    end
+    edges = NamedTuple[]
+    for edge in graph.edges
+        edge.from in retained && edge.to in retained || continue
+        push!(edges, edge)
+        if edge.kind in (:depends_on, :describes) && edge.from in reached && !(edge.from in stops)
+            push!(reasons, (;node=edge.to, kind=edge.kind, from=edge.from, edge=edge.id))
+        elseif edge.kind === :contains
+            push!(reasons, (;node=edge.from, kind=:context, from=edge.to, edge=edge.id))
+        end
     end
     (;
         schema="dynamicobjects.declaration-selection/v1",
         graph=graph.root,
         roots=ordered_roots,
-        required=String[node.id for node in graph.nodes if node.id in required],
-        boundaries=String[node.id for node in graph.nodes if node.id in boundary_ids],
-        context=String[node.id for node in graph.nodes if node.id in context],
-        nodes=NamedTuple[node for node in graph.nodes if node.id in retained],
-        edges=NamedTuple[edge for edge in graph.edges
-            if edge.from in retained && edge.to in retained],
+        required,
+        boundaries=boundary_ids,
+        context,
+        nodes,
+        edges,
         reasons,
         unresolved,
     )

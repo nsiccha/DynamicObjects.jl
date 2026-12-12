@@ -19,7 +19,23 @@ end
         object.indexed(3)
         property_options(object, :input)
         property_descriptors(Workload)
-        declaration_graph(Workload)
+        property_descriptor(Workload, :value, DO.metafirst(Workload, :value))
+        base = declaration_graph(Workload)
+        value = declaration_node_id(base, Workload, :value)
+        fragment = (;namespace="example",
+            nodes=NamedTuple[(;id="request", kind=:operation, label="Request", metadata=(;))],
+            edges=NamedTuple[(;id="read", kind=:depends_on, from="request", to=value, metadata=(;))])
+        # A caller can supply a fragment directly or combine several of them.
+        links = (;namespace="links", nodes=NamedTuple[], edges=fragment.edges)
+        requests = (;namespace="requests", nodes=fragment.nodes, edges=NamedTuple[])
+        declaration_graph(Workload; contributions=fragment)
+        declaration_graph(Workload; contributions=(links, requests))
+        declaration_graph(base, (links, requests))
+        graph = declaration_graph(base, fragment)
+        declaration_selection(graph, ["request"])
+        declaration_selection(graph, "request"; boundaries=[value])
+        # Types without option declarations use a different analysis constructor.
+        DO._DeclarationAnalysis(Nothing)
         # Reflection and route builders can read declaration pairs through an
         # abstract container, even when the workload inlines these small calls.
         entry = Pair{Symbol,DO._DeclarationInfo}

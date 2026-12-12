@@ -80,6 +80,37 @@ stable identifiers. [`declaration_observations`](@ref) adds a separate state
 overlay. Consumers use [`declaration_node_id`](@ref) to connect their own
 records to this graph instead of reproducing its identifier encoding.
 
+## Linking an external operation
+
+Suppose a report needs the `scaled` property. Look up its ID once, then pass
+the graph and a fragment as two positional arguments. The edge points from
+the operation to the declaration it requires.
+
+```@example reflection
+base = declaration_graph(Analysis)
+target = declaration_node_id(base, Analysis, :scaled)
+report = (;
+    namespace="reports",
+    nodes=[(;id="report", kind=:operation, label="Report", metadata=(;))],
+    edges=[(;id="read", kind=:depends_on, from="report", to=target, metadata=(;))],
+)
+linked = declaration_graph(base, report)
+needed = declaration_selection(linked, "report")
+@assert target in needed.required # hide
+@assert length(linked.nodes) == length(base.nodes) + 1 # hide
+println([node.label for node in needed.nodes if node.id in needed.required])
+```
+
+This reuses the snapshot, including earlier contributions, without calling
+metadata hooks again. The two graphs have separate node, edge and fragment
+lists. Treat shared records and lookup data as read-only. To link several
+fragments at once, pass them in order as a tuple. IDs must be unique across
+all nodes and edges. An edge can refer to a node in a later fragment.
+
+Use `declaration_graph(Analysis; contributions=report)` to reflect the type
+afresh. With one positional argument, `declaration_graph(base; contributions=report)`
+would reflect the named tuple that holds the graph.
+
 ## Selecting declarations
 
 [`declaration_selection`](@ref) follows dependencies and domain links from
