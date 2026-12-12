@@ -50,7 +50,7 @@ before = read(path)
 @test_throws ErrorException push!(s, Explodes())
 @test read(path) == before
 @test Set(collect(s)) == Set(["a", "b"])
-@test Set(collect(PersistentSet(path))) == Set(["a", "b"])
+@test DynamicObjects.Serialization.deserialize(path) == Set(["a", "b"])
 # pop! writes the set without the item, here one that fails to serialize.
 bad = PersistentSet(ReentrantLock(), path, Set{Any}(["a", Explodes()]))
 @test_throws ErrorException pop!(bad, "a")
@@ -164,7 +164,7 @@ end
 isfile(ready) || print(read(log, String))
 kill(writer, Base.SIGKILL)
 wait(writer)
-@test Set(collect(PersistentSet(path))) == Set(["a", "b"])
+@test DynamicObjects.Serialization.deserialize(path) == Set(["a", "b"])
 end
 
 # Application-owned records kept across requests and restarts (snag
@@ -285,4 +285,357 @@ print(sort(collect(pairs(d))), "|", length(e))
 """
 project = dirname(Base.active_project())
 @test read(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $code`, String) == "[\"a\" => 1]|0"
+end
+
+@testitem "a missing symlink target has one writer before and after the first save" tags=[:core] begin
+using DynamicObjects, Serialization
+
+if !Sys.iswindows()
+    for relative in (false, true), open_link_first in (false, true), write_link_first in (false, true)
+        local dir = mktempdir()
+        target = joinpath(dir, "data", "db")
+        folder = mkpath(joinpath(dir, "links"))
+        alias = joinpath(folder, "alias")
+        middle = joinpath(dir, "middle")
+        symlink(relative ? "../middle" : middle, alias)
+        symlink(relative ? "data/db" : target, middle)
+        open_store(p) = TrackedDict{String,Int}(path=p)
+        a, b = open_link_first ? (open_store(alias), open_store(target)) :
+                                  reverse((open_store(target), open_store(alias)))
+        @test a === b
+        @test !ispath(target)
+        x, y = write_link_first ? (a, b) : (b, a)
+        x["first"] = 1
+        @test y["first"] == 1
+        x["second"] = 2
+        y["third"] = 3
+        @test deserialize(target) == Dict("first"=>1, "second"=>2, "third"=>3)
+        @test islink(alias) && islink(middle) && open_store(alias) === a
+        rm(alias)
+        other = joinpath(dir, "other")
+        symlink(other, alias)
+        a["fourth"] = 4
+        @test !ispath(other) && deserialize(target)["fourth"] == 4
+        @test open_store(alias) !== a
+    end
+    dir = mktempdir()
+    symlink("./b", joinpath(dir, "a"))
+    symlink("./a", joinpath(dir, "b"))
+    @test_throws ArgumentError TrackedDict(path=joinpath(dir, "a"))
+    for make in (PersistentSet, LazyPersistentDict)
+        target = joinpath(dir, string(make))
+        alias = target * "-link"
+        symlink(basename(target), alias)
+        handle = make(alias)
+        if make === PersistentSet
+            push!(handle, 1)
+            @test PersistentSet(target) === handle
+            @test deserialize(target) == Set([1])
+        else
+            handle[1] = 2
+            @test deserialize(target) == Dict(1=>2)
+        end
+        @test islink(alias)
+    end
+end
+end
+
+@testitem "PersistentSet handles share complete commits and retain iteration snapshots" tags=[:core] setup=[PersistentStoreFixtures] begin
+using DynamicObjects, Serialization
+
+path = joinpath(mktempdir(), "set")
+s = PersistentSet(path)
+@test push!(s, "a") === s
+t = PersistentSet(path)
+@test s === t
+saved = joinpath(dirname(path), "handle")
+serialize(saved, s)
+@test deepcopy(s) === s
+push!(t, "b")
+@test deserialize(saved) === s
+@test "b" in s && deserialize(path) == Set(["a", "b"])
+before = read(path)
+@test_throws ErrorException push!(s, Explodes())
+@test read(path) == before && Set(collect(t)) == Set(["a", "b"])
+first_item, cursor = iterate(s)
+@test pop!(s, "a") === s
+@test !("a" in t) && deserialize(path) == Set(["b"])
+push!(t, "c")
+@test deserialize(path) == Set(["b", "c"])
+second_item, cursor = iterate(s, cursor)
+@test Set([first_item, second_item]) == Set(["a", "b"])
+@test iterate(s, cursor) === nothing
+@sync for i in 1:32
+    Threads.@spawn push!(PersistentSet(path), i)
+end
+@test deserialize(path) == Set(collect(s)) == Set(Any["b", "c", 1:32...])
+
+function save_cycle(path)
+    handle = PersistentSet(path)
+    push!(handle, handle)
+    WeakRef(handle)
+end
+for T in (Any, PersistentSet)
+    cycle_path = joinpath(dirname(path), "cycle-$T")
+    serialize(cycle_path, Set{T}())
+    ref = save_cycle(cycle_path)
+    GC.gc()
+    @test ref.value === nothing
+    cycle = PersistentSet(cycle_path)
+    @test only(collect(cycle)) === cycle
+    @test collect(cycle) isa Vector{T}
+end
+end
+
+@testitem "LazyPersistentDict commits each typed edit once" tags=[:core] begin
+using DynamicObjects, OrderedCollections, Serialization
+
+struct Input
+    conversions::Base.RefValue{Int}
+end
+function Base.convert(::Type{Int}, x::Input)
+    x.conversions[] += 1
+    x.conversions[] > 1 && error("second conversion")
+    100
+end
+dir = mktempdir()
+path = joinpath(dir, "ordered")
+original = OrderedDict{String,Int}()
+d = LazyPersistentDict(path, original)
+x, y = Input(Ref(0)), Input(Ref(0))
+@test setindex!(d, x, "z") === x
+@test get!(() -> y, d, "a") === y
+@test get!(() -> error("hit"), d, "a") == 100
+@test x.conversions[] == y.conversions[] == 1
+@test isempty(original)
+@test keys(d) == ["z", "a"]
+@test deserialize(path) isa typeof(original)
+@test pairs(LazyPersistentDict(path, typeof(original)())) == pairs(d)
+before = read(path)
+@test_throws ErrorException (d["missing"] = x)
+@test !haskey(d, "missing") && read(path) == before
+@test delete!(d, "z") === d
+@test collect(deserialize(path)) == pairs(d) == ["a"=>100]
+
+attempts = Ref(0)
+seeded = LazyPersistentDict(joinpath(dir, "seed"), original; seed! = values -> begin
+    attempts[] += 1
+    values["n"] = attempts[]
+    attempts[] == 1 && error("seed failed")
+end)
+@test_throws ErrorException length(seeded)
+@test seeded["n"] == 2 && isempty(original)
+end
+
+@testitem "a caught nested get! undoes only its own edits" tags=[:core] setup=[PersistentStoreFixtures] begin
+using DynamicObjects, Serialization
+
+struct RejectedKey end
+Base.convert(::Type{String}, ::RejectedKey) = "seed" # not isequal, so Dict rejects it
+
+path = joinpath(mktempdir(), "nested")
+d = TrackedDict{String,Any}("seed"=>1, "nullable"=>nothing; path)
+@test d["seed"] == 1
+seen = Ref(0)
+on_change!(() -> seen[] += 1, d)
+version = tracked_version(d)
+result = get!(d, "outer") do
+    d["before"] = 4
+    @test_throws ArgumentError get!(() -> 7, d, RejectedKey())
+    @test d["seed"] == 1
+    @test_throws "inner failed" get!(d, "inner") do
+        d["side"] = 7
+        delete!(d, "seed")
+        d["before"] = 8
+        get!(d, "deep") do
+            pop!(d, "nullable")
+            pop!(d, "side", 0)
+            pop!(d)
+            empty!(d)
+            9
+        end
+        notify_change!(d)
+        error("inner failed")
+    end
+    @test d["before"] == 4 && d["seed"] == 1
+    @test get!(d, "success") do
+        @test_throws "deep failure" get!(d, "failed") do
+            empty!(d)
+            error("deep failure")
+        end
+        6
+    end == 6
+    2
+end
+expected = Dict{String,Any}("seed"=>1, "nullable"=>nothing, "before"=>4, "outer"=>2, "success"=>6)
+@test result == 2
+@test Dict(d) == deserialize(path) == expected
+@test seen[] == 1 && tracked_version(d) == version + 1
+before = read(path)
+@test_throws "uncaught" get!(d, "outer2") do
+    get!(d, "inner2") do
+        empty!(d)
+        error("uncaught")
+    end
+end
+@test_throws "serialization failed" get!(d, "outer3") do
+    get!(() -> 7, d, "inner3")
+    Explodes()
+end
+@test read(path) == before && Dict(d) == expected
+@test seen[] == 1 && tracked_version(d) == version + 1
+end
+
+@testitem "restoring a nested TrackedDict reconnects it, deepcopy detaches it" tags=[:core] begin
+using DynamicObjects, Serialization
+
+function save_outer(path, child)
+    parent = TrackedDict{String,Any}(; path)
+    parent["children"] = (child, child)
+    WeakRef(parent)
+end
+
+dir = mktempdir()
+path, outer = joinpath(dir, "inner"), joinpath(dir, "outer")
+child = TrackedDict{String,Int}("base"=>1; path)
+@test child["base"] == 1
+parent_ref = save_outer(outer, child)
+direct = deepcopy(child)
+child["a"] = 2
+GC.gc()
+@test parent_ref.value === nothing
+parent = TrackedDict{String,Any}(path=outer)
+x, y = parent["children"]
+@test x === child && y === child
+x["b"] = 3
+expected = Dict("base"=>1, "a"=>2, "b"=>3)
+@test Dict(child) == deserialize(path) == expected
+snapshot = deepcopy(parent)
+@test snapshot["children"][1] === snapshot["children"][2] !== child
+snapshot["children"][1]["deep"] = 4
+direct["copy"] = 5
+@test deserialize(path) == Dict(child) == expected
+@test !haskey(direct, "a")
+
+# The original stream contained all five fields, including a stale snapshot.
+struct LegacyHandle
+    store::TrackedDict
+end
+function Serialization.serialize(s::Serialization.AbstractSerializer, old::LegacyHandle)
+    d = old.store
+    Serialization.serialize_cycle_header(s, d) && return
+    file = DynamicObjects._TrackedDictFile{String,Int}(d.file.path, true, nothing, false)
+    for field in (d.state, d.entries, d.mutation_depth, d.notifications, file)
+        Serialization.serialize(s, field)
+    end
+end
+old = joinpath(dir, "legacy")
+serialize(old, (LegacyHandle(child), child))
+child["newer"] = 6
+a, b = deserialize(old)
+@test a === b === child
+@test a["newer"] == 6
+
+# A cyclic graph can reconnect lazily, even after both handles have died.
+function cycle_files(one, two)
+    left = TrackedDict{String,Any}(path=one)
+    right = TrackedDict{String,Any}(path=two)
+    left["right"] = right
+    right["left"] = left
+    WeakRef(left), WeakRef(right)
+end
+one, two = joinpath(dir, "one"), joinpath(dir, "two")
+refs = cycle_files(one, two)
+GC.gc()
+@test all(r -> r.value === nothing, refs)
+left = TrackedDict{String,Any}(path=one)
+@test left["right"]["left"] === left
+detached = deepcopy(left)
+@test detached["right"]["left"] === detached
+memory = TrackedDict{String,Any}()
+memory["self"] = memory
+serialize(joinpath(dir, "memory"), memory)
+restored = deserialize(joinpath(dir, "memory"))
+@test restored["self"] === restored
+
+# Check restart, type conflicts, unused seeds and a lost target in a clean registry.
+seed_path = joinpath(dir, "unused")
+serialize(joinpath(dir, "seed"), TrackedDict{String,Int}("init"=>7; path=seed_path))
+@test !isfile(seed_path)
+code = """
+using DynamicObjects, Serialization
+dir = $(repr(dir))
+live = TrackedDict{String,Int}(path=joinpath(dir, "inner"))
+for nested in (deserialize(joinpath(dir, "legacy")), deserialize(joinpath(dir, "outer"))["children"])
+    @assert nested[1] === nested[2] === live
+    @assert nested[1]["newer"] == 6
+end
+@assert deserialize(joinpath(dir, "seed"))["init"] == 7
+"""
+project = dirname(Base.active_project())
+@test success(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $code`)
+copy_dir = mktempdir()
+missing = joinpath(copy_dir, "missing")
+function save_removed(path, output)
+    d = TrackedDict{String,Int}(; path)
+    d["gone"] = 1
+    serialize(output, d)
+    rm(path)
+    WeakRef(d)
+end
+output = joinpath(copy_dir, "output")
+ref = save_removed(missing, output)
+GC.gc()
+@test ref.value === nothing
+function read_missing(output)
+    d = deserialize(output)
+    @test isempty(d)
+    WeakRef(d)
+end
+missing_ref = read_missing(output)
+GC.gc()
+@test missing_ref.value === nothing
+conflict = TrackedDict{String,String}(path=missing)
+GC.@preserve conflict begin
+    @test_throws ArgumentError deserialize(output)
+end
+end
+
+@testitem "versioned records refresh fresh, retained and restarted requests" tags=[:core] setup=[PersistentStoreFixtures] begin
+using DynamicObjects
+
+fixture = joinpath(pkgdir(DynamicObjects), "test", "fixtures", "versioned_store.jl")
+Base.include(@__MODULE__, fixture)
+dir = mktempdir()
+reader = VersionedOwner(dir)
+@test reader.entries["a"] == 1 # create the file before probing its version
+@test reader.disk_total == 1
+old_path = @cache_path reader.disk_total
+@test VersionedOwner(dir).disk_total == 1 && total_calls[] == 1
+writer = VersionedOwner(dir)
+@test writer.entries === reader.entries
+@test_throws ErrorException (writer.entries["bad"] = Explodes())
+unchanged = VersionedOwner(dir)
+@test (@cache_path unchanged.disk_total) == old_path
+@test unchanged.disk_total == 1 && total_calls[] == 1
+writer.entries["b"] = 2
+fresh_reader = VersionedOwner(dir)
+sync!(fresh_reader)
+@test fresh_reader.disk_total == 3 && total_calls[] == 2
+new_path = @cache_path fresh_reader.disk_total
+@test new_path != old_path
+sync!(reader)
+@test reader.disk_total == 3
+@test (@cache_path reader.disk_total) == new_path
+
+# TestItemRunner puts each item in a generated module. Supply the same
+# identity in Main so the new process visits this exact versioned entry.
+code = """
+include($(repr(fixture)))
+request = VersionedOwner($(repr(dir)); __hash__=$(repr(reader.__identity_hash__)))
+@assert (@cache_path request.disk_total) == $(repr(new_path))
+@assert request.disk_total == 3 && total_calls[] == 0
+"""
+project = dirname(Base.active_project())
+@test success(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $code`)
 end

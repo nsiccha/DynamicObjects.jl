@@ -14,6 +14,23 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.60
+
+- `TrackedDict` and `PersistentSet` share one live handle per destination and
+  process. Relative and absolute links work even before the target exists.
+  Reopen a retargeted link to use its new destination. A failed nested
+  `get!` on a file-backed dictionary rolls back its own edits even if the
+  outer initializer catches the exception.
+- **Breaking:** A saved file-backed `TrackedDict` reopens the referenced
+  store on restore, including in older records. Keep the referenced files
+  available. Use `deepcopy` to save a detached snapshot of nested dictionaries.
+  Upgrade all readers before saving records with the new reference format.
+- **Breaking:** Open `PersistentSet` handles now see one another's changes,
+  including restored and deep-copied handles. Use `collect` for a snapshot.
+  `LazyPersistentDict` publishes the dictionary it
+  wrote, without repeating conversions. Read through the wrapper to see edits
+  instead of retaining the dictionary passed to the constructor.
+
 ## 0.5.59
 
 - `TrackedDict{K,V}(pairs...; path)` keeps an application-owned dictionary in a
