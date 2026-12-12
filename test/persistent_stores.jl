@@ -42,7 +42,7 @@ end
 using DynamicObjects, Serialization
 
 dir = mktempdir()
-path = joinpath(dir, "set.sjl")
+path = joinpath(dir, ".", "set.sjl")
 s = PersistentSet(path)
 push!(s, "a")
 push!(s, "b")
@@ -51,9 +51,10 @@ before = read(path)
 @test read(path) == before
 @test Set(collect(s)) == Set(["a", "b"])
 @test DynamicObjects.Serialization.deserialize(path) == Set(["a", "b"])
-# pop! writes the set without the item, here one that fails to serialize.
-bad = PersistentSet(ReentrantLock(), path, Set{Any}(["a", Explodes()]))
-@test_throws ErrorException pop!(bad, "a")
+# This fixture bypasses the path constructor. Use the same resolved path as
+# the real handle, even when the temporary directory uses a Windows short name.
+bad = PersistentSet(ReentrantLock(), s.path, Set{Any}(["a", Explodes()]))
+@test_throws "serialization failed mid-write" pop!(bad, "a")
 @test "a" in bad
 @test read(path) == before
 @test readdir(dir) == ["set.sjl"] # the failed writes left no temporary file
@@ -441,7 +442,7 @@ on_change!(() -> seen[] += 1, d)
 version = tracked_version(d)
 result = get!(d, "outer") do
     d["before"] = 4
-    @test_throws ArgumentError get!(() -> 7, d, RejectedKey())
+    @test_throws "not a valid key for type String" get!(() -> 7, d, RejectedKey())
     @test d["seed"] == 1
     @test_throws "inner failed" get!(d, "inner") do
         d["side"] = 7

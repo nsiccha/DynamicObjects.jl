@@ -125,8 +125,10 @@ function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{T
     file = Serialization.deserialize(s)
     file === nothing && return d
     live = _restore_store(typeof(d), file.path, file.loaded ? nothing : d.entries)
-    # Subsequent backreferences must also return the registered writer.
-    s.table[slot] = live
+    # Rebind the same slot to the registered writer. Let Serialization
+    # manage its own backreference table (its layout changed in Julia 1.14).
+    push!(s.pending_refs, slot)
+    Serialization.deserialize_cycle(s, live)
     live
 end
 
@@ -255,20 +257,27 @@ function _remember!(d, entries, key)
     end
 end
 
+# Read the log from its owner when unwinding. With a local alias of the
+# optional vector across the throw, Julia 1.13.5 and 1.14.0-beta2 crashed
+# in length(undo) on a rejected key.
+function _rollback_tracked!(file, entries, start, dirty)
+    undo = something(file.undo)
+    while length(undo) > start
+        k, old = pop!(undo)
+        old === nothing ? delete!(entries, k) : (entries[k] = something(old))
+    end
+    file.dirty = dirty
+end
+
 function _nested_get!(f, d::TrackedDict{K,V}, entries, key, file) where {K,V}
     outer = file.undo === nothing
     outer && (file.undo = _UndoLog{V}())
-    undo = file.undo
-    start, dirty = length(undo), file.dirty
+    start, dirty = length(file.undo), file.dirty
     try
         _remember!(d, entries, key)
         get!(f, entries, key)
     catch
-        while length(undo) > start
-            k, old = pop!(undo)
-            old === nothing ? delete!(entries, k) : (entries[k] = something(old))
-        end
-        file.dirty = dirty
+        _rollback_tracked!(file, entries, start, dirty)
         rethrow()
     finally
         outer && (file.undo = nothing)
