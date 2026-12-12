@@ -92,6 +92,16 @@ end
     @test retry.delay_ns == 0
     check!(hit, 250MiB, 89MiB)
     @test retry.last_excess == retry.delay_ns == 0
+
+    # Where batches use the raw sample, running out of cold entries still
+    # backs off, without a collection to measure a release that never ran.
+    DO._trim_memos!(typemax(Int); batch=512)
+    n = DO._FULL_COLLECTIONS[]
+    check!(DO._check_memo_pressure!, 120MiB)
+    @test retry.delay_ns == 5_000_000_000
+    check!(DO._check_memo_pressure!, 120MiB; due=true)
+    @test retry.delay_ns == 10_000_000_000
+    @test DO._FULL_COLLECTIONS[] == n
     DO._PROCESS_BUDGET[] = 0
     check!(hit)
 end

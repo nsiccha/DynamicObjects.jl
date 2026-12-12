@@ -498,10 +498,12 @@ function _trim_batch!(heap_excess, process_excess=0; batch=_HEAP_BATCH, process_
 end
 _trim_memos!(args...; kwargs...) = first(_trim_batch!(args...; kwargs...))
 
+_memo_target(limit) = limit - limit ÷ 5
+
 function _memo_excess(used, limit)
     limit == 0 && return 0
     used === nothing && return 0
-    used < limit - limit ÷ 10 ? 0 : Int(used - (limit - limit ÷ 5))
+    used < limit - limit ÷ 10 ? 0 : Int(used - _memo_target(limit))
 end
 
 function _reset_process_retry!()
@@ -512,22 +514,30 @@ function _reset_process_retry!()
     end
 end
 
+function _backoff_process_retry!(gap, now)
+    retry = _PROCESS_RETRY
+    retry.delay_ns = clamp(2 * retry.delay_ns, UInt64(5_000_000_000), UInt64(300_000_000_000))
+    retry.retry_at = now + retry.delay_ns
+    lock(_MEMO_LOCK) do
+        retry.bytes_until_retry = cld(gap, 20)
+    end
+end
+
 # Between collections the footprint also holds garbage, and pages the allocator
 # kept, often more than the whole cache. Where freed pages return at once, a
 # footprint batch is therefore decided on the footprint that a full collection
-# and the page return leave. That reading, or the one after a batch, stands while the footprint stays within a tenth of the budget of it, so
-# measuring costs at most one collection per tenth of the budget the footprint
-# moves. A heap measurement taken in the same check serves as the collection.
+# and the page return leave. Reusing that reading within a tenth of the budget
+# costs no collection and does not advance the retry schedule.
 function _measured_footprint!(footprint, budget, collected)
     retry = _PROCESS_RETRY
     if retry.measured != 0 && abs(footprint - retry.measured) < max(1, budget ÷ 10)
-        return min(footprint, retry.measured)
+        return min(footprint, retry.measured), false
     end
     collected || _measure_heap!()
     _return_free_memory!()
     measured = _process_memory_bytes()
     retry.measured = something(measured, 0)
-    measured
+    measured, true
 end
 
 function _sample_process_excess!(budget, now, collected=false)
@@ -543,17 +553,29 @@ function _sample_process_excess!(budget, now, collected=false)
         retry.unreleased = retry.decided = 0
     end
     if excess == 0
-        retry.last_excess == 0 || _reset_process_retry!()
+        # A low reading after a batch ends the episode. When the measurement
+        # alone cleared pressure (no remaining excess), the next poll can see
+        # the very same dip. Keep that wait until we reach the 80% target.
+        if retry.last_excess != 0 || (retry.delay_ns != 0 && footprint <= _memo_target(budget))
+            _reset_process_retry!()
+        end
         return 0
     elseif now < retry.retry_at && lock(() -> retry.bytes_until_retry > 0, _MEMO_LOCK)
         return 0
     end
     _footprint_follows_releases() || return excess
-    footprint = _measured_footprint!(footprint, budget, collected)
-    footprint === nothing && return 0
-    excess = _memo_excess(footprint, budget)
-    excess == 0 && retry.last_excess != 0 && _reset_process_retry!()
-    excess
+    # No batch can run with only the protected newest entry, or none at all.
+    # The same index covers ordinary Julia results and declared native ones.
+    lock(_coldest_ticket, _MEMO_LOCK) == 0 && return 0
+    measured, fresh = _measured_footprint!(footprint, budget, collected)
+    confirmed = _memo_excess(measured, budget)
+    if fresh && confirmed == 0
+        # Nothing to evict on this reading. Only the original sample has a
+        # positive gap against which to credit newly eligible publications.
+        retry.last_excess = 0
+        _backoff_process_retry!(excess, time_ns())
+    end
+    confirmed
 end
 
 function _record_process_relief!(excess, after, budget, now)
@@ -573,11 +595,7 @@ function _record_process_relief!(excess, after, budget, now)
     if remaining == 0 || reference - remaining + published >= cld(reference, 20)
         _reset_process_retry!()
     else
-        retry.delay_ns = clamp(2 * retry.delay_ns, UInt64(5_000_000_000), UInt64(300_000_000_000))
-        retry.retry_at = now + retry.delay_ns
-        lock(_MEMO_LOCK) do
-            retry.bytes_until_retry = cld(remaining, 20)
-        end
+        _backoff_process_retry!(remaining, now)
     end
     retry.last_excess = remaining
     nothing
@@ -719,6 +737,11 @@ function _check_memo_pressure!(large_store=false)
             after = _process_memory_bytes()
             retry.measured = something(after, 0)
             _record_process_relief!(process_excess, after, budget, time_ns())
+        elseif process_excess > 0 && !busy
+            # Tickets can expire or become ineligible before release. Nothing
+            # was freed, so no second collection or publication credit is due.
+            retry.published = -1
+            _record_process_relief!(process_excess, nothing, budget, time_ns())
         end
     finally
         _TRIMMING_MEMOS[] = false

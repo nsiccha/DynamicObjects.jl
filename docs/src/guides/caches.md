@@ -39,18 +39,15 @@ before changing them. Mutation would also change what later cache hits return.
 
 ## Automatic release under memory pressure
 
-Start Julia with an explicit `--heap-size-hint` to enable automatic trimming.
-The requester and each queue worker use their own hint as a soft budget for
-both the Julia heap and process memory. On macOS the process signal is physical
-footprint, including compressed pages. On Linux it is resident memory plus
-private anonymous swap (`VmRSS + VmSwap`). On other platforms the heap signal
-still applies.
+An explicit `--heap-size-hint` gives the requester and each queue worker a soft
+budget for the Julia heap and process memory. Process memory means physical
+footprint including compressed pages on macOS, or resident memory plus private
+anonymous swap (`VmRSS + VmSwap`) on Linux. Other platforms use only the heap
+signal.
 
-To set a separate per-process budget, set `DYNAMICOBJECTS_PROCESS_BUDGET_BYTES`
-to a byte count in the environment before starting Julia. This also works
-without a heap hint. An explicit zero disables process-pressure sampling on
-cache access. With both budgets zero, ordinary reads retain memoized results
-for the object's lifetime.
+Set `DYNAMICOBJECTS_PROCESS_BUDGET_BYTES` before launch for a separate process
+budget in bytes, even without a heap hint. Zero disables process checks. With
+both budgets zero, ordinary reads retain results for the object's lifetime.
 
 When either measurement reaches 90% of its budget, reads and publications can
 release cold derived entries toward an 80% target. The most recently
@@ -62,18 +59,22 @@ A collection measures the Julia bytes freed per slot, including for opaque
 results. Subsequent batches use that measurement and the remaining excess.
 Each can grow fourfold, up to 1,024 entries.
 
-Both triggers back off independently after ineffective releases. Retries wait
-five seconds, doubling to five minutes. New eligible entries and growth of a tenth
-of the hint in Julia's collected heap allow an earlier heap probe.
+Both triggers back off independently after ineffective or empty batches.
+Retries wait five seconds, doubling to five minutes. New eligible entries
+and growth of a tenth of the hint in Julia's collected heap allow an earlier
+heap probe.
 
-On Linux with glibc, footprint batches are decided on measured readings: a
-full collection and `malloc_trim(0)` precede a reading, which stands while the
-footprint stays within a tenth of the budget. When the cold results' estimates
-cover the gap, a batch can release up to 1,024 entries, otherwise 16. Elsewhere
-its limit is 16: on macOS freed memory leaves the footprint seconds late.
-Closing 5% of the gap or dropping below the trigger ends footprint backoff.
-Progress must persist between measured readings. Newly eligible bytes covering
-5% of the remaining gap allow an earlier retry.
+On Linux with glibc, process checks skip collection without a cold candidate.
+Otherwise a full collection and `malloc_trim(0)` precede measurement. The
+reading stands while the footprint stays within a tenth of the budget.
+If estimated cold results cover the gap, a batch can release up to 1,024
+entries. Otherwise the limit is 16, as on macOS where relief takes seconds.
+
+After a release, closing 5% of the remaining gap across measurements or
+falling below 90% ends process backoff. When measurement alone clears pressure,
+retries back off until a later poll reaches 80%. New eligible bytes covering
+5% of the gap allow earlier retries, using the original gap if measurement
+alone cleared pressure.
 
 DynamicObjects first releases cold results that can reload from their
 `@cached` or `@mmap` file. It then releases the least recently read eligible
