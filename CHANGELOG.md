@@ -14,6 +14,15 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.64
+
+- With default `@versioned` retention, switching versions retires all entries
+  for the previous version even when an open mapping prevents deletion.
+  Returning to that key on a fresh object now misses consistently. Cleanup
+  warns and retries on later disk access. Failure to record the switch raises
+  an error. Use `__hold_recent_version__ = false` on all readers and writers
+  that need to keep multiple versions.
+
 ## 0.5.63
 
 - `with_cache_entry(reader, object, :property, args...; kwargs...)` lets a

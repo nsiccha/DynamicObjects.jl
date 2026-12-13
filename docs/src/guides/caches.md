@@ -241,7 +241,8 @@ println(saved)
 ```
 
 The reader can restore a missing file. **Throw on failure.** Any normal
-return permits `@versioned` cleanup of other versions if the file is nonempty.
+return with a nonempty file permits `@versioned` cleanup. A fresh object
+misses on a retired key even if deletion must wait. See [Version retention](@ref).
 
 ## Invalidation scope
 

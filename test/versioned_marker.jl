@@ -501,6 +501,184 @@ end
     end
 end
 
+@testitem "retired versions stay invisible while a mapping is live" tags=[:versioned] begin
+    const calls = Ref(0)
+    @dynamicstruct struct Sample
+        @versioned seed::Int
+        @mmap draws::Vector{Float64} = [Float64(seed), Float64(calls[] += 1)]
+        @cached info = (seed, draws[2])
+    end
+    sample(base, seed) = Sample(seed; __cache_base__=base, __status__=nothing)
+
+    # Keep the first mapping alive across both switches, including on Windows.
+    # Release all the objects before retrying cleanup and removing the temp tree.
+    Base.@noinline function exercise(base)
+        first = sample(base, 11)
+        live = first.draws
+        @test first.info == (11, 1)
+        @test sample(base, 11).info == (11, 1)
+        @test sample(base, 12).info == (12, 2)
+        back = sample(base, 11)
+        @test !@is_cached(back.draws)
+        @test !@is_cached(back.info)
+        @test back.info == (11, 3)
+        @test back.draws == [11, 3]
+        @test first.info == (11, 1) && live == [11, 1]
+        GC.@preserve live nothing
+    end
+    mktempdir() do base
+        exercise(base)
+        GC.gc(true)
+        # A subsequent disk hit retries deletion. Switch again to reclaim
+        # any selector for the current version as well.
+        @test sample(base, 11).info == (11, 3)
+        last = sample(base, 13)
+        with_cache_entry(last, :info) do path
+            mkpath(dirname(path))
+            DynamicObjects.save(Val(:serial), path, (13, 4))
+        end
+        @test readdir(dirname(last.__cache_path__)) == [last.__version_tag__]
+    end
+end
+
+@testitem "a refused directory move redirects every disk lookup" tags=[:versioned] begin
+    using Serialization: serialize, deserialize
+    const DO = DynamicObjects
+    const calls = Ref(0)
+    @dynamicstruct struct Report
+        @versioned revision::Int
+        @cached summary = (revision, calls[] += 1)
+        @cached cell(i) = (revision, i)
+        @struct table = begin
+            @cached data = 42
+        end
+    end
+    mktempdir() do base
+        report(n; kwargs...) = Report(n; __cache_base__=base, __status__=nothing, kwargs...)
+        a = report(1)
+        @test a.summary == (1, 1)
+        @test a.cell(3) == (1, 3)
+        @test a.table.data == 42
+        old = @cache_path a.summary
+        parent = dirname(dirname(old))
+        b = report(2; __hold_recent_version__=false)
+        @test b.summary == (2, 2)
+        path_b = @cache_path b.summary
+        write(joinpath(parent, "unrelated"), "keep")
+        # Cache publication preserves the format writer's normal permissions.
+        @test filemode(old) == filemode(joinpath(parent, "unrelated"))
+        # Force the specific OS error even on hosts that can rename open files.
+        refuse(src, dst) = Base.UV_EACCES
+        @test_logs (:warn, r"Could not move retired cache") DO._retire_versions!(dirname(path_b); move=refuse)
+        @test deserialize(old) == (1, 1)
+        entries = readdir(parent)
+        fresh = report(1)
+        target = @cache_path fresh.summary
+        @test target != old && !ispath(dirname(target))
+        @test (@cache_path a.summary) == target
+        @test !@is_cached(a.cell(3)) && !@is_cached(a.table.data)
+        @test !@is_cached(fresh.summary)
+        @test !@is_cached(report(1; __hold_recent_version__=false).summary)
+        @test with_cache_entry(identity, fresh, :summary) == target
+        @test_throws "refuse restore" with_cache_entry(_ -> error("refuse restore"), fresh, :summary)
+        @test readdir(parent) == entries && isfile(old) && isfile(path_b)
+        @test a.summary == (1, 1)
+        @test calls[] == 2
+        marker = dirname(old) * ".next"
+        generation = read(marker, String)
+        write(marker, "../outside")
+        @test_throws "Invalid version selector" (@cache_path fresh.summary)
+        write(marker, generation)
+
+        # Populate a replacement with retention disabled. Both versions coexist,
+        # and a second blocked switch must retire the replacement too.
+        kept = report(1; __hold_recent_version__=false)
+        @test kept.summary == (1, 3)
+        @test kept.cell(3) == (1, 3)
+        @test kept.table.data == 42
+        @test startswith((@cache_path kept.table.data), dirname(target))
+        @test !isempty(DO.clear_cache!(kept, :cell))
+        @test !@is_cached(kept.cell(3))
+        @test isfile(old) && isfile(target) && isfile(path_b)
+        @test_logs (:warn, r"Could not move") (:warn, r"Could not move") DO._retire_versions!(dirname(path_b); move=refuse)
+        restored = @cache_path fresh.summary
+        @test restored != target && restored != old && !@is_cached(fresh.summary)
+        result = with_cache_entry(fresh, :summary) do file
+            @test file == restored
+            mkpath(dirname(file))
+            serialize(file, (1, 4))
+            nothing
+        end
+        @test result === nothing
+        @test !any(isfile, (old, target, path_b))
+        @test fresh.summary == (1, 4) && calls[] == 3
+        clear_disk_caches!(fresh)
+        @test !isfile(restored)
+        @test report(2).summary == (2, 4)
+        @test readdir(parent) == sort([b.__version_tag__, "unrelated"])
+        @test read(joinpath(parent, "unrelated"), String) == "keep"
+    end
+end
+
+@testitem "partial deletion cannot expose a surviving entry" tags=[:versioned] begin
+    @dynamicstruct struct Paired
+        @versioned revision::Int
+        @cached left = revision
+        @cached right = revision
+    end
+    mktempdir() do base
+        pair(n) = Paired(n; __cache_base__=base)
+        a, b = pair(1), pair(2)
+        @test a.left == a.right == 1
+        old = @cache_path a.left
+        moved = Ref("")
+        function partial(path)
+            moved[] = path
+            @test !isdir(dirname(old))
+            rm(joinpath(path, basename(old)))
+        end
+        mkpath(b.__cache_path__)
+        DynamicObjects._retire_versions!(b.__cache_path__; remove=partial)
+        @test length(readdir(moved[])) == 1
+        @test !@is_cached(a.left) && !@is_cached(a.right)
+        @test isdir(moved[])
+        @test b.left == 2
+        @test !isdir(moved[])
+    end
+end
+
+@testitem "a writer finishing after A to B to A cannot replace the new result" tags=[:versioned] begin
+    const calls = Ref(0)
+    const entered = Channel{Nothing}(1)
+    const resume = Channel{Nothing}(1)
+    @dynamicstruct struct Writer
+        @versioned revision::Int
+        @cached value = begin
+            n = calls[] += 1
+            if n == 1
+                put!(entered, nothing)
+                take!(resume)
+            end
+            (revision, n)
+        end
+    end
+    mktempdir() do base
+        writer(n) = Writer(n; __cache_base__=base, __strict__=false, __status__=nothing)
+        first = @async writer(1).value
+        bind(entered, first)
+        take!(entered)
+        try
+            @test writer(2).value == (2, 2)
+            @test writer(1).value == (1, 3)
+        finally
+            put!(resume, nothing)
+        end
+        @test fetch(first) == (1, 1)
+        @test writer(1).value == (1, 3)
+        @test calls[] == 3
+    end
+end
+
 @testitem "an inline child's tracked version rekeys only its own storage" tags=[:versioned] begin
     @dynamicstruct struct TrackedInlineParent
         root::String
