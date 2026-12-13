@@ -243,6 +243,24 @@ println(saved)
 The reader can restore a missing file. **Throw on failure.** Any normal
 return permits `@versioned` cleanup of other versions if the file is nonempty.
 
+### Returning to an earlier version
+
+By default, an ordinary disk read or computation retires the other versions
+of the same identity before decoding. A successful `with_cache_entry` read
+does so after validation. For example, fresh objects reading versions
+`A → A → B → A` compute, reuse, compute and compute again. Existing objects
+keep their memory entries, including live mapped arrays.
+
+Retirement applies to the whole version directory. DynamicObjects moves it
+aside before deleting files. If the move fails, it records a new location
+for that key on disk. Use `@cache_path` for the current file location.
+Blocked cleanup emits a warning and retries on the next eligible disk access
+for that identity. Failure to record retirement raises an error.
+`@cache_path`, `@is_cached` and memory hits never trigger cleanup.
+
+To keep multiple versions, set `__hold_recent_version__ = false` on every
+object sharing that identity. Opting out cannot recover a retired version.
+
 ## Invalidation scope
 
 | Operation | Scope |

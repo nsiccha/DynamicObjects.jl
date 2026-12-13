@@ -187,6 +187,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # each inline `@struct` child, used to emit `_nested_struct_type` methods so
     # `print_structure` can walk the inline-child tree.
     inline_child_pairs = Pair{Symbol,Any}[]
+    inherited_cache_paths = Any[]
     # Inline children constructed through `_inline_child` (every non-`@fresh`
     # one); emits `_source_shared_child` so `remount` resolves them lazily on
     # the retained source instead of pre-seeding view copies.
@@ -398,6 +399,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # ending at the leaf "<cache_segment>.sjl". Skipped when the child
         # body explicitly declares cache_path — explicit wins.
         if !(:__cache_path__ in child_props)
+            push!(inherited_cache_paths, gen_name)
             # Expr(:call) layout: (func, [parameters], positional...). The
             # parameters expression must come right after the function, not
             # after positional args, otherwise Julia's parser rejects it.
@@ -1101,6 +1103,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             $(versioned_defs...)
             $(state_defs...)
             $(identity_defs...)
+            $([:(
+                $DynamicObjects._cache_parent(child::$gen_name) = child.__parent__
+            ) for gen_name in inherited_cache_paths]...)
             $([:(
                 $DynamicObjects._disk_cache(::$type, ::Val{$(QuoteNode(name))}) = $varname
             ) for (name, varname) in cached_names]...)

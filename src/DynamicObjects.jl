@@ -14,6 +14,7 @@ export memo_retention_stats
 export with_cache_entry
 
 import SHA, Serialization, Mmap, Treebars, ScopedValues, Malt
+using FileWatching.Pidfile: mkpidlock
 
 # Treebars 0.1.1 is the floor for the three Treebars features checked below:
 # 0.1.1 (`14068fa`) is the first Treebars version number that carries all of them, so Pkg
@@ -119,23 +120,25 @@ function _atomic_write(write_tmp, path::AbstractString, guard=nothing)
     published = false
     try
         write_tmp(tmp)
-        published = if guard === nothing
-            _replace_cache_file(tmp, path)
-        else
-            # Retraction and publication share the latch lock only for the rename.
-            # An invalidated writer discards its own temp, never a sibling's new value.
-            lock(guard.cache.lock) do
-                _publishable(guard) || return false
-                _replace_cache_file(tmp, path)
-            end
-        end
+        published = _publish_cache_file(tmp, path, guard)
     finally
         published || rm(tmp; force=true)
     end
 end
 
+# Retraction and publication share the latch lock only for the rename.
+_publish_cache_file(tmp, path, ::Nothing) = _replace_cache_file(tmp, path)
+function _publish_cache_file(tmp, path, guard)
+    lock(guard.cache.lock) do
+        _publishable(guard) && _replace_cache_file(tmp, path)
+    end
+end
+
+# Julia's mv can fall back to copying and recursively removing the source.
+# Both publication and retirement require a single filesystem rename.
+_rename_cache_path(src, dst) = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), src, dst)
 function _replace_cache_file(tmp, path)
-    err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), tmp, path)
+    err = _rename_cache_path(tmp, path)
     err < 0 && Base.uv_error("renaming the written file to $path", err)
     true
 end
@@ -735,45 +738,7 @@ compute_property(o, ::Val{:__cache_path__}) =
         joinpath(o.__cache_base__, o.__identity_hash__, o.__version_tag__) :
         joinpath(o.__cache_base__, o.__hash__)
 
-# "Hold only the most recent" (the user-requested automatic convenience). A
-# versioned object caches under `base/<identity>/<version>/`; when it touches
-# that dir, SIBLING version dirs under the same identity are pruned, so only the
-# current version's entry survives on disk. This is a *targeted, version-keyed*
-# cleanup — NOT the general byte-budget LRU deleted in cc84ee6. Disk only:
-# in-memory caches on other live instances are untouched. Default-on for
-# versioned types; opt out per-instance with `T(…; __hold_recent_version__=false)`
-# (the overrideable-default idiom) or per-type by overriding this compute.
-# NOTE: if two versions of one object are alive AND both compute, they take
-# turns pruning each other — expected under "hold only the most recent".
-compute_property(o, ::Val{:__hold_recent_version__}) = has_versioned_fields(typeof(o))
-function _prune_stale_versions!(o; validated_path=nothing)
-    getorcomputeproperty(o, :__hold_recent_version__) || return nothing
-    dir = o.__cache_path__            # base/<identity>/<version>
-    keep = basename(dir)
-    isempty(keep) && return nothing   # not actually versioned → nothing to prune
-    if validated_path !== nothing
-        # A reader can restore a missing file or even trigger a rekey. Only
-        # the version it actually read may authorize removing its siblings.
-        has_versioned_fields(typeof(o)) || return nothing
-        dirname(validated_path) == dir || return nothing
-        keep == o.__version_tag__ || return nothing
-        (islink(dir) || islink(validated_path)) && return nothing
-        get_cache_status(validated_path) === :ready || return nothing
-    end
-    identity_dir = dirname(dir)       # base/<identity>
-    isdir(identity_dir) || return nothing
-    entries = try readdir(identity_dir) catch; return nothing end
-    length(entries) <= 1 && return nothing   # cheap guard: only the current version present
-    for e in entries
-        e == keep && continue
-        try
-            rm(joinpath(identity_dir, e); recursive = true, force = true)
-        catch
-            # best-effort: a concurrent writer may be creating/removing it
-        end
-    end
-    nothing
-end
+include("version_retention.jl")
 
 """
     file_version(path; by=:mtime) -> String
@@ -3064,7 +3029,7 @@ instance. In-memory values are left intact (they'll be stale until
 """
 function clear_disk_caches!(obj)
     m = meta(typeof(obj))
-    cp = obj.__cache_path__
+    cp = _disk_directory(obj)
     removed = Symbol[]
     isdir(cp) && for (name, info) in m
         isfixed(info) && continue
@@ -3177,7 +3142,7 @@ custom tracker. Automatic property access does not currently record keys;
 [`record!`](@ref) remains available for explicit recording.
 """
 key_tracker(o, ::Val{name}) where {name} =
-    SharedFileTracker(joinpath(o.__cache_path__, string(name) * "_keys.sjl"))
+    SharedFileTracker(joinpath(_disk_directory(o), string(name) * "_keys.sjl"))
 
 # --- Accessed-keys tracking for IndexableProperty ---
 
@@ -3216,14 +3181,22 @@ _save_if_publishable!(guard, fmt::Val, path::AbstractString, value) =
 # Store a computed `rv` as its `@cached`/`@mmap` entry unless the computation was retracted;
 # return `rv`, or for `@mmap` the stored entry mapped back. A write is reported to wait
 # observers as `:disk_save`.
-function _save_entry(guard, o, vname::Val, cache_path::AbstractString, rv)
-    saving = _wait_clock()
+function _compute_and_save(body, guard, o, vname::Val, cache_path::AbstractString)
+    ticket = _version_ticket(o, cache_path)
+    saving = 0.0
     saved = false
     try
+        rv = body()
+        saving = _wait_clock()
         fmt = _disk_format(o, vname)
+        if ticket !== nothing
+            saved, value = _save_versioned_entry(ticket, guard, o, vname, fmt, cache_path, rv)
+            return value
+        end
         saved = _save_if_publishable!(guard, fmt, cache_path, rv)
         saved && fmt == Val(:mmap) ? load(Val(:mmap), cache_path, _disk_eltype(o, vname)) : rv
     finally
+        ticket === nothing || rm(ticket; force=true)
         saving == 0 || !saved || _observe_wait!(:disk_save, saving)
     end
 end
@@ -3248,8 +3221,7 @@ _computeproperty_body(o, name, indices...; __status__=nothing, kwargs...) = begi
         if iscached(o, vname, indices...; kwargs...) && !_remount_invalidated(o, name)
             loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
             cache_path = get_cache_path(o, name, indices...; kwargs...)
-            mkpath(dirname(cache_path))
-            _prune_stale_versions!(o)   # @versioned "hold only the most recent" (no-op for non-versioned types)
+            cache_path = _prepare_cache_path(o, cache_path)
             __strict__ = getorcomputeproperty(o, :__strict__)
             _cache_context = """Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))
 Cache dict: ThreadsafeDict (parallel)
@@ -3319,8 +3291,9 @@ $_cache_context""")
                     if isnothing(rv) || resumes(o, vname, indices...; kwargs...)
                         @debug "Generating $cache_path...\n$_cache_context"
                         _trace_disk!(o, name, false)
-                        rv = compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                        rv = _save_entry(guard, o, vname, cache_path, rv)
+                        rv = _compute_and_save(guard, o, vname, cache_path) do
+                            compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
+                        end
                     end
                     rv
                 finally
@@ -3353,8 +3326,9 @@ $_cache_context""")
                 if cache_status != :ready || resumes(o, vname, indices...; kwargs...)
                     @debug "Generating $cache_path...\n$_cache_context"
                     _trace_disk!(o, name, false)
-                    rv = compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                    rv = _save_entry(guard, o, vname, cache_path, rv)
+                    rv = _compute_and_save(guard, o, vname, cache_path) do
+                        compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
+                    end
                 end
                 rv
             end
@@ -3636,7 +3610,7 @@ get_cache_path(o, name, args...; kwargs...) = begin
     seg = cache_segment(name, args...; kwargs...)
     ver = cache_version(o, Val(name))
     !isnothing(ver) && (seg = seg * "_v" * string(ver))
-    joinpath(o.__cache_path__, seg * ".sjl")
+    joinpath(_disk_directory(o), seg * ".sjl")
 end
 get_cache_status(o, args...; kwargs...) = get_cache_status(get_cache_path(o, args...; kwargs...)) 
 get_cache_status(cache_path::AbstractString) = begin
@@ -3718,8 +3692,9 @@ cleanup or a fallback computation. Any normal return signals success, even
 `false` or `nothing`.
 
 After success, if the selected entry is still a nonempty regular file in
-the current version directory, apply the object's usual best-effort removal
-of sibling version directories. This affects all entries in those versions.
+the current version directory, retire sibling versions. Fresh reads skip all
+their entries even if physical deletion has to wait for a later disk access.
+Failure to record retirement raises an error.
 Cleanup skips symlinks and custom layouts without a final version tag.
 The callback runs without a disk lock. Coordinate concurrent restores or set
 `__hold_recent_version__ = false` to retain other versions.
@@ -7294,7 +7269,7 @@ function _materialization_identity(root)
         (;
             identity=string(root.__identity_hash__),
             version=string(root.__version_tag__),
-            path=normpath(abspath(root.__cache_path__)),
+            path=normpath(abspath(_disk_directory(root))),
         )
     catch e
         error("governed materialization root $(typeof(root)) has no usable cache identity: $(sprint(showerror, e))")

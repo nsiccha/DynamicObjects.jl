@@ -608,7 +608,7 @@ function _drop_stored_entries!(o, shared::ThreadsafeDict, name::Symbol)
     _stored_on_disk(o, shared, name) || return false
     T = typeof(o)
     if any(((n, info),) -> n === name && get(info, :indexed, false), meta(T))
-        dir = o.__cache_path__
+        dir = _disk_directory(o)
         isdir(dir) || return false
         owners = _disk_owner_names(T)
         removed = false
