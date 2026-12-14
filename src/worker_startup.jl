@@ -38,7 +38,7 @@ function serve(ready_file, packages)
 
         do_id = popfirst!(packages)
         do_module = Base.require(do_id)
-        Base.invokelatest(do_module._init_preloaded_worker!, packages)
+        Base.invokelatest(_init_preloaded, do_module, packages)
         Main.serve(server)
     finally
         close(server)
@@ -175,6 +175,10 @@ function run_early()
                       env_snapshot, load_path, depot_path)
 end
 
+_malt_worker_path(do_module) = joinpath(String(do_module.Malt.src_path), "worker.jl")
+_init_preloaded(do_module, preload_ids) = do_module._init_preloaded_worker!(preload_ids)
+_serve_early(io) = Main.serve(io)
+
 function _run_early_body(sockets, serialization, dir::String, protocol::Int,
                          timeout_s::Float64, do_id::Base.PkgId, parent_pid::Cint,
                          token::AbstractString, worker_flags::Vector{String},
@@ -273,10 +277,9 @@ function _run_early_body(sockets, serialization, dir::String, protocol::Int,
         mv(tmp, joinpath(dir, "ready"); force=true)
 
         do_module = Base.require(do_id)
-        malt_src = Base.invokelatest(String, do_module.Malt.src_path)
-        malt_worker = joinpath(malt_src, "worker.jl")
+        malt_worker = Base.invokelatest(_malt_worker_path, do_module)
         Base.include(Main, malt_worker)
-        Base.invokelatest(do_module._init_preloaded_worker!, preload_ids)
+        Base.invokelatest(_init_preloaded, do_module, preload_ids)
 
         io = try
             take!(auth_ch)
@@ -286,7 +289,7 @@ function _run_early_body(sockets, serialization, dir::String, protocol::Int,
         watchdog === nothing || close(watchdog)
         io === nothing && exit(0)
         try
-            Base.invokelatest(Main.serve, io)
+            Base.invokelatest(_serve_early, io)
         finally
             try; close(io); catch; end
         end

@@ -4,7 +4,7 @@
 # until its own image start finishes, so a normal worker start runs sequentially after it.
 # `DynamicObjects.install_worker_launcher(path)` installs the `with-queue-worker` script: it
 # launches one early worker beside the app in a private (0700) handoff directory with a one-time
-# token, wires its stdout/stderr to unlinked inherited pipes, and `exec`s the app so the worker
+# token, wires its stdout/stderr to inherited anonymous pipes, and `exec`s the app so the worker
 # remains the app's direct child. When the queue opens its first worker, `_adopt_early_worker`
 # checks protocol, executable, sysimage, project, flags, load/depot paths, preloaded packages
 # and environment; on an exact match it authenticates over loopback and attaches through
@@ -49,12 +49,13 @@ function _open_inherited_pipe(fd::Cint)
     pe = Base.PipeEndpoint()
     Base.iolock_begin()
     err = try
-        ccall(:uv_pipe_open, Cint, (Ptr{Cvoid}, Cint), pe.handle, fd)
+        r = ccall(:uv_pipe_open, Cint, (Ptr{Cvoid}, Cint), pe.handle, fd)
+        r == 0 && (pe.status = Base.StatusOpen)
+        r
     finally
         Base.iolock_end()
     end
     Base.uv_error("uv_pipe_open", err)
-    pe.status = Base.StatusOpen
     pe
 end
 
