@@ -23,11 +23,11 @@ end
 end
 
 @testitem "early worker: launcher starts beside app, takes over on match, forwards stdio, exit status, and restarts normally" tags=[:core, :workers] begin
-Sys.isunix() || return
-
 using DynamicObjects
 const DO = DynamicObjects
-
+if !Sys.isunix()
+    @test_skip "early worker launcher is Unix-only"
+else
 dir = mktempdir()
 fixtures = joinpath(@__DIR__, "fixtures", "workers")
 julia_exe = first(Base.julia_cmd().exec)
@@ -92,7 +92,8 @@ try
     @test success(proc)
     @test occursin("HAPPY_OK ", out_str)
     @test occursin("toy stdout only", out_str)
-    @test occursin("toy line 10 of 10", err_str)
+    @test occursin(r"\[Worker \d+\]: toy line 10 of 10", err_str)
+    @test !occursin("WARNING: Detected access to binding", err_str)
 
     # 2. Empty preload + default flags + exit code 7 reporting + restart_worker! "was stopped"
     app_default = joinpath(dir, "app_default.jl")
@@ -168,13 +169,14 @@ finally
     rm(dir; recursive=true, force=true)
 end
 end
+end
 
 @testitem "early worker: mismatches stop the early worker, print what differed, and start a normal worker" tags=[:core, :workers] begin
-Sys.isunix() || return
-
 using DynamicObjects
 const DO = DynamicObjects
-
+if !Sys.isunix()
+    @test_skip "early worker launcher is Unix-only"
+else
 dir = mktempdir()
 fixtures = joinpath(@__DIR__, "fixtures", "workers")
 julia_exe = first(Base.julia_cmd().exec)
@@ -247,6 +249,7 @@ finally
     rm(dir; recursive=true, force=true)
 end
 end
+end
 
 @testitem "early worker: mismatch classifier checks every configured dimension" tags=[:core, :workers] begin
 using DynamicObjects
@@ -303,10 +306,19 @@ r = baseline_ready(); r["threads_default"] = 4
 r = baseline_ready(); r["heap_size_hint"] = 256 * 1024^2
 @test any(s -> occursin("heap-size-hint", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
 
-# Codegen flag mismatch (and explicit default flag still matches)
-r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=yes")
+# Codegen flag mismatch (and explicit matching/default flags still match, including under Pkg.test --check-bounds=yes)
+app_codegen = DO._normalize_codegen(DO._parse_worker_flags(Base.julia_cmd().exec[2:end]).codegen)
+cur_bounds = get(app_codegen, "--check-bounds", "auto")
+diff_bounds = cur_bounds == "yes" ? "no" : "yes"
+r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=$diff_bounds")
 @test any(s -> occursin("--check-bounds", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
-r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=auto")
+r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=$cur_bounds")
+@test isempty(DO._early_worker_mismatches(q, conn, [pkg_a], r))
+cur_math = get(app_codegen, "--math-mode", "ieee")
+diff_math = cur_math == "ieee" ? "fast" : "ieee"
+r = baseline_ready(); push!(r["julia_flags"], "--math-mode=$diff_math")
+@test any(s -> occursin("--math-mode", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+r = baseline_ready(); push!(r["julia_flags"], "--math-mode=$cur_math")
 @test isempty(DO._early_worker_mismatches(q, conn, [pkg_a], r))
 
 # Extra non-semantic worker flag mismatch
@@ -336,11 +348,11 @@ diffs = DO._early_worker_mismatches(q, conn, [pkg_a], r)
 end
 
 @testitem "early worker: token auth rejects rogue local clients, unconnected workers self-exit, and SIGTERM kills a stopped worker" tags=[:core, :workers] begin
-Sys.isunix() || return
-
 using DynamicObjects, Serialization
 const DO = DynamicObjects
-
+if !Sys.isunix()
+    @test_skip "early worker launcher is Unix-only"
+else
 dir = mktempdir()
 fixtures = joinpath(@__DIR__, "fixtures", "workers")
 julia_exe = first(Base.julia_cmd().exec)
@@ -479,5 +491,6 @@ try
     end
 finally
     rm(dir; recursive=true, force=true)
+end
 end
 end
