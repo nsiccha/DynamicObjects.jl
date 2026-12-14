@@ -14,6 +14,19 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.65
+
+- `DynamicObjects.install_worker_launcher(path)` writes the `with-queue-worker`
+  launcher script for Unix applications that start from a large Julia system
+  image. Running an app through that launcher starts one queue worker beside
+  the application process, authenticates takeover over loopback with a one-time
+  token, and hands the running child to `configure_queue!` when flags, project,
+  load and depot paths, preloaded packages and environment match. Mismatched
+  early workers are stopped and logged with every difference before a normal
+  worker starts. Adopting an early worker requires Malt with running-process
+  connect support (`nsiccha/Malt.jl` `dogfood` until upstream adopts it); apps
+  that do not use the launcher work unchanged on registered Malt 1.5.
+
 ## 0.5.64
 
 - With default `@versioned` retention, switching versions retires all entries

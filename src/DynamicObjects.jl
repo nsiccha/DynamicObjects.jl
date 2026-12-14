@@ -8564,6 +8564,7 @@ export TrackedFile, TrackedDirectory, TrackedDict, tracked_version, tracked_path
 
 include("compute_scope.jl")
 include("workers.jl")
+include("worker_early.jl")
 export with_compute_scope, compute_targets, prune_worker_mem_caches!
 
 include("precompile.jl")

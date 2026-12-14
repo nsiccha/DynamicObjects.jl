@@ -1326,22 +1326,27 @@ end
 function _forward_output!(w::Malt.Worker)
     # The child has its own write handles. Keeping the parent's copies open prevents EOF,
     # leaving eachline waiting forever on a final line without a newline.
-    close(w.stdout.in)
-    close(w.stderr.in)
+    w.stdout isa Pipe && close(w.stdout.in)
+    w.stderr isa Pipe && close(w.stderr.in)
     tail = _WorkerStderr()
-    errormonitor(@async _forward_lines(w.stdout, :stdout, w.proc_pid))
-    reader = errormonitor(@async _forward_lines(w.stderr, :stderr, w.proc_pid, tail))
+    w.stdout === nothing || errormonitor(@async _forward_lines(w.stdout, :stdout, w.proc_pid))
+    reader = w.stderr === nothing ? (@async nothing) :
+        errormonitor(@async _forward_lines(w.stderr, :stderr, w.proc_pid, tail))
     _QueueWorker(w, tail, reader, ReentrantLock(), false)
 end
 function _forward_lines(pipe, which::Symbol, pid, tail=nothing)
-    for line in eachline(pipe)
-        tail === nothing || _record_stderr!(tail, line)
-        io = which === :stdout ? stdout : stderr   # looked up per line: a redirect applies
-        prefix = "[Worker $pid]: "
-        get(io, :color, false) === true &&
-            (prefix = (which === :stdout ? "\e[34m" : "\e[33m") * "[Worker $pid]:\e[39m ")
-        write(io, prefix, line, '\n')
-        flush(io)
+    try
+        for line in eachline(pipe)
+            tail === nothing || _record_stderr!(tail, line)
+            io = which === :stdout ? stdout : stderr   # looked up per line: a redirect applies
+            prefix = "[Worker $pid]: "
+            get(io, :color, false) === true &&
+                (prefix = (which === :stdout ? "\e[34m" : "\e[33m") * "[Worker $pid]:\e[39m ")
+            write(io, prefix, line, '\n')
+            flush(io)
+        end
+    finally
+        try; close(pipe); catch; end
     end
 end
 
@@ -1374,7 +1379,7 @@ function Base.timedwait(connected, timeout::_WorkerPortTimeout; pollint=0.1)
     # unique launch argument, including when several queues start at once.
     proc = lock(Malt.procs_lock) do
         for process in Malt.__iNtErNaL_running_procs
-            timeout.advertised in process.cmd.exec && return process
+            process isa Base.Process && timeout.advertised in process.cmd.exec && return process
         end
         nothing  # another concurrent launch can prune an already-exited process
     end
@@ -1437,11 +1442,16 @@ function _start_queue_process!(q, conn, receipt)
     preload = lock(() -> q.worker_start === :now ? q.worker_preload : Base.PkgId[], q.lock)
     spawning = current_task()
     current() = conn.spawning === spawning && !conn.retired && !_WORKERS_EXITING[]
-    w = _on_actor(conn) do
+    started = _on_actor(conn) do
         lock(current, conn.lock) || return nothing
         try
+            adopted = _adopt_early_worker(q, conn, receipt)
+            if adopted !== nothing
+                return (_forward_output!(_exit_without_waiting!(adopted; protected=true)), true)
+            end
+            lock(current, conn.lock) || return nothing
             worker = _open_queue_worker(conn, exeflags, preload, receipt)
-            _forward_output!(_exit_without_waiting!(worker; protected=!isempty(preload)))
+            (_forward_output!(_exit_without_waiting!(worker; protected=!isempty(preload))), !isempty(preload))
         catch
             lock(conn.lock) do
                 conn.connecting === nothing || kill(conn.connecting, Base.SIGKILL)
@@ -1451,7 +1461,8 @@ function _start_queue_process!(q, conn, receipt)
             lock(() -> conn.connecting = nothing, conn.lock)
         end
     end
-    w === nothing && return nothing
+    started === nothing && return nothing
+    w, boot_initialized = started
     try
         initializing = lock(conn.lock) do
             current() || return false
@@ -1462,7 +1473,7 @@ function _start_queue_process!(q, conn, receipt)
             _stop_process(conn, w)
             return nothing
         end
-        info = if isempty(preload)
+        info = if !boot_initialized
             id = _DYNAMICOBJECTS_PKGID
             load = :(Base.require(Base.PkgId(Base.UUID($(string(id.uuid))), $(id.name))); nothing)
             fetch(_on_actor(() -> Malt.remote_eval(w.handle, load), conn))
@@ -1611,10 +1622,14 @@ end
 # `process_running(proc)` is false, so the wait returns at once there. libuv's exit callback
 # sets `exitcode` before `termsignal`, under the I/O lock, so taking that lock makes both
 # visible on this thread.
-function _exit_status(proc::Base.Process; timeout::Real=5.0)
+function _exit_status(proc; timeout::Real=5.0)
     timedwait(() -> process_exited(proc), timeout; pollint=0.01) === :ok ||
         return "with an unknown exit status"
-    Base.iolock_begin(); Base.iolock_end()
+    if proc isa Base.Process
+        Base.iolock_begin(); Base.iolock_end()
+    elseif hasproperty(proc, :status_known) && !proc.status_known
+        return "with an unknown exit status"
+    end
     signal = proc.termsignal
     signal == 0 && return "with exit code $(proc.exitcode)"
     name = get(_SIGNAL_NAMES, signal, nothing)
