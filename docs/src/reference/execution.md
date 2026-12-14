@@ -67,6 +67,7 @@ DynamicObjects.QueueExecutor
 ```@docs
 DynamicObjects.worker_status
 DynamicObjects.restart_worker!
+DynamicObjects.install_worker_launcher
 DynamicObjects.RemoteComputationError
 ```
 

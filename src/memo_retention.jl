@@ -789,4 +789,5 @@ function __init__()
     end
     # A queue between retries can be exiting even before its first worker exists.
     atexit(() -> (_WORKERS_EXITING[] = true))
+    _capture_early_worker_offer!()
 end

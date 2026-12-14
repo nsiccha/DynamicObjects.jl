@@ -64,7 +64,7 @@ mutable struct _WorkerConn
     worker::Any                 # a `_QueueWorker`, `nothing` while none runs
     spawning::Union{Nothing,Task}
     launch::Union{Nothing,Base.Event} # cold eager configuration waits only for OS launch
-    connecting::Union{Nothing,Base.Process} # can be stopped before the port arrives
+    connecting::Any             # `Base.Process` or `Malt.ExternalProcess`: stoppable before port arrives
     starting_worker::Any        # its process handle while DynamicObjects initializes
     eager::Union{Nothing,Task}  # maintains the current :now configuration
     const changed::Threads.Condition

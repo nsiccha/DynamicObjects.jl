@@ -1,0 +1,483 @@
+using TestItemRunner
+
+@testitem "early worker: install_worker_launcher writes executable script and respects force" tags=[:core, :workers] begin
+using DynamicObjects
+const DO = DynamicObjects
+
+dir = mktempdir()
+try
+    dest = joinpath(dir, "bin", "with-queue-worker")
+    written = DO.install_worker_launcher(dest)
+    @test written == abspath(dest)
+    @test isfile(written)
+    Sys.isunix() && @test (filemode(written) & 0o111) != 0
+    src = read(written, String)
+    @test occursin("DO_EARLY_WORKER_MODE=worker", src)
+    @test !occursin("@@PROTOCOL@@", src)
+    @test !occursin("@@WORKER_STARTUP_SOURCE@@", src)
+    @test_throws ArgumentError DO.install_worker_launcher(dest; force=false)
+    @test DO.install_worker_launcher(dest; force=true) == written
+finally
+    rm(dir; recursive=true, force=true)
+end
+end
+
+@testitem "early worker: launcher starts beside app, takes over on match, forwards stdio, exit status, and restarts normally" tags=[:core, :workers] begin
+Sys.isunix() || return
+
+using DynamicObjects
+const DO = DynamicObjects
+
+dir = mktempdir()
+fixtures = joinpath(@__DIR__, "fixtures", "workers")
+julia_exe = first(Base.julia_cmd().exec)
+project = Base.active_project()
+load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
+
+try
+    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+
+    # 1. Happy path: exact takeover with preload, stdout/stderr, shouts (SIGKILL), exits(7), and restart
+    app_script = joinpath(dir, "app_happy.jl")
+    write(app_script, """
+    using DynamicObjects, WorkerToy
+    const DO = DynamicObjects
+    const TB = DO.Treebars
+
+    early_pid = DO._EARLY_WORKER_OFFER[] === nothing ? Int32(0) : DO._EARLY_WORKER_OFFER[].pid
+    @assert early_pid > 0 "expected early worker offer captured at __init__"
+    @assert !haskey(ENV, "DO_EARLY_WORKER_DIR") "handoff env should be cleared at __init__"
+
+    DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
+                        worker_exeflags=["--threads=1,1"])
+    t = Toy(3, mktempdir())
+    node = TB.initialize_progress!(:state; description="early-first")
+    res = DO.fetchindex!(node, t.square, 4)
+    @assert res.value == 48
+    @assert res.pid == early_pid "expected computation to run in adopted early worker (\$early_pid), got \$(res.pid)"
+    @assert DO.worker_status().pid == early_pid
+    @assert !occursin(r"Loading packages: [^\\n]*WorkerToy", TB.render_text(node))
+
+    # Adopted worker crash via SIGKILL captures full stderr tail including unterminated line and signal name
+    err = try
+        t.shouts(10)
+        nothing
+    catch e
+        e
+    end
+    @assert err isa ComputeAbandoned "expected ComputeAbandoned, got \$(typeof(err))"
+    @assert occursin("killed by signal 9 (SIGKILL)", err.reason) "unexpected reason: \$(err.reason)"
+    @assert occursin("toy line 1 of 10", err.worker_stderr)
+    @assert occursin("toy line 10 of 10", err.worker_stderr)
+
+    # Replacement after crash is a fresh normal worker (different PID, no second adoption)
+    res2 = t.square(5)
+    @assert res2.value == 75
+    @assert res2.pid != early_pid && res2.pid != getpid()
+    DO.configure_queue!(; workers=0)
+    println("HAPPY_OK ", early_pid, " ", res2.pid)
+    """)
+
+    out_buf, err_buf = IOBuffer(), IOBuffer()
+    cmd = addenv(
+        `$launcher --preload=WorkerToy --worker --threads=1,1 -- $julia_exe --startup-file=no --project=$project $app_script`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
+    out_str = String(take!(out_buf))
+    err_str = String(take!(err_buf))
+    if !success(proc)
+        println(stderr, "app_happy failed:\nSTDOUT:\n", out_str, "\nSTDERR:\n", err_str)
+    end
+    @test success(proc)
+    @test occursin("HAPPY_OK ", out_str)
+    @test occursin("toy stdout only", out_str)
+    @test occursin("toy line 10 of 10", err_str)
+
+    # 2. Empty preload + default flags + exit code 7 reporting + restart_worker! "was stopped"
+    app_default = joinpath(dir, "app_default.jl")
+    write(app_default, """
+    using DynamicObjects, WorkerToy
+    const DO = DynamicObjects
+
+    early_pid = DO._EARLY_WORKER_OFFER[].pid
+    DO.configure_queue!(; workers=1, worker_start=:now)
+    t = Toy(2, mktempdir())
+    res = t.square(3)
+    @assert res.value == 18
+    @assert res.pid == early_pid "expected default-flag early worker (\$early_pid), got \$(res.pid)"
+
+    # Non-zero exit code reported via waitpid reaping on adopted child
+    err = try
+        t.exits(7)
+        nothing
+    catch e
+        e
+    end
+    @assert err isa ComputeAbandoned
+    @assert occursin("with exit code 7", err.reason) "unexpected exit status: \$(err.reason)"
+    DO.configure_queue!(; workers=0)
+    println("DEFAULT_OK ", early_pid)
+    """)
+
+    cmd2 = addenv(
+        `$launcher -- $julia_exe --startup-file=no --project=$project --threads=1,1 $app_default`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    out2 = read(cmd2, String)
+    @test occursin("DEFAULT_OK ", out2)
+
+    # 3. restart_worker! on adopted early worker reports "was stopped" and starts a normal replacement
+    app_restart = joinpath(dir, "app_restart.jl")
+    gate_dir = mktempdir(dir)
+    write(app_restart, """
+    using DynamicObjects, WorkerToy
+    const DO = DynamicObjects
+
+    early_pid = DO._EARLY_WORKER_OFFER[].pid
+    DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
+                        worker_exeflags=["--threads=1,1"])
+    t = Toy(2, mktempdir())
+    p = t.gated(1; dir=$(repr(gate_dir)), fetch=identity)
+    t0 = time()
+    while !isfile(joinpath($(repr(gate_dir)), "started_1_1"))
+        time() - t0 < 60 || error("gated computation did not start")
+        sleep(0.02)
+    end
+    @assert DO.worker_status().pid == early_pid
+    DO.restart_worker!()
+    err = try
+        fetch(p)
+        nothing
+    catch e
+        e
+    end
+    @assert err isa ComputeAbandoned && occursin("was stopped", err.reason) "unexpected reason: \$(err)"
+    res = t.square(2)
+    @assert res.pid != early_pid && res.pid != getpid()
+    DO.configure_queue!(; workers=0)
+    println("RESTART_OK ", early_pid, " ", res.pid)
+    """)
+    cmd3 = addenv(
+        `$launcher --preload=WorkerToy --worker --threads=1,1 -- $julia_exe --startup-file=no --project=$project $app_restart`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    out3 = read(cmd3, String)
+    @test occursin("RESTART_OK ", out3)
+finally
+    rm(dir; recursive=true, force=true)
+end
+end
+
+@testitem "early worker: mismatches stop the early worker, print what differed, and start a normal worker" tags=[:core, :workers] begin
+Sys.isunix() || return
+
+using DynamicObjects
+const DO = DynamicObjects
+
+dir = mktempdir()
+fixtures = joinpath(@__DIR__, "fixtures", "workers")
+julia_exe = first(Base.julia_cmd().exec)
+project = Base.active_project()
+load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
+
+try
+    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+
+    function run_mismatch_case(name, launcher_args, app_body)
+        script = joinpath(dir, "mismatch_$(name).jl")
+        write(script, """
+        using DynamicObjects, WorkerToy
+        const DO = DynamicObjects
+        early_pid = DO._EARLY_WORKER_OFFER[].pid
+        $app_body
+        res = Toy(2, mktempdir()).square(3)
+        @assert res.value == 18
+        @assert res.pid != early_pid "expected mismatch to reject early worker \$early_pid"
+        @assert res.pid != getpid()
+        # Early worker must have been stopped and reaped
+        t0 = time()
+        while ccall(:uv_kill, Cint, (Cint, Cint), early_pid, Cint(0)) == 0 && time() - t0 < 5
+            ccall(:waitpid, Cint, (Cint, Ptr{Cint}, Cint), early_pid, C_NULL, Cint(1))
+            sleep(0.02)
+        end
+        @assert ccall(:uv_kill, Cint, (Cint, Cint), early_pid, Cint(0)) == Base.UV_ESRCH "early worker \$early_pid still alive"
+        DO.configure_queue!(; workers=0)
+        println("MISMATCH_OK_", $(repr(name)))
+        """)
+        out_buf, err_buf = IOBuffer(), IOBuffer()
+        cmd = addenv(
+            `$launcher $launcher_args -- $julia_exe --startup-file=no --project=$project $script`,
+            "JULIA_LOAD_PATH" => load_path,
+        )
+        proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
+        out_s = String(take!(out_buf))
+        err_s = String(take!(err_buf))
+        if !success(proc)
+            println(stderr, "mismatch_$(name) failed:\nSTDOUT:\n", out_s, "\nSTDERR:\n", err_s)
+        end
+        @test success(proc)
+        @test occursin("MISMATCH_OK_" * name, out_s)
+        err_s
+    end
+
+    # End-to-end subprocess mismatch checks: real rejection, worker killed/reaped, fallback works
+    # 1. Threads mismatch
+    err = run_mismatch_case("threads",
+        ["--preload=WorkerToy", "--worker", "--threads=2,1"],
+        """DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy], worker_exeflags=["--threads=1,1"])""")
+    @test occursin("threads", err)
+
+    # 2. Environment mismatch (must name variable, never print secret value)
+    err = run_mismatch_case("env",
+        ["--preload=WorkerToy", "--worker", "--threads=1,1"],
+        """
+        ENV["DO_EARLY_TEST_SECRET_KEY"] = "super-secret-value-never-log"
+        DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy], worker_exeflags=["--threads=1,1"])
+        """)
+    @test occursin("DO_EARLY_TEST_SECRET_KEY", err)
+    @test !occursin("super-secret-value-never-log", err)
+
+    # 3. Early worker exits before announcing its port (invalid flag) -> warns and falls back
+    err = run_mismatch_case("badflag",
+        ["--preload=WorkerToy", "--worker", "--threads=invalid"],
+        """DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy], worker_exeflags=["--threads=1,1"])""")
+    @test occursin("exited before announcing its port", err)
+finally
+    rm(dir; recursive=true, force=true)
+end
+end
+
+@testitem "early worker: mismatch classifier checks every configured dimension" tags=[:core, :workers] begin
+using DynamicObjects
+const DO = DynamicObjects
+
+q = DO.JobQueue()
+DO.configure_queue!(q; workers=0, worker_exeflags=["--threads=2,1", "--heap-size-hint=512M"])
+conn = DO._WorkerConn(1)
+pkg_a = Base.PkgId(Base.UUID("eedc8c5f-94ff-4122-b769-ca7cfd93ae52"), "WorkerToy")
+pkg_b = Base.PkgId(Base.UUID("f6d9a3c2-1e0b-4c57-8a44-7d2e9b6c1f30"), "WorkerOnlyFault")
+
+function baseline_ready()
+    env = Dict{String,String}(String(k) => String(v) for (k, v) in ENV)
+    haskey(env, "OPENBLAS_NUM_THREADS") || (env["OPENBLAS_NUM_THREADS"] = "1")
+    Dict{String,Any}(
+        "protocol" => DO._EARLY_WORKER_PROTOCOL,
+        "pid" => Int32(getpid()),
+        "port" => UInt16(9000),
+        "julia_exe" => Base.julia_cmd().exec[1],
+        "sysimage" => unsafe_string(Base.JLOptions().image_file),
+        "project" => Base.active_project(),
+        "load_path" => String[String(x) for x in LOAD_PATH],
+        "depot_path" => String[String(x) for x in DEPOT_PATH],
+        "threads_default" => 2,
+        "threads_interactive" => 1,
+        "heap_size_hint" => 512 * 1024^2,
+        "julia_flags" => String[c for c in Base.julia_cmd().exec[2:end]],
+        "worker_flags" => String["--threads=2,1", "--heap-size-hint=512M"],
+        "preload" => Tuple{String,String}[(string(pkg_a.uuid), pkg_a.name)],
+        "preload_unresolved" => String[],
+        "env" => env,
+    )
+end
+
+@test isempty(DO._early_worker_mismatches(q, conn, [pkg_a], baseline_ready()))
+
+# Protocol mismatch
+r = baseline_ready(); r["protocol"] = 99
+@test any(s -> occursin("protocol", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Sysimage mismatch
+r = baseline_ready(); r["sysimage"] = "/nonexistent/other.so"
+@test any(s -> occursin("sysimage", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Project mismatch
+r = baseline_ready(); r["project"] = "/nonexistent/Project.toml"
+@test any(s -> occursin("project", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Threads mismatch
+r = baseline_ready(); r["threads_default"] = 4
+@test any(s -> occursin("threads", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Heap-size-hint mismatch
+r = baseline_ready(); r["heap_size_hint"] = 256 * 1024^2
+@test any(s -> occursin("heap-size-hint", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Codegen flag mismatch (and explicit default flag still matches)
+r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=yes")
+@test any(s -> occursin("--check-bounds", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+r = baseline_ready(); push!(r["julia_flags"], "--check-bounds=auto")
+@test isempty(DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Extra non-semantic worker flag mismatch
+r = baseline_ready(); push!(r["worker_flags"], "--trace-compile=w.jl")
+@test any(s -> occursin("worker flags", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# LOAD_PATH and DEPOT_PATH mismatch
+r = baseline_ready(); push!(r["load_path"], "/extra/load")
+@test any(s -> occursin("LOAD_PATH", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+r = baseline_ready(); push!(r["depot_path"], "/extra/depot")
+@test any(s -> occursin("DEPOT_PATH", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Preload mismatch (extra, missing, unresolved)
+r = baseline_ready(); push!(r["preload"], (string(pkg_b.uuid), pkg_b.name))
+@test any(s -> occursin("preloaded packages", s) && occursin("WorkerOnlyFault", s),
+          DO._early_worker_mismatches(q, conn, [pkg_a], r))
+r = baseline_ready(); r["preload"] = Tuple{String,String}[]
+@test any(s -> occursin("preloaded packages", s) && occursin("WorkerToy", s),
+          DO._early_worker_mismatches(q, conn, [pkg_a], r))
+r = baseline_ready(); r["preload_unresolved"] = ["NoSuchPkg"]
+@test any(s -> occursin("NoSuchPkg", s), DO._early_worker_mismatches(q, conn, [pkg_a], r))
+
+# Environment mismatch names variable without leaking value
+r = baseline_ready(); r["env"]["MY_APP_TOKEN"] = "top-secret-xyz"
+diffs = DO._early_worker_mismatches(q, conn, [pkg_a], r)
+@test any(s -> occursin("MY_APP_TOKEN", s) && !occursin("top-secret-xyz", s), diffs)
+end
+
+@testitem "early worker: token auth rejects rogue local clients, unconnected workers self-exit, and SIGTERM kills a stopped worker" tags=[:core, :workers] begin
+Sys.isunix() || return
+
+using DynamicObjects, Serialization
+const DO = DynamicObjects
+
+dir = mktempdir()
+fixtures = joinpath(@__DIR__, "fixtures", "workers")
+julia_exe = first(Base.julia_cmd().exec)
+project = Base.active_project()
+load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
+
+try
+    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+
+    # 1. Rogue client sending wrong token is rejected, then real app connects and runs
+    rogue_app = joinpath(dir, "rogue_app.jl")
+    write(rogue_app, """
+    using DynamicObjects, WorkerToy, Serialization
+    const DO = DynamicObjects
+    const Sockets = DO.Malt.Sockets
+
+    offer = DO._EARLY_WORKER_OFFER[]
+    early_pid = offer.pid
+    ready_path = joinpath(offer.dir, "ready")
+    t0 = time()
+    while !isfile(ready_path)
+        time() - t0 < 60 || error("early worker did not announce ready")
+        sleep(0.01)
+    end
+    ready = open(deserialize, ready_path)
+    port = UInt16(ready["port"])
+
+    # Connect with a wrong token and verify the worker rejects and closes it
+    rogue = Sockets.connect(Sockets.localhost, port)
+    write(rogue, "0"^64, '\\n')
+    flush(rogue)
+    reply = try; readline(rogue); catch; ""; end
+    close(rogue)
+    @assert reply != "OK" "rogue client with wrong token must not be accepted"
+
+    # Real app still adopts the exact same early worker
+    DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
+                        worker_exeflags=["--threads=1,1"])
+    res = Toy(4, mktempdir()).square(3)
+    @assert res.value == 36
+    @assert res.pid == early_pid
+    DO.configure_queue!(; workers=0)
+    println("ROGUE_REJECTED_OK ", early_pid)
+    """)
+    cmd_rogue = addenv(
+        `$launcher --preload=WorkerToy --worker --threads=1,1 -- $julia_exe --startup-file=no --project=$project $rogue_app`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    @test occursin("ROGUE_REJECTED_OK ", read(cmd_rogue, String))
+
+    # 2. Unconnected early worker exits cleanly by itself after --timeout
+    no_connect_jl = joinpath(dir, "no_connect.jl")
+    write(no_connect_jl, """
+    let
+        dir = ENV["DO_EARLY_WORKER_DIR"]
+        wpid = parse(Cint, ENV["DO_EARLY_WORKER_PID"])
+        ready = joinpath(dir, "ready")
+        t0 = time()
+        while !isfile(ready)
+            time() - t0 < 30 || (ccall(:uv_kill, Cint, (Cint, Cint), wpid, Cint(9)); exit(99))
+            sleep(0.05)
+        end
+        status = Ref{Cint}(0)
+        t0 = time()
+        reaped = false
+        while time() - t0 < 25
+            r = ccall(:waitpid, Cint, (Cint, Ptr{Cint}, Cint), wpid, status, Cint(1)) # WNOHANG = 1
+            if r == wpid
+                reaped = true
+                break
+            end
+            sleep(0.05)
+        end
+        if !reaped
+            ccall(:uv_kill, Cint, (Cint, Cint), wpid, Cint(9))
+            exit(98)
+        end
+        rm(dir; recursive=true, force=true)
+        raw = status[]
+        sig = raw & Cint(0x7f)
+        code = (raw >> 8) & Cint(0xff)
+        (sig == 0 && code == 0) || exit(100 + Int(code == 0 ? sig : code))
+        println("TIMEOUT_EXIT_OK")
+    end
+    """)
+    no_connect = joinpath(dir, "no_connect.sh")
+    write(no_connect, """#!/usr/bin/env bash
+    set -euo pipefail
+    exec $(Base.shell_escape(julia_exe)) --startup-file=no $(Base.shell_escape(no_connect_jl))
+    """)
+    chmod(no_connect, 0o755)
+    cmd_to = addenv(
+        `$launcher --timeout=2 --julia=$julia_exe --worker --project=$project --threads=1,1 -- $no_connect`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    @test occursin("TIMEOUT_EXIT_OK", read(cmd_to, String))
+
+    # 3. SIGTERM to app holding a SIGSTOPped adopted early worker exits within 15 s and kills worker
+    sigterm_app = joinpath(dir, "sigterm_app.jl")
+    ready_flag = joinpath(dir, "sigterm_ready")
+    wpid_file = joinpath(dir, "sigterm_wpid")
+    write(sigterm_app, """
+    using DynamicObjects, WorkerToy
+    const DO = DynamicObjects
+    early_pid = DO._EARLY_WORKER_OFFER[].pid
+    DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
+                        worker_exeflags=["--threads=1,1"])
+    res = Toy(2, mktempdir()).square(2)
+    @assert res.pid == early_pid
+    write($(repr(wpid_file)), string(early_pid))
+    touch($(repr(ready_flag)))
+    sleep(60)
+    """)
+    cmd_sig = addenv(
+        `$launcher --preload=WorkerToy --worker --threads=1,1 -- $julia_exe --startup-file=no --project=$project $sigterm_app`,
+        "JULIA_LOAD_PATH" => load_path,
+    )
+    local wpid = Int32(0)
+    proc = run(cmd_sig; wait=false)
+    try
+        t0 = time()
+        while !isfile(ready_flag) && process_running(proc) && time() - t0 < 60
+            sleep(0.05)
+        end
+        @test isfile(ready_flag)
+        wpid = parse(Int32, strip(read(wpid_file, String)))
+        run(`kill -STOP $wpid`)
+        sleep(0.1)
+        kill(proc, Base.SIGTERM)
+        @test timedwait(() -> process_exited(proc), 15.0; pollint=0.05) === :ok
+        @test timedwait(() -> ccall(:uv_kill, Cint, (Cint, Cint), wpid, Cint(0)) == Base.UV_ESRCH,
+                        5.0; pollint=0.05) === :ok
+    finally
+        process_running(proc) && kill(proc, Base.SIGKILL)
+        wpid > 0 && ccall(:uv_kill, Cint, (Cint, Cint), wpid, Base.SIGKILL)
+    end
+finally
+    rm(dir; recursive=true, force=true)
+end
+end

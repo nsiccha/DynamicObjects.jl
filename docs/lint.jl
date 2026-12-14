@@ -7,7 +7,8 @@ const QUALIFIED_PUBLIC_DOCS = [
         "await_deferred", "property_settled", "configure_queue!", "queue_settings",
         "job_queue", "JobQueue", "QueuedItem", "observe_queue!", "unobserve_queue!",
         "queued_items", "queue_position", "abandon_queued!", "QueuedCall", "enqueue!",
-        "QueueExecutor", "worker_status", "restart_worker!", "RemoteComputationError",
+        "QueueExecutor", "worker_status", "restart_worker!", "install_worker_launcher",
+        "RemoteComputationError",
         "carry_to_worker!", "on_requester_message!", "send_to_requester",
         "ComputeTraceEvent", "ComputeTraceInvalidation", "observe_waits!", "unobserve_waits!",
     )
