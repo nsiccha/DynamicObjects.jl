@@ -5606,24 +5606,36 @@ end
 Return a description for an instance of `T` constructed with the given args.
 `@dynamicstruct` emits an override for every type it defines that delegates
 to `_resolve_type_description(T, args, kwargs)` — this reads the user-attached
-docstring (if any) at runtime via `Base.Docs.meta`. Returns `nothing` when
-`T` has no user docstring; callers (e.g. `@include`-emitted
-`_property_description` overrides) should fall through to a per-property
-default in that case.
+docstring (if any) at runtime via `Base.Docs.meta(..., autoinit=false)`.
+Returns `nothing` when `T` has no user docstring; callers (e.g.
+`@include`-emitted `_property_description` overrides) should fall through to a
+per-property default in that case.
 """
 _type_description(::Type, args...; kwargs...) = nothing
 
+# Read-only lookup of a type's user-registered `Base.Docs.MultiDoc` (or
+# `nothing` when the module has no doc metadata or `T` has no non-empty
+# docstring). Passing `autoinit=false` avoids `Base.Docs.initmeta`, which calls
+# `Core.eval` into `binding.mod` — mutating undocumented modules at runtime and
+# failing incremental compilation ("Evaluation into the closed module …") when
+# reflecting a dependency's type during a downstream package's precompile.
+function _user_type_multidoc(@nospecialize(T::Type))
+    binding = Base.Docs.Binding(parentmodule(T), nameof(T))
+    docs_meta = Base.Docs.meta(binding.mod; autoinit=false)
+    docs_meta === nothing && return nothing
+    multidoc = get(docs_meta, binding, nothing)
+    (multidoc === nothing || isempty(multidoc.docs)) ? nothing : multidoc
+end
+
 # Runtime: read the user-registered docstring for `T` (if any) and strip it.
 # Returns `nothing` when no doc is set — the auto-generated property-list
-# fallback installed at line ~2556 lives in `Base.Docs.getdoc(::Type{T})`, NOT
-# in `Base.Docs.meta`, so this only fires when the user explicitly attached a
-# docstring via `"…"` syntax. Shared by `_resolve_type_description` (which
+# fallback installed in `src/struct_macro.jl` lives in `Base.Docs.getdoc(::Type{T})`,
+# NOT in `Base.Docs.meta`, so this only fires when the user explicitly attached
+# a docstring via `"…"` syntax. Shared by `_resolve_type_description` (which
 # formats it with construction args) and the public `type_descriptor`.
 function _type_docstring(@nospecialize(T::Type))
-    binding  = Base.Docs.Binding(parentmodule(T), nameof(T))
-    docs_meta = Base.Docs.meta(binding.mod)
-    multidoc = get(docs_meta, binding, nothing)
-    (multidoc === nothing || isempty(multidoc.docs)) && return nothing
+    multidoc = _user_type_multidoc(T)
+    multidoc === nothing && return nothing
     raw = first(values(multidoc.docs))
     # Docs may contain arbitrary objects. Narrow the result before strip so
     # adding methods for unrelated string types cannot invalidate reflection.

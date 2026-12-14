@@ -14,6 +14,17 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.66
+
+- `type_descriptor`, `declaration_graph`, `_type_description`, and the
+  `@dynamicstruct`-generated `Base.Docs.getdoc` fallback now read module
+  docstring metadata with `Base.Docs.meta(mod; autoinit=false)` instead of
+  auto-initializing undocumented modules. Reflecting or querying docs for a
+  `@dynamicstruct` defined in a separately precompiled dependency module that
+  has no docstrings no longer mutates that module or fails downstream package
+  precompilation (`Evaluation into the closed module … breaks incremental
+  compilation`).
+
 ## 0.5.65
 
 - `DynamicObjects.install_worker_launcher(path)` writes the `with-queue-worker`
