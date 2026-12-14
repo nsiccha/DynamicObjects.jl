@@ -1077,11 +1077,8 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     push!(result.args, Expr(:block,
         struct_expr,
         _outer_ctor...,
-        :($Base.Docs.getdoc(::Type{$type_dispatch}) = begin
-            __b = $Base.Docs.Binding(parentmodule($type), nameof($type))
-            __m = get($Base.Docs.meta(__b.mod), __b, nothing)
-            (__m === nothing || isempty(__m.docs)) ? $docstring : nothing
-        end),
+        :($Base.Docs.getdoc(::Type{$type_dispatch}) =
+            $DynamicObjects._user_type_multidoc($type) === nothing ? $docstring : nothing),
         (is_child ? :($type) : :(Base.@__doc__ $type)),
         quote
             $Base.hasproperty(__self__::$type, name::Symbol) = name in $(Tuple(prop_names))
