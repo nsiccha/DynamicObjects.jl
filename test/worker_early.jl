@@ -1,5 +1,106 @@
 using TestItemRunner
 
+@testitem "early worker: _parse_env_offer! leaves worker-mode handoff env intact" tags=[:core, :workers] begin
+using DynamicObjects
+const DO = DynamicObjects
+
+worker_env = (
+    "DO_EARLY_WORKER_MODE" => "worker",
+    "DO_EARLY_WORKER_DIR" => "/tmp/do-early-worker-test",
+    "DO_EARLY_WORKER_PROTOCOL" => "1",
+    "DO_EARLY_WORKER_TIMEOUT" => "60",
+    "DO_EARLY_WORKER_DO_UUID" => string(DO._DYNAMICOBJECTS_PKGID.uuid),
+    "DO_EARLY_WORKER_DO_NAME" => DO._DYNAMICOBJECTS_PKGID.name,
+)
+withenv(worker_env...) do
+    @test DO._parse_env_offer!() === nothing
+    for (k, v) in worker_env
+        @test get(ENV, k, nothing) == v
+    end
+end
+
+# Positive control: app-side handoff (without DO_EARLY_WORKER_MODE=worker) captures the
+# offer and removes all DO_EARLY_WORKER_* variables from ENV.
+app_env = (
+    "DO_EARLY_WORKER_MODE" => nothing,
+    "DO_EARLY_WORKER_DIR" => "/tmp/do-early-app-test",
+    "DO_EARLY_WORKER_PID" => "424242",
+    "DO_EARLY_WORKER_PROTOCOL" => "1",
+    "DO_EARLY_WORKER_STDOUT_FD" => "-1",
+    "DO_EARLY_WORKER_STDERR_FD" => "-1",
+)
+withenv(app_env...) do
+    offer = DO._parse_env_offer!()
+    @test offer isa DO._EarlyWorkerOffer
+    @test offer.dir == "/tmp/do-early-app-test"
+    @test offer.pid == Int32(424242)
+    @test offer.protocol == 1
+    @test !any(k -> startswith(k, "DO_EARLY_WORKER_"), keys(ENV))
+end
+end
+
+@testitem "early worker: takeover succeeds when DynamicObjects initializes before worker_startup.jl" tags=[:core, :workers] begin
+if !Sys.isunix()
+    @test_skip "early worker launcher is Unix-only"
+else
+    using DynamicObjects
+    const DO = DynamicObjects
+
+    dir = mktempdir()
+    fixtures = joinpath(@__DIR__, "fixtures", "workers")
+    julia_exe = first(Base.julia_cmd().exec)
+    sysimage = unsafe_string(Base.JLOptions().image_file)
+    project = Base.active_project()
+    load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
+
+    try
+        launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+        # Loading DynamicObjects via -L runs DynamicObjects.__init__() before
+        # worker_startup.jl executes, matching a system image holding DynamicObjects.
+        preload_do = joinpath(dir, "preload_do.jl")
+        write(preload_do, "using DynamicObjects\n")
+
+        app_script = joinpath(dir, "app_preinit.jl")
+        write(app_script, """
+        using DynamicObjects, WorkerToy
+        const DO = DynamicObjects
+
+        early_pid = DO._EARLY_WORKER_OFFER[] === nothing ? Int32(0) : DO._EARLY_WORKER_OFFER[].pid
+        @assert early_pid > 0 "expected early worker offer captured at __init__"
+        @assert !any(k -> startswith(k, "DO_EARLY_WORKER_"), keys(ENV)) "handoff env should be cleared at __init__"
+
+        DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
+                            worker_exeflags=["--threads=1,1", "--sysimage=" * $(repr(sysimage)), "-L", $(repr(preload_do))])
+        t = Toy(3, mktempdir())
+        res = t.square(4)
+        @assert res.value == 48
+        @assert res.pid == early_pid "expected adopted early worker (\$early_pid), got \$(res.pid)"
+        @assert DO.worker_status().pid == early_pid
+        DO.configure_queue!(; workers=0)
+        println("PREINIT_TAKEOVER_OK ", early_pid)
+        """)
+
+        out_buf, err_buf = IOBuffer(), IOBuffer()
+        cmd = addenv(
+            `$launcher --preload=WorkerToy --worker --threads=1,1 --sysimage=$sysimage -L $preload_do -- $julia_exe --startup-file=no --sysimage=$sysimage --project=$project -L $preload_do $app_script`,
+            "JULIA_LOAD_PATH" => load_path,
+        )
+        proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
+        out_str = String(take!(out_buf))
+        err_str = String(take!(err_buf))
+        if !success(proc)
+            println(stderr, "app_preinit failed:\nSTDOUT:\n", out_str, "\nSTDERR:\n", err_str)
+        end
+        @test success(proc)
+        @test occursin("PREINIT_TAKEOVER_OK ", out_str)
+        @test !occursin("early queue worker", err_str)
+        @test !occursin("ArgumentError", err_str)
+    finally
+        rm(dir; recursive=true, force=true)
+    end
+end
+end
+
 @testitem "early worker: install_worker_launcher writes executable script and respects force" tags=[:core, :workers] begin
 using DynamicObjects
 const DO = DynamicObjects

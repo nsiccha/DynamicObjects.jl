@@ -14,6 +14,16 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.67
+
+- Early queue workers launched through `with-queue-worker` now start cleanly
+  when `DynamicObjects` is baked into the worker's Julia system image.
+  `DynamicObjects.__init__()` previously parsed and stripped all
+  `DO_EARLY_WORKER_*` environment variables before `worker_startup.jl` ran,
+  causing `run()` to fall through to `pop!(ARGS)` and exit with
+  `ArgumentError: array must be non-empty`. `_parse_env_offer!()` now leaves
+  those variables intact whenever `DO_EARLY_WORKER_MODE == "worker"`.
+
 ## 0.5.66
 
 - `type_descriptor`, `declaration_graph`, `_type_description`, and the
