@@ -87,6 +87,9 @@ function _drain_raw_fd(fd::Cint)
 end
 
 function _parse_env_offer!()
+    # When DynamicObjects is baked into the worker's system image, __init__ runs
+    # before worker_startup.jl; leave DO_EARLY_WORKER_* intact for run_early().
+    get(ENV, "DO_EARLY_WORKER_MODE", "") == "worker" && return nothing
     haskey(ENV, "DO_EARLY_WORKER_DIR") || return nothing
     dir = get(ENV, "DO_EARLY_WORKER_DIR", "")
     pid = something(tryparse(Int32, get(ENV, "DO_EARLY_WORKER_PID", "")), Int32(0))
