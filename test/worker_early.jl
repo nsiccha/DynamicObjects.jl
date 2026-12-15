@@ -353,7 +353,7 @@ end
 end
 
 @testitem "early worker: mismatch classifier checks every configured dimension" tags=[:core, :workers] begin
-using DynamicObjects
+using DynamicObjects, Serialization
 const DO = DynamicObjects
 
 q = DO.JobQueue()
@@ -446,6 +446,22 @@ r = baseline_ready(); r["preload_unresolved"] = ["NoSuchPkg"]
 r = baseline_ready(); r["env"]["MY_APP_TOKEN"] = "top-secret-xyz"
 diffs = DO._early_worker_mismatches(q, conn, [pkg_a], r)
 @test any(s -> occursin("MY_APP_TOKEN", s) && !occursin("top-secret-xyz", s), diffs)
+
+# The ready file this version's early worker writes reads back field for field, with and
+# without an active project; one an earlier version's early worker serialized still reads.
+ready_dir = mktempdir()
+ready_path = joinpath(ready_dir, "ready")
+for project in (Base.active_project(), nothing)
+    d = baseline_ready(); d["project"] = project; d["env"]["WITH=EQUALS"] = "a=b"
+    written = DO._EarlyReady(d)
+    DO._publish_early_ready(ready_dir, DO._write_early_ready(ready_dir, written))
+    back = DO._read_early_ready(ready_path)
+    @test all(f -> isequal(getfield(back, f), getfield(written, f)), fieldnames(DO._EarlyReady))
+end
+open(io -> serialize(io, baseline_ready()), ready_path, "w")
+@test isempty(DO._early_worker_mismatches(q, conn, [pkg_a], DO._read_early_ready(ready_path)))
+write(ready_path, DO._EARLY_READY_HEADER * "protocol\0" * "1\0port")
+@test_throws ArgumentError DO._read_early_ready(ready_path)
 end
 
 @testitem "early worker: token auth rejects rogue local clients, unconnected workers self-exit, and SIGTERM kills a stopped worker" tags=[:core, :workers] begin
@@ -466,7 +482,7 @@ try
     # 1. Rogue client sending wrong token is rejected, then real app connects and runs
     rogue_app = joinpath(dir, "rogue_app.jl")
     write(rogue_app, """
-    using DynamicObjects, WorkerToy, Serialization
+    using DynamicObjects, WorkerToy
     const DO = DynamicObjects
     const Sockets = DO.Malt.Sockets
 
@@ -478,8 +494,7 @@ try
         time() - t0 < 60 || error("early worker did not announce ready")
         sleep(0.01)
     end
-    ready = open(deserialize, ready_path)
-    port = UInt16(ready["port"])
+    port = DO._read_early_ready(ready_path).port
 
     # Connect with a wrong token and verify the worker rejects and closes it
     rogue = Sockets.connect(Sockets.localhost, port)

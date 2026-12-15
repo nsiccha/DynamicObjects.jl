@@ -761,6 +761,16 @@ function _init_preloaded_worker!(packages)
     nothing
 end
 
+# A worker launched by `_open_queue_worker` with explicit preloads: `worker_startup.jl` has
+# announced the port of `server` and loaded DynamicObjects; `packages` holds a `uuid, name`
+# pair per package.
+function _serve_preloaded_worker(server, packages::Vector{String})
+    ids = Base.PkgId[Base.PkgId(Base.UUID(packages[i]), packages[i+1])
+                     for i in 1:2:length(packages)-1]
+    _init_preloaded_worker!(ids)
+    _malt_serve(server)
+end
+
 function _worker_boot_info()
     boot = _WORKER_BOOT[]::_WorkerBoot
     # A module can already be registered while its initializer is still running.
@@ -1252,20 +1262,38 @@ function _exit_without_waiting!(w::Malt.Worker, exiting=_WORKERS_EXITING; protec
     w
 end
 
-function _kill_at_exit!(proc, pid, exiting)
+# The exit hook and the task that removes it are named callables rather than closures, so the
+# precompile workload can compile them by signature for both process handles: neither can run
+# in a workload, which starts no process.
+struct _KillAtExit{P} <: Function
+    proc::P
+    pid::Cint
+    exiting::Threads.Atomic{Bool}
+end
+function (hook::_KillAtExit)()
     # `uv_kill` is a plain `kill` (`TerminateProcess` on Windows) and takes no lock. A child
     # libuv has not reaped keeps its pid, so `process_running` guards against a reused one.
-    hook = function ()
-        exiting[] = true
-        Base.process_running(proc) && ccall(:uv_kill, Cint, (Cint, Cint), pid, Base.SIGKILL)
-        nothing
-    end
+    hook.exiting[] = true
+    Base.process_running(hook.proc) && ccall(:uv_kill, Cint, (Cint, Cint), hook.pid, Base.SIGKILL)
+    nothing
+end
+
+struct _ForgetKillAtExit{P} <: Function
+    hook::_KillAtExit{P}
+end
+function (forget::_ForgetKillAtExit)()
+    hook = forget.hook
+    wait(hook.proc)
+    Base.@lock Base._atexit_hooks_lock filter!(f -> f !== hook, Base.atexit_hooks)
+    nothing
+end
+
+function _kill_at_exit!(proc, pid, exiting)
+    hook = _KillAtExit(proc, Cint(pid), exiting)
     atexit(hook)
     # An eager queue may replace processes throughout the lifetime of the application.
-    errormonitor(@async begin
-        wait(proc)
-        Base.@lock Base._atexit_hooks_lock filter!(f -> f !== hook, Base.atexit_hooks)
-    end)
+    # `Task` is what `@async` builds, without wrapping the callable in a closure.
+    errormonitor(schedule(Task(_ForgetKillAtExit(hook))))
     nothing
 end
 

@@ -10,6 +10,11 @@
 # and environment; on an exact match it authenticates over loopback and attaches through
 # `Malt.Worker(port, proc; socket, stdout, stderr)`, otherwise it stops the early worker, logs
 # every difference and spawns a normal worker.
+#
+# Both sides of the handoff are package code: the early worker's `worker_startup.jl` loads
+# DynamicObjects and calls `_run_early_worker`. The precompile workload runs both sides in one
+# process over a loopback socket, so neither the application nor the early worker compiles
+# them at startup.
 
 const _EARLY_WORKER_PROTOCOL = 1
 
@@ -126,13 +131,20 @@ function _cleanup_unclaimed_offer!(offer::_EarlyWorkerOffer)
     nothing
 end
 
+# An exit hook is a named callable rather than a closure so the precompile workload can
+# compile it by signature: it runs only at exit, which no workload can run.
+struct _CleanupOfferAtExit <: Function
+    offer::_EarlyWorkerOffer
+end
+(hook::_CleanupOfferAtExit)() = _cleanup_unclaimed_offer!(hook.offer)
+
 function _capture_early_worker_offer!()
     offer = lock(_EARLY_WORKER_LOCK) do
         parsed = _parse_env_offer!()
         _EARLY_WORKER_OFFER[] = parsed
         parsed
     end
-    offer === nothing || atexit(() -> _cleanup_unclaimed_offer!(offer))
+    offer === nothing || atexit(_CleanupOfferAtExit(offer))
     nothing
 end
 
@@ -411,16 +423,68 @@ const _EARLY_ENV_IGNORED = Set([
     "JULIA_LOAD_PATH", "JULIA_DEPOT_PATH", "JULIA_NUM_THREADS", "OPENBLAS_NUM_THREADS",
 ])
 
-function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId}, ready::Dict{String,Any})
+# What the early worker announced in its `ready` file, in concrete types, so the checks below
+# compile with DynamicObjects instead of dispatching at run time on each value they read.
+struct _EarlyReady
+    protocol::Int
+    pid::Int32  # 0 when the worker did not report one
+    port::UInt16
+    julia_exe::String
+    sysimage::String
+    project::Union{Nothing,String}
+    load_path::Vector{String}
+    depot_path::Vector{String}
+    threads_default::Int
+    threads_interactive::Int
+    heap_size_hint::Int
+    julia_flags::Vector{String}
+    worker_flags::Vector{String}
+    preload::Vector{Tuple{String,String}}
+    preload_unresolved::Vector{String}
+    env::Dict{String,String}
+end
+
+function _ready_value(ready::Dict{String,Any}, key::String, ::Type{T}, default) where {T}
+    value = get(ready, key, default)
+    value isa T ? value : convert(T, value)::T
+end
+
+# An early worker started by a launcher from before 0.5.68 announces a serialized `Dict{String,Any}`.
+function _EarlyReady(ready::Dict{String,Any})
+    haskey(ready, "port") || throw(ArgumentError("the early worker announced no port"))
+    _EarlyReady(
+        _ready_value(ready, "protocol", Int, 0),
+        _ready_value(ready, "pid", Int32, 0),
+        _ready_value(ready, "port", UInt16, 0),
+        _ready_value(ready, "julia_exe", String, ""),
+        _ready_value(ready, "sysimage", String, ""),
+        _ready_value(ready, "project", Union{Nothing,String}, nothing),
+        _ready_value(ready, "load_path", Vector{String}, String[]),
+        _ready_value(ready, "depot_path", Vector{String}, String[]),
+        _ready_value(ready, "threads_default", Int, 0),
+        _ready_value(ready, "threads_interactive", Int, 0),
+        _ready_value(ready, "heap_size_hint", Int, 0),
+        _ready_value(ready, "julia_flags", Vector{String}, String[]),
+        _ready_value(ready, "worker_flags", Vector{String}, String[]),
+        _ready_value(ready, "preload", Vector{Tuple{String,String}}, Tuple{String,String}[]),
+        _ready_value(ready, "preload_unresolved", Vector{String}, String[]),
+        _ready_value(ready, "env", Dict{String,String}, Dict{String,String}()),
+    )
+end
+
+_early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId}, ready::Dict{String,Any}) =
+    _early_worker_mismatches(q, conn, expected_preload, _EarlyReady(ready))
+
+function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId}, ready::_EarlyReady)
     diffs = String[]
 
     # 1. Protocol version
-    proto = get(ready, "protocol", 0)
+    proto = ready.protocol
     proto == _EARLY_WORKER_PROTOCOL ||
         push!(diffs, "protocol version (early worker has $(proto); expected $(_EARLY_WORKER_PROTOCOL))")
 
     # 2. Julia executable
-    w_exe = String(get(ready, "julia_exe", ""))
+    w_exe = ready.julia_exe
     a_exe = Base.julia_cmd().exec[1]
     _norm_existing_path(w_exe) == _norm_existing_path(a_exe) ||
         push!(diffs, "Julia executable (early worker runs $(w_exe); app runs $(a_exe))")
@@ -429,13 +493,13 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     custom_flags = custom === nothing ? String[] : custom
     parsed_custom = _parse_worker_flags(custom_flags)
     parsed_app = _parse_worker_flags(Base.julia_cmd().exec[2:end])
-    parsed_w_cmd = _parse_worker_flags(String[String(x) for x in get(ready, "julia_flags", String[])])
-    parsed_w_custom = _parse_worker_flags(String[String(x) for x in get(ready, "worker_flags", String[])])
+    parsed_w_cmd = _parse_worker_flags(ready.julia_flags)
+    parsed_w_custom = _parse_worker_flags(ready.worker_flags)
 
     # 3. Sysimage
     expected_sys = parsed_custom.sysimage === nothing ?
         unsafe_string(Base.JLOptions().image_file) : parsed_custom.sysimage
-    w_sys = String(get(ready, "sysimage", ""))
+    w_sys = ready.sysimage
     _norm_existing_path(w_sys) == _norm_existing_path(expected_sys) ||
         push!(diffs, "sysimage (early worker uses $(w_sys); queue asked for $(expected_sys))")
 
@@ -447,7 +511,7 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     else
         parsed_custom.project
     end
-    w_proj = get(ready, "project", nothing)
+    w_proj = ready.project
     _norm_project_path(w_proj) == _norm_project_path(expected_proj) ||
         push!(diffs, "project (early worker uses $(repr(w_proj)); queue asked for $(repr(expected_proj)))")
 
@@ -461,7 +525,7 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
         # Single worker with explicit worker_exeflags omitting --threads inherits JULIA_NUM_THREADS or (1, 0).
         haskey(ENV, "JULIA_NUM_THREADS") ? _parse_threads_spec(ENV["JULIA_NUM_THREADS"]) : (1, 0)
     end
-    w_threads = (Int(get(ready, "threads_default", 0)), Int(get(ready, "threads_interactive", 0)))
+    w_threads = (ready.threads_default, ready.threads_interactive)
     if expected_threads === nothing || w_threads != expected_threads
         push!(diffs, "threads (early worker has $(w_threads[1]),$(w_threads[2]); queue asked for " *
             "$(expected_threads === nothing ? repr(parsed_custom.threads) : "$(expected_threads[1]),$(expected_threads[2])"))")
@@ -476,7 +540,7 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     else
         0
     end
-    w_hint = Int(get(ready, "heap_size_hint", 0))
+    w_hint = ready.heap_size_hint
     if expected_hint === nothing || w_hint != expected_hint
         push!(diffs, "heap-size-hint (early worker has $(w_hint) bytes; queue asked for " *
             "$(expected_hint === nothing ? repr(parsed_custom.heap_hint) : "$(expected_hint) bytes"))")
@@ -497,18 +561,18 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     end
 
     # 9. LOAD_PATH and DEPOT_PATH
-    w_load = String[String(x) for x in get(ready, "load_path", String[])]
+    w_load = ready.load_path
     w_load == LOAD_PATH ||
         push!(diffs, "LOAD_PATH (early worker has $(repr(w_load)); app has $(repr(LOAD_PATH)))")
-    w_depot = String[String(x) for x in get(ready, "depot_path", String[])]
+    w_depot = ready.depot_path
     w_depot == DEPOT_PATH ||
         push!(diffs, "DEPOT_PATH (early worker has $(repr(w_depot)); app has $(repr(DEPOT_PATH)))")
 
     # 10. Preloaded packages
-    unresolved = String[String(x) for x in get(ready, "preload_unresolved", String[])]
+    unresolved = ready.preload_unresolved
     isempty(unresolved) ||
         push!(diffs, "unresolved preload packages ($(join(unresolved, ", ")))")
-    w_preload = Set{Base.PkgId}(Base.PkgId(Base.UUID(u), name) for (u, name) in get(ready, "preload", Tuple{String,String}[]))
+    w_preload = Set{Base.PkgId}(Base.PkgId(Base.UUID(u), name) for (u, name) in ready.preload)
     a_preload = Set{Base.PkgId}(expected_preload)
     if w_preload != a_preload
         missing_pkgs = sort!([id.name for id in setdiff(a_preload, w_preload)])
@@ -520,7 +584,7 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     end
 
     # 11. Environment (report variable names only, never values)
-    w_env = get(ready, "env", Dict{String,String}())
+    w_env = ready.env
     expected_openblas = haskey(ENV, "OPENBLAS_NUM_THREADS") ? ENV["OPENBLAS_NUM_THREADS"] : "1"
     if get(w_env, "OPENBLAS_NUM_THREADS", nothing) != expected_openblas
         push!(diffs, "OPENBLAS_NUM_THREADS (early worker has $(repr(get(w_env, "OPENBLAS_NUM_THREADS", nothing))); expected $(repr(expected_openblas)))")
@@ -623,51 +687,40 @@ function _adopt_early_worker(q, conn, submitted)
     end
 
     ready = try
-        open(Serialization.deserialize, ready_path)::Dict{String,Any}
+        _read_early_ready(ready_path)
     catch err
         _reject_early_worker!(offer, conn, proc,
             ["unreadable early-worker handshake metadata ($(sprint(showerror, err)))"])
         return nothing
     end
 
-    real_pid = Int32(get(ready, "pid", offer.pid))
-    if real_pid != offer.pid
-        proc = Malt.ExternalProcess(real_pid)
-        lock(conn.lock) do
-            Base.process_running(proc) && _kill_at_exit!(proc, real_pid, _WORKERS_EXITING)
-            conn.connecting = proc
-        end
-    end
+    # The launcher's pid can belong to a wrapper; the worker reports its own. A second name for
+    # the process (not a reassignment of `proc`, which the closures above capture) keeps the
+    # rest of this function free of a boxed, untyped variable.
+    real_pid = ready.pid > 0 ? ready.pid : offer.pid
+    worker_proc = real_pid == offer.pid ? proc : _track_reported_worker!(conn, real_pid)
 
     expected_preload = lock(() -> copy(q.worker_preload), q.lock)
     mismatches = _early_worker_mismatches(q, conn, expected_preload, ready)
     if !isempty(mismatches)
-        _reject_early_worker!(offer, conn, proc, mismatches)
+        _reject_early_worker!(offer, conn, worker_proc, mismatches)
         return nothing
     end
 
-    port = UInt16(ready["port"])
+    port = ready.port
     token = try
-        strip(read(joinpath(offer.dir, "token"), String))
+        _read_early_token(offer.dir)
     catch err
-        _reject_early_worker!(offer, conn, proc,
+        _reject_early_worker!(offer, conn, worker_proc,
             ["missing early-worker handshake token ($(sprint(showerror, err)))"])
         return nothing
     end
-    payload = string(token, '\n')
     sock = try
-        s = Malt.Sockets.connect(Malt.Sockets.localhost, port)
-        write(s, payload)
-        flush(s)
-        ack = readline(s)
-        ack == "OK" || error("unexpected handshake response $(repr(ack))")
-        Malt.Sockets.nagle(s, false)
-        Malt.Sockets.quickack(s, true)
-        s
+        _early_worker_handshake(port, token)
     catch err
         err_text = _drain_raw_fd(offer.stderr_fd)
         offer.stderr_fd = Cint(-1)
-        _discard_early_worker!(offer, conn, proc)
+        _discard_early_worker!(offer, conn, worker_proc)
         @warn("DynamicObjects: ignoring early queue worker (pid $(real_pid)) and starting a new worker because connection handshake failed ($(sprint(showerror, err)))",
               stderr=err_text)
         return nothing
@@ -678,16 +731,395 @@ function _adopt_early_worker(q, conn, submitted)
     err_io = _open_inherited_pipe(offer.stderr_fd); offer.stderr_fd = Cint(-1)
 
     try
-        return Malt.Worker(port, proc; socket=sock, pid=real_pid,
+        return Malt.Worker(port, worker_proc; socket=sock, pid=real_pid,
                            stdout=out_io, stderr=err_io,
                            monitor_stdout=false, monitor_stderr=false)
     catch err
         try; close(sock); catch; end
         out_io === nothing || try; close(out_io); catch; end
         err_io === nothing || try; close(err_io); catch; end
-        _discard_early_worker!(offer, conn, proc)
+        _discard_early_worker!(offer, conn, worker_proc)
         @warn("DynamicObjects: could not attach to early queue worker (pid $(real_pid)); starting a new worker",
               exception=(err, catch_backtrace()))
         return nothing
+    end
+end
+
+function _track_reported_worker!(conn, pid::Int32)
+    proc = Malt.ExternalProcess(pid)
+    lock(conn.lock) do
+        Base.process_running(proc) && _kill_at_exit!(proc, pid, _WORKERS_EXITING)
+        conn.connecting = proc
+    end
+    proc
+end
+
+# --- The handoff directory and the token handshake, as both sides use them --------------------
+
+_read_early_token(dir::String) = String(strip(read(joinpath(dir, "token"), String)))
+
+# The early worker writes its metadata to `ready.tmp`, then renames it to `ready` once it
+# accepts connections, so the application never reads a partial file.
+#
+# The file is a header and NUL-separated key/value pairs: no path, flag or environment
+# variable can contain NUL. A list repeats its key once per element, `preload:<uuid>` and
+# `env:<name>` carry their name in the key, and a worker without an active project omits
+# `project`. `Serialization` would rebuild the values by dispatching at run time on each one,
+# through Base methods that Julia's own image holds uncompiled, so every application would
+# compile them again; this format reads with code DynamicObjects compiles.
+const _EARLY_READY_HEADER = "DynamicObjects early worker ready\0"
+
+# Strings only: Julia's own image holds `print` compiled for them, not for `Char` or integers.
+_ready_pair(io::IO, key::String, value::String) = print(io, key, "\0", value, "\0")
+_ready_pair(io::IO, key::String, value::Integer) = _ready_pair(io, key, string(value))
+
+function _write_early_ready(dir::String, ready::_EarlyReady)
+    tmp = joinpath(dir, "ready.tmp")
+    open(tmp, "w") do io
+        print(io, _EARLY_READY_HEADER)
+        _ready_pair(io, "protocol", ready.protocol)
+        _ready_pair(io, "pid", ready.pid)
+        _ready_pair(io, "port", ready.port)
+        _ready_pair(io, "julia_exe", ready.julia_exe)
+        _ready_pair(io, "sysimage", ready.sysimage)
+        ready.project === nothing || _ready_pair(io, "project", ready.project)
+        foreach(x -> _ready_pair(io, "load_path", x), ready.load_path)
+        foreach(x -> _ready_pair(io, "depot_path", x), ready.depot_path)
+        _ready_pair(io, "threads_default", ready.threads_default)
+        _ready_pair(io, "threads_interactive", ready.threads_interactive)
+        _ready_pair(io, "heap_size_hint", ready.heap_size_hint)
+        foreach(x -> _ready_pair(io, "julia_flags", x), ready.julia_flags)
+        foreach(x -> _ready_pair(io, "worker_flags", x), ready.worker_flags)
+        foreach(((uuid, name),) -> _ready_pair(io, "preload:" * uuid, name), ready.preload)
+        foreach(x -> _ready_pair(io, "preload_unresolved", x), ready.preload_unresolved)
+        foreach(((name, value),) -> _ready_pair(io, "env:" * name, value), ready.env)
+    end
+    tmp
+end
+_publish_early_ready(dir::String, tmp::String) = mv(tmp, joinpath(dir, "ready"); force=true)
+
+function _read_early_ready(path::String)
+    text = read(path, String)
+    startswith(text, _EARLY_READY_HEADER) ||
+        return _EarlyReady(open(Serialization.deserialize, path)::Dict{String,Any})
+    fields = split(SubString(text, ncodeunits(_EARLY_READY_HEADER) + 1), '\0')
+    isodd(length(fields)) && isempty(last(fields)) ||
+        throw(ArgumentError("the early worker's ready file ends inside a field"))
+    protocol = 0
+    pid = Int32(0)
+    port::Union{Nothing,UInt16} = nothing
+    julia_exe = ""
+    sysimage = ""
+    project::Union{Nothing,String} = nothing
+    load_path = String[]
+    depot_path = String[]
+    threads_default = 0
+    threads_interactive = 0
+    heap_size_hint = 0
+    julia_flags = String[]
+    worker_flags = String[]
+    preload = Tuple{String,String}[]
+    preload_unresolved = String[]
+    env = Dict{String,String}()
+    for i in 1:2:length(fields)-1
+        key, value = fields[i], fields[i+1]
+        if key == "protocol"; protocol = parse(Int, value)
+        elseif key == "pid"; pid = parse(Int32, value)
+        elseif key == "port"; port = parse(UInt16, value)
+        elseif key == "julia_exe"; julia_exe = String(value)
+        elseif key == "sysimage"; sysimage = String(value)
+        elseif key == "project"; project = String(value)
+        elseif key == "load_path"; push!(load_path, value)
+        elseif key == "depot_path"; push!(depot_path, value)
+        elseif key == "threads_default"; threads_default = parse(Int, value)
+        elseif key == "threads_interactive"; threads_interactive = parse(Int, value)
+        elseif key == "heap_size_hint"; heap_size_hint = parse(Int, value)
+        elseif key == "julia_flags"; push!(julia_flags, value)
+        elseif key == "worker_flags"; push!(worker_flags, value)
+        elseif startswith(key, "preload:"); push!(preload, (String(chopprefix(key, "preload:")), String(value)))
+        elseif key == "preload_unresolved"; push!(preload_unresolved, value)
+        elseif startswith(key, "env:"); env[String(chopprefix(key, "env:"))] = String(value)
+        end
+    end
+    port === nothing && throw(ArgumentError("the early worker announced no port"))
+    _EarlyReady(protocol, pid, port, julia_exe, sysimage, project, load_path, depot_path,
+                threads_default, threads_interactive, heap_size_hint, julia_flags, worker_flags,
+                preload, preload_unresolved, env)
+end
+
+# The application's side: send the token and wait for the early worker's `OK`.
+function _early_worker_handshake(port::UInt16, token::String)
+    sock = Malt.Sockets.connect(Malt.Sockets.localhost, port)
+    try
+        write(sock, string(token, '\n'))
+        flush(sock)
+        ack = readline(sock)
+        ack == "OK" || error("unexpected handshake response $(repr(ack))")
+        Malt.Sockets.nagle(sock, false)
+        Malt.Sockets.quickack(sock, true)
+        sock
+    catch
+        try; close(sock); catch; end
+        rethrow()
+    end
+end
+
+# --- The early worker's side ------------------------------------------------------------------
+#
+# `worker_startup.jl` loads DynamicObjects and calls `_run_early_worker`. It binds loopback
+# TCP, advertises readiness and its actual runtime metadata in the private handoff directory,
+# authenticates the launching application by its one-time token, preloads the requested
+# packages and hands the authenticated socket to Malt's `serve(io)`.
+
+# Malt's worker program, which `include` puts into `Main` at startup, defines `serve`. It is
+# newer than the caller's world, so both the lookup and the call are made in the latest one.
+_malt_serve(x) = Base.invokelatest(Base.invokelatest(getglobal, Main, :serve), x)
+
+function _read_nul_list(path::String)
+    isfile(path) || return String[]
+    raw = read(path)
+    isempty(raw) && return String[]
+    out = String[]
+    start = 1
+    for i in eachindex(raw)
+        if raw[i] == 0x00
+            push!(out, String(raw[start:i-1]))
+            start = i + 1
+        end
+    end
+    start <= length(raw) && push!(out, String(raw[start:end]))
+    out
+end
+
+function _consttime_equal(a::AbstractVector{UInt8}, b::AbstractVector{UInt8})
+    length(a) == length(b) || return false
+    diff = UInt8(0)
+    @inbounds for i in eachindex(a, b)
+        diff |= a[i] ⊻ b[i]
+    end
+    diff == 0x00
+end
+
+function _authenticate_client(io, token::String, read_timeout::Float64,
+                              connected::Threads.Atomic{Bool})
+    expected = codeunits(token)
+    max_bytes = length(expected) + 2
+    buf = UInt8[]
+    sizehint!(buf, max_bytes)
+    timer = Timer(read_timeout) do _
+        try; close(io); catch; end
+    end
+    try
+        while length(buf) < max_bytes
+            eof(io) && return false
+            b = read(io, UInt8)
+            b == UInt8('\n') && break
+            b == UInt8('\r') && continue
+            push!(buf, b)
+        end
+        _consttime_equal(buf, expected) || return false
+        Threads.atomic_cas!(connected, false, true) == false || return false
+        write(io, "OK\n")
+        flush(io)
+        return true
+    catch
+        return false
+    finally
+        close(timer)
+    end
+end
+
+function _parent_exited(parent_pid::Cint)
+    Sys.isunix() || return false
+    parent_pid > 1 || return false
+    ccall(:getppid, Cint, ()) != parent_pid && return true
+    ccall(:uv_kill, Cint, (Cint, Cint), parent_pid, Cint(0)) == Base.UV_ESRCH
+end
+
+function _resolve_preload_specs(specs::Vector{String})
+    ids = Base.PkgId[]
+    unresolved = String[]
+    for spec in specs
+        isempty(spec) && continue
+        if occursin(':', spec)
+            u, name = split(spec, ':'; limit=2)
+            id = try
+                Base.PkgId(Base.UUID(String(u)), String(name))
+            catch
+                nothing
+            end
+            if id === nothing
+                push!(unresolved, spec)
+            else
+                id in ids || push!(ids, id)
+            end
+        else
+            id = Base.identify_package(spec)
+            if id === nothing || id.uuid === nothing
+                push!(unresolved, spec)
+            else
+                id in ids || push!(ids, id)
+            end
+        end
+    end
+    ids, unresolved
+end
+
+# `Task(f)` runs `f` itself. `@async f()` and `Threads.@spawn :interactive f()` would each wrap
+# it in a closure of their own, and the precompile workload, which runs without interactive
+# threads, would compile only the first. This does what `Threads.@spawn :interactive` does.
+function _spawn_early_task(f)
+    task = Task(f)
+    if Threads.nthreads(:interactive) > 0
+        task.sticky = false
+        Threads._spawn_set_thrpool(task, :interactive)
+    end
+    schedule(task)
+end
+
+# What the launcher handed the early worker, read once and removed from `ENV`.
+struct _EarlyWorkerInputs
+    dir::String
+    protocol::Int
+    timeout_s::Float64
+    parent_pid::Cint
+    token::String
+    worker_flags::Vector{String}
+    preload_specs::Vector{String}
+    env::Dict{String,String}
+    load_path::Vector{String}
+    depot_path::Vector{String}
+end
+
+function _early_worker_inputs()
+    dir = ENV["DO_EARLY_WORKER_DIR"]
+    protocol = parse(Int, ENV["DO_EARLY_WORKER_PROTOCOL"])
+    timeout_s = parse(Float64, get(ENV, "DO_EARLY_WORKER_TIMEOUT", "60"))
+    parent_pid = Sys.isunix() ? ccall(:getppid, Cint, ()) : Cint(0)
+    token = _read_early_token(dir)
+    worker_flags = _read_nul_list(joinpath(dir, "worker_flags"))
+    preload_specs = _read_nul_list(joinpath(dir, "preload"))
+    for k in collect(keys(ENV))
+        startswith(k, "DO_EARLY_WORKER_") && delete!(ENV, k)
+    end
+    env = Dict{String,String}(String(k) => String(v) for (k, v) in ENV)
+    _EarlyWorkerInputs(dir, protocol, timeout_s, parent_pid, token, worker_flags, preload_specs,
+                       env, String[String(x) for x in LOAD_PATH], String[String(x) for x in DEPOT_PATH])
+end
+
+function _early_worker_listen()
+    port, server = Malt.Sockets.listenany(Malt.Sockets.localhost, 0)
+    Malt.Sockets.nagle(server, false)
+    Malt.Sockets.quickack(server, true)
+    UInt16(port), server
+end
+
+function _early_ready_data(inputs::_EarlyWorkerInputs, port::UInt16,
+                           preload_ids::Vector{Base.PkgId}, unresolved::Vector{String})
+    _EarlyReady(inputs.protocol, Int32(getpid()), port, Base.julia_cmd().exec[1],
+                unsafe_string(Base.JLOptions().image_file), Base.active_project(),
+                inputs.load_path, inputs.depot_path,
+                Threads.nthreads(:default), Threads.nthreads(:interactive),
+                Int(Base.JLOptions().heap_size_hint),
+                String[c for c in Base.julia_cmd().exec[2:end]], inputs.worker_flags,
+                Tuple{String,String}[(string(id.uuid), id.name) for id in preload_ids],
+                unresolved, inputs.env)
+end
+
+# Exit promptly if the launching application dies or never connects.
+function _early_worker_watchdog(connected::Threads.Atomic{Bool}, deadline::Float64,
+                                parent_pid::Cint, server, auth_ch::Channel{Any})
+    Timer(0.25; interval=0.25) do t
+        if connected[]
+            close(t)
+        elseif time() >= deadline || _parent_exited(parent_pid)
+            close(t)
+            try; close(server); catch; end
+            try; close(auth_ch); catch; end
+            exit(0)
+        end
+    end
+end
+
+# Accept connections until one client sends the token or the deadline passes, and put its
+# socket into `auth_ch`; close `auth_ch` if none did. At most 32 checks run at once.
+function _accept_early_client(server, token::String, connected::Threads.Atomic{Bool},
+                              deadline::Float64, auth_ch::Channel{Any}, active::Threads.Atomic{Int})
+    _spawn_early_task() do
+        try
+            while !connected[] && time() < deadline && isopen(server)
+                io = try
+                    Malt.Sockets.accept(server)
+                catch
+                    break
+                end
+                if connected[] || active[] >= 32
+                    try; close(io); catch; end
+                    continue
+                end
+                Threads.atomic_add!(active, 1)
+                _spawn_early_task() do
+                    adopted = false
+                    try
+                        rem = max(1.0, deadline - time())
+                        if _authenticate_client(io, token, rem, connected)
+                            adopted = true
+                            try; close(server); catch; end
+                            put!(auth_ch, io)
+                        end
+                    catch
+                        # ignore rogue or disconnected clients
+                    finally
+                        Threads.atomic_sub!(active, 1)
+                        adopted || try; close(io); catch; end
+                    end
+                end
+            end
+        finally
+            connected[] || try; close(auth_ch); catch; end
+        end
+        nothing
+    end
+end
+
+function _run_early_worker()
+    empty!(ARGS)
+    inputs = _early_worker_inputs()
+    port, server = _early_worker_listen()
+    connected = Threads.Atomic{Bool}(false)
+    watchdog = nothing
+    try
+        preload_ids, preload_unresolved = _resolve_preload_specs(inputs.preload_specs)
+        ready = _early_ready_data(inputs, port, preload_ids, preload_unresolved)
+        _parent_exited(inputs.parent_pid) && exit(0)
+        tmp = _write_early_ready(inputs.dir, ready)
+
+        # Start the connection deadline once the worker is ready to accept connections so
+        # `--timeout` bounds waiting for the app rather than cold Julia/stdlib startup.
+        deadline = time() + inputs.timeout_s
+        auth_ch = Channel{Any}(1)
+        watchdog = _early_worker_watchdog(connected, deadline, inputs.parent_pid, server, auth_ch)
+        _accept_early_client(server, inputs.token, connected, deadline, auth_ch, Threads.Atomic{Int}(0))
+        _publish_early_ready(inputs.dir, tmp)
+
+        Base.include(Main, joinpath(String(Malt.src_path), "worker.jl"))
+        _init_preloaded_worker!(preload_ids)
+
+        io = try
+            take!(auth_ch)
+        catch
+            nothing
+        end
+        close(watchdog)
+        io === nothing && exit(0)
+        try
+            _malt_serve(io)
+        finally
+            try; close(io); catch; end
+        end
+        exit(0)
+    finally
+        watchdog === nothing || try; close(watchdog); catch; end
+        try; close(server); catch; end
     end
 end
