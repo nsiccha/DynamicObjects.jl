@@ -407,16 +407,23 @@ end
 
 # The publish guard of a running memoized computation: its latch. What the computation
 # publishes besides its value — a disk entry, an opaque requester's own value — checks the
-# guard first, so an invalidation that retracted the latch meanwhile is not undone. It lives
-# in the computing task's local storage, set by `_run_cache_compute!` and taken by the
-# computation's own `_computeproperty`, so nested computations never see it: a memoized one
-# sets its own, an uncached one (`fresh`) has none.
+# guard first, so an invalidation that retracted the latch meanwhile is not undone.
 struct _PublishGuard{C<:AbstractThreadsafeDict,K}
     cache::C
     key::K
     latch::_MemoLatch
 end
-const _PUBLISH_GUARD = :__dynamicobjects_publish_guard__
+
+# Only the executing task has this chain. Taking the guard hides it from nested
+# computations (in particular, `fresh`) without losing the latch that a reader could
+# wait on. Neither the latch nor the guard points back to the chain or the task.
+mutable struct _ActiveMemo
+    const latch::_MemoLatch
+    const name::Symbol
+    const parent::Union{Nothing,_ActiveMemo}
+    guard::Union{Nothing,_PublishGuard}
+end
+const _ACTIVE_MEMO = :__dynamicobjects_active_memo__
 
 # Whether the computation behind `guard` may still publish (`nothing`: no guard).
 _publishable(::Nothing) = true
@@ -425,23 +432,44 @@ _publishable(g::_PublishGuard) = lock(g.cache.lock) do
 end
 
 _with_publish_guard(compute, f, c, key, cnd) = compute()
-function _with_publish_guard(compute, ::_Settling, c, key, cnd)
-    storage = task_local_storage()
-    previous = get(storage, _PUBLISH_GUARD, nothing)
-    storage[_PUBLISH_GUARD] = _PublishGuard(c, key, cnd)
-    try
-        compute()
-    finally
-        previous === nothing ? delete!(storage, _PUBLISH_GUARD) : (storage[_PUBLISH_GUARD] = previous)
-    end
+function _with_publish_guard(compute, f::_Settling, c, key, cnd)
+    frame = _ActiveMemo(cnd, f.name, _active_computation(), _PublishGuard(c, key, cnd))
+    task_local_storage(compute, _ACTIVE_MEMO, frame)
 end
 
-# The guard of the computation starting on this task (`take`: none is left for what it
-# nests), without creating task-local storage where there is none.
-function _publish_guard(; take::Bool=false)
+function _active_computation()
     storage = current_task().storage
     storage === nothing && return nothing
-    take ? pop!(storage, _PUBLISH_GUARD, nothing) : get(storage, _PUBLISH_GUARD, nothing)
+    get(storage, _ACTIVE_MEMO, nothing)::Union{Nothing,_ActiveMemo}
+end
+
+function _publish_guard(; take::Bool=false)
+    frame = _active_computation()
+    frame === nothing && return nothing
+    guard = frame.guard
+    take && (frame.guard = nothing)
+    guard
+end
+
+# Only a blocking wait can close a cycle. The caller has checked the actual latch under
+# the cache lock, so another index, object or generation with the same name is harmless.
+function _self_wait_error(latch::_MemoLatch)
+    top = frame = _active_computation()
+    while frame !== nothing
+        frame.latch === latch && return _property_cycle_error(top, frame)
+        frame = frame.parent
+    end
+    nothing
+end
+
+@noinline function _property_cycle_error(frame, first)
+    path = Symbol[first.name]
+    while frame !== first
+        push!(path, frame.name)
+        frame = frame.parent
+    end
+    push!(path, first.name)
+    ErrorException("Cyclic property computation: " * join(reverse!(path), " → "))
 end
 
 # Run a `c.cache`-backed compute to completion under the `cnd` latch. Compute OUTSIDE the
@@ -463,8 +491,11 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
     local v, native_bytes
     _start_substatus!(s)
     try
-        v = _with_publish_guard(() -> f(s), f, c, key, cnd)
-        native_bytes = _publication_native_bytes(c, key, f, v)
+        v, native_bytes = _with_publish_guard(f, c, key, cnd) do
+            value = f(s)
+            # The native-size hook can itself read properties before publication.
+            value, _publication_native_bytes(c, key, f, value)
+        end
     catch e
         # Fail the node before waking waiters: a waiter that shows it under its own
         # node (`_linked`) keeps it there exactly when it reads as failed.
@@ -690,6 +721,13 @@ function _observed_fetch(p::Pending)
     end
 end
 
+# A Pending can outlive its original publication. Check the latch it will wait on now.
+function _wait_pending(cnd::_MemoLatch)
+    cycle = _self_wait_error(cnd)
+    cycle === nothing || throw(cycle)
+    wait(cnd)
+end
+
 function _fetch_pending(p::Pending)
     c = p.cache
     if p.slot !== nothing
@@ -700,7 +738,7 @@ function _fetch_pending(p::Pending)
                 haskey(c.errors, p.key) && throw(c.errors[p.key])
                 cnd = get(c.computing, p.key, nothing)
                 cnd === nothing && return false
-                wait(cnd::_MemoLatch)
+                _wait_pending(cnd)
                 true
             end
             again || break
@@ -720,7 +758,7 @@ function _fetch_pending(p::Pending)
             cnd = get(c.computing, p.key, nothing)
             cnd === nothing && return (:gone, nothing)
             _on_hit!(c, p.key)
-            wait(cnd::_MemoLatch)
+            _wait_pending(cnd)
             (:retry, nothing)
         end
         step[1] === :value && return step[2]

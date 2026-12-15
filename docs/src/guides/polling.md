@@ -223,5 +223,18 @@ Invalidation retracts a cached computation; it does not forcibly stop arbitrary
 Julia code already running. See [`ComputeAbandoned`](@ref) for work abandoned
 before execution.
 
+### Cyclic property reads
+
+If a property would wait for its own result on the same Julia task, the
+read fails immediately. For example, with `a = b` and `b = a`, reading `a`
+reports `Cyclic property computation: a → b → a`. Supplying `b=7` at
+construction breaks the cycle and makes `a` return `7`.
+
+The same check applies to `fetch` on a pending result. Polling without
+fetching is safe. Other tasks can still wait for the result and receive
+the same failure if the computation fails. A different index or a new
+computation after invalidation can use the same property name. Cycles
+that span multiple tasks are outside this check.
+
 [Cached signal analysis](../examples/signal.md) uses [`with_compute_trace`](@ref)
 to distinguish work from cache reuse without relying on elapsed times.
