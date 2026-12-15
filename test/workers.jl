@@ -24,6 +24,7 @@ FIXTURES in LOAD_PATH || push!(LOAD_PATH, FIXTURES)
 using DynamicObjects
 using WorkerToy
 export Toy, settled_count, reset_settled!, with_worker, waitfor, worker_pid, settles
+export with_watchdog, with_watched_worker
 
 settles(f, seconds=60.0) = timedwait(f, seconds; pollint=0.02) === :ok
 waitfor(path, seconds=120.0) = settles(() -> isfile(path), seconds)
@@ -35,6 +36,22 @@ function with_worker(f)
         f()
     finally
         DynamicObjects.configure_queue!(; workers=0)
+    end
+end
+
+# The next visible warning after Toy.shouts comes from the replacement
+# test. Cover that whole interval, including shutdown, with separate bounds.
+Base.include(@__MODULE__, joinpath(@__DIR__, "fixtures", "worker_watchdog.jl"))
+
+function with_watched_worker(f, name; kwargs...)
+    with_watchdog(name; kwargs...) do checkpoint
+        with_worker() do
+            try
+                f(checkpoint)
+            finally
+                checkpoint("queue teardown")
+            end
+        end
     end
 end
 end
@@ -662,32 +679,39 @@ end
 # Malt's own forwarding stopped reading once the worker was gone: of 200 lines written right
 # before a `SIGKILL`, 2 arrived. A crash report is written the same way.
 #
-# On Julia 1.10 aarch64 macOS (GitHub's macOS-latest), about one run in five never returned
-# from `t.shouts(n)`, and the job hung silently until GitHub's 6 h cancel (todo `1cktdqq`).
-# So the call is bounded. A stall prints what each process was doing, ends the worker and
-# fails the item. The report says whether the worker never died, or died unnoticed.
+# Julia 1.10 on aarch64 macOS sometimes goes silent after "toy stdout only"
+# until the 6 h cancel, even with the in-process timeout below. Record the
+# last stage outside Julia's test process, including inside the diagnostic.
 @testitem "workers: what a worker wrote to stderr before it was killed is all printed here" setup=[WorkerFixtures] tags=[:core, :workers] begin
 using DynamicObjects
 const DO = DynamicObjects
 const STALL_SECONDS = 120.0
 outcome(x) = x isa ComputeAbandoned ? "ComputeAbandoned: " * x.reason : repr(x)
 pid_of(w) = w isa DO._QueueWorker ? w.handle.proc_pid : w
-function report_stall(conn, w, pid, n, forwarded, call)
+function report_stall(checkpoint, conn, w, pid, n, lines, call)
+    checkpoint("report / worker process")
+    println("STALL: Toy.shouts($n) did not return within $STALL_SECONDS s")
+    flush(stdout)
     proc = w.handle.proc
     alive = ccall(:kill, Cint, (Cint, Cint), pid, 0) == 0   # also true for an unreaped zombie
-    println("STALL: Toy.shouts($n) did not return within $STALL_SECONDS s (todo 1cktdqq)")
+    checkpoint("report / worker_status")
     println("  worker_status: ", DO.worker_status())
+    checkpoint("report / exit status")
     println("  worker pid $pid exists: $alive; this process's handle: process_exited=",
             process_exited(proc), " exitcode=", proc.exitcode, " termsignal=", proc.termsignal)
-    println("  stderr reader finished: ", istaskdone(w.stderr_task), "; toy lines forwarded: $forwarded of $n")
+    checkpoint("report / stderr reader and captured lines")
+    println("  stderr reader finished: ", istaskdone(w.stderr_task), "; toy lines forwarded: ", length(lines()), " of $n")
     # Malt's exit loop polls `isrunning` each second and then fails the calls still waiting for
     # a reply. On 1.10 aarch64 macOS its `sleep` has been woken with an error (Malt #97); an
     # error other than EOFError ends that loop for good, and no call learns of the exit.
+    checkpoint("report / Malt replies")
     h = w.handle
     replies = collect(values(h.expected_replies))
+    checkpoint("report / Malt.isrunning")
     println("  Malt: isrunning=", DO.Malt.isrunning(h), ", replies awaited=", length(replies),
             ", of them delivered=", count(isready, replies))
     # A worker that dies before acknowledging the request has it sent on to a fresh one.
+    checkpoint("report / connection lock and requests")
     state = lock(conn.lock) do
         spawning = conn.spawning === nothing ? nothing : istaskdone(conn.spawning) ? :done : :running
         ["  connection: worker=$(pid_of(conn.worker)) starting=$(pid_of(conn.starting_worker)) " *
@@ -697,29 +721,36 @@ function report_stall(conn, w, pid, n, forwarded, call)
     end
     foreach(println, state)
     flush(stdout)
-    if alive
-        run(ignorestatus(`ps -o pid,ppid,stat,etime,wchan,command -p $pid`))
+    if alive && process_running(proc)
+        checkpoint("report / worker ps")
+        run(ignorestatus(`ps -o pid,ppid,stat,etime,wchan,comm -p $pid`))
         # Native stacks of every worker thread; JIT frames show as addresses.
+        checkpoint("report / worker sample")
         Sys.isapple() && run(ignorestatus(`sample $pid 3 -mayDie`))
     end
     # Taken before anything is ended: Malt's exit loop stops by itself once it sees the worker
     # gone. While it still runs it waits in `sleep` under `_exit_loop` (Malt.jl).
+    checkpoint("report / test task backtraces")
     println("  this process's tasks, as the stall left them:")
     flush(stdout)
     ccall(:jl_print_task_backtraces, Cvoid, (Cint,), 0)   # to fd 2; 1.10 takes no argument
-    if alive
+    checkpoint("report / worker still running")
+    if alive && process_running(proc)
+        checkpoint("report / kill worker and wait for call")
         println("  ending the worker with SIGKILL")
-        ccall(:kill, Cint, (Cint, Cint), pid, 9)
+        kill(proc, Base.SIGKILL)
         recovered = settles(() -> istaskdone(call), 60.0)
         println("  after SIGKILL the call ", recovered ? "returned $(outcome(fetch(call)))" : "still waits")
     end
-    # With the worker gone, only a dead exit loop leaves a reply unanswered. Answer them as that
-    # loop would: if the call then returns, the dead loop was the whole stall.
+    # Check whether supplying a missing termination reply releases the call.
+    checkpoint("report / call and Malt liveness after worker exit")
     if !istaskdone(call) && !DO.Malt.isrunning(h)
+        checkpoint("report / pending replies")
         waiting = filter(!isready, collect(values(h.expected_replies)))
         if isempty(waiting)
-            println("  Malt answered every reply for the exited worker; the call still waits on DynamicObjects")
+            println("  no pending replies on this worker, but the call still waits")
         else
+            checkpoint("report / supply missing replies and wait for call")
             foreach(c -> put!(c, DO.Malt.WorkerResult(DO.Malt.MsgType.special_worker_terminated, nothing)), waiting)
             recovered = settles(() -> istaskdone(call), 60.0)
             println("  Malt never answered $(length(waiting)) replies for the exited worker; answered here, the call ",
@@ -731,24 +762,36 @@ end
 if Sys.iswindows()
     @test_skip "the toy kills its worker with POSIX kill"
 else
-    with_worker() do
+    path = tempname()
+    with_watched_worker("stderr"; capture=path) do checkpoint
         t = Toy(5, mktempdir())
+        checkpoint("initial square")
         @test t.square(1).pid == worker_pid()
+        checkpoint("read worker and connection")
         pid = worker_pid()
         conn = only(DO.job_queue().conns)
         w = lock(() -> conn.worker, conn.lock)
         n = 200
-        path, io = mktemp()
         lines() = filter(l -> occursin("toy line", l), readlines(path))
         call = nothing
-        returned = redirect_stderr(io) do
-            call = @async try t.shouts(n); nothing catch e; unwrap_error(e) end
-            done = settles(() -> istaskdone(call), STALL_SECONDS)
-            settles(() -> length(lines()) == n, 30.0)
-            done
+        checkpoint("open stderr capture for worker $pid")
+        returned = open(path, "w") do io
+            checkpoint("redirect stderr")
+            result = redirect_stderr(io) do
+                checkpoint("start shouts")
+                call = @async try t.shouts(n); nothing catch e; unwrap_error(e) end
+                checkpoint("wait for shouts")
+                done = settles(() -> istaskdone(call), STALL_SECONDS)
+                checkpoint("wait for stderr lines (call returned=$done)")
+                drained = settles(() -> length(lines()) == n, 30.0)
+                checkpoint("restore stderr (all lines=$drained)")
+                done
+            end
+            checkpoint("close stderr capture")
+            result
         end
-        close(io)
-        returned || report_stall(conn, w, pid, n, length(lines()), call)
+        returned || report_stall(checkpoint, conn, w, pid, n, lines, call)
+        checkpoint("check call outcome")
         @test returned
         returned || return   # the report above holds what this run can tell
         err = fetch(call)
@@ -756,9 +799,11 @@ else
         @test occursin("killed by signal 9 (SIGKILL)", sprint(showerror, err))
         @test split(err.worker_stderr, '\n') ==
             ["[earlier worker stderr omitted]"; ["toy line $i of $n" for i in 101:n]]
+        checkpoint("read captured lines")
         got = lines()
         @test length(got) == n
         @test got[end] == "[Worker $pid]: toy line $n of $n"
+        checkpoint("replacement square")
         @test t.square(2).pid == worker_pid() != pid
     end
 end
@@ -787,25 +832,35 @@ excerpt = DO._stderr_excerpt(tail)
     "ComputeAbandoned: the compute was abandoned while it ran: cancelled"
 end
 
-@testitem "workers: _exit_status names the terminating signal before the exit code" tags=[:core, :workers] begin
+@testitem "workers: _exit_status names the terminating signal before the exit code" setup=[WorkerFixtures] tags=[:core, :workers] begin
 using DynamicObjects
 if Sys.iswindows()
     @test_skip "no POSIX signals on Windows"
 else
     status = DynamicObjects._exit_status
-    killed(signal) = (p = run(`sleep 60`; wait=false); kill(p, signal); status(p))
-    @test killed(Base.SIGKILL) == "killed by signal 9 (SIGKILL)"
-    @test killed(Base.SIGTERM) == "killed by signal 15 (SIGTERM)"
-    @test killed(11) == "killed by signal 11 (SIGSEGV)"
-    @test killed(Sys.islinux() ? 7 : 10) == "killed by signal $(Sys.islinux() ? 7 : 10) (SIGBUS)"
-    @test killed(Sys.islinux() ? 10 : 30) == "killed by signal $(Sys.islinux() ? 10 : 30)"   # SIGUSR1: unnamed
-    @test status(run(ignorestatus(`sh -c "exit 3"`))) == "with exit code 3"
-    @test status(run(`true`)) == "with exit code 0"
-    running = run(`sleep 60`; wait=false)
-    try
-        @test status(running; timeout=0.1) == "with an unknown exit status"
-    finally
-        kill(running, Base.SIGKILL)
+    with_watchdog("exit status") do checkpoint
+        function killed(signal)
+            checkpoint("signal $signal")
+            # Avoid racing process startup. A sleep sent SIGBUS immediately
+            # after launch has slept the full minute and exited normally.
+            script = "kill -$signal \$\$"
+            status(run(ignorestatus(`sh -c $script`)))
+        end
+        @test killed(Base.SIGKILL) == "killed by signal 9 (SIGKILL)"
+        @test killed(Base.SIGTERM) == "killed by signal 15 (SIGTERM)"
+        @test killed(11) == "killed by signal 11 (SIGSEGV)"
+        @test killed(Sys.islinux() ? 7 : 10) == "killed by signal $(Sys.islinux() ? 7 : 10) (SIGBUS)"
+        @test killed(Sys.islinux() ? 10 : 30) == "killed by signal $(Sys.islinux() ? 10 : 30)"   # SIGUSR1: unnamed
+        checkpoint("normal exits")
+        @test status(run(ignorestatus(`sh -c "exit 3"`))) == "with exit code 3"
+        @test status(run(`true`)) == "with exit code 0"
+        checkpoint("still running")
+        running = run(`sleep 60`; wait=false)
+        try
+            @test status(running; timeout=0.1) == "with an unknown exit status"
+        finally
+            kill(running, Base.SIGKILL)
+        end
     end
 end
 end
@@ -816,11 +871,12 @@ using DynamicObjects, Logging
 talked(logger) = [Dict(r.kwargs)[:x] => Dict(r.kwargs)[:worker] for r in logger.logs
                   if r.message == "gated toy log"]
 kill_worker(pid) = run(Sys.iswindows() ? `taskkill /F /PID $pid` : `kill -9 $pid`)
-with_worker() do
+with_watched_worker("requester logs") do checkpoint
     t = Toy(1, mktempdir())
     dir = mktempdir()
     received = []
     DynamicObjects.on_requester_message!(p -> push!(received, p), :toy)
+    checkpoint("initial square")
     @test t.square(1).pid == worker_pid()
     if !Sys.iswindows()
         # Hold the worker, so the next request waits in its send, and kill it there. The
@@ -829,15 +885,18 @@ with_worker() do
         # computed it for nobody, so a retry joined that computation and received none of
         # its records (snag `worker-log-recor-d660d227`).
         held = worker_pid()
+        checkpoint("stop worker $held and wait for in-flight request")
         run(`kill -STOP $held`)
         logger = TestLogger()
         task = Threads.@spawn with_logger(() -> t.gated_talks(1; dir), logger)
         @test settles(() -> DynamicObjects.worker_status().in_flight == 1)
         run(`kill -KILL $held`)
+        checkpoint("wait for replacement")
         @test settles(() -> something(worker_pid(), held) != held, 120.0)
         fresh = worker_pid()
         @test waitfor(joinpath(dir, "talking_1_$fresh"))
         touch(joinpath(dir, "talk_go_1"))
+        checkpoint("fetch re-sent request")
         @test fetch(task) == 1
         @test talked(logger) == [1 => fresh]
         @test received == [(1, fresh)]
@@ -848,12 +907,14 @@ with_worker() do
     # The retry computes on a fresh worker, and its records reach the retry's logger.
     empty!(received)
     old = worker_pid()
+    checkpoint("wait for log from worker $old")
     first_logger, retry_logger = TestLogger(), TestLogger()
     task = Threads.@spawn with_logger(() -> t.gated_talks(2; dir), first_logger)
     @test waitfor(joinpath(dir, "talking_2_$old"))
     @test settles(() -> length(received) == 1)
     @test talked(first_logger) == [2 => old]
     kill_worker(old)
+    checkpoint("fetch abandoned request")
     err = try
         fetch(task); nothing
     catch e
@@ -861,6 +922,7 @@ with_worker() do
     end
     @test err isa ComputeAbandoned && err.started
     touch(joinpath(dir, "talk_go_2"))
+    checkpoint("retry")
     @test with_logger(() -> t.gated_talks(2; dir), retry_logger) == 2
     new = worker_pid()
     @test new != old
