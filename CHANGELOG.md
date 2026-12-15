@@ -14,6 +14,29 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.69
+
+- Taking over an early queue worker started by `with-queue-worker` no longer
+  compiles DynamicObjects' handoff code in either process. Compared with a
+  worker the queue starts itself, on Julia 1.10 with DynamicObjects' package
+  image, the takeover compiled 32 more methods in the application and 30 more
+  in the worker; it now compiles one more in the application (the timer of
+  Malt's `wait` on a process Malt did not start) and none more in the worker.
+  The worker's side of the handoff (`worker_startup.jl`'s
+  `DynamicObjectsWorkerStartup` module) was a script, which no package image
+  or system image can hold, and the application's side was outside the
+  precompile workload and checked the worker's announcement, a serialized
+  `Dict{String,Any}`, by dispatching at run time on each value. Both sides now
+  live in `DynamicObjects`, the workload runs the handoff in one process over
+  a loopback socket, and the early worker announces itself in a NUL-separated
+  file that DynamicObjects reads into concrete types. `worker_startup.jl`
+  keeps only top-level code that loads `DynamicObjects`, which also removes
+  most of the startup program's compilation from workers that
+  `configure_queue!(; worker_preload=...)` starts. The launcher embeds the
+  startup program, so rerun `DynamicObjects.install_worker_launcher` after
+  upgrading; a launcher installed by an earlier version still works with this
+  one, but its early worker compiles its startup code as before.
+
 ## 0.5.68
 
 - A blocking read or `fetch(::Pending)` that would wait for a property already
