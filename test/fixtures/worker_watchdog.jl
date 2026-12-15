@@ -20,6 +20,36 @@ function with_watchdog(f, name; capture="", seconds=240)
     end
 end
 
+# macOS can take much longer to turn addresses into names than to gather
+# them. We keep the parent alive while sampling, then ask Julia for a dump
+# even if sample timed out or could not inspect the process.
+function sample_stacks(parent; timeout=30.0)
+    report = tempname()
+    try
+        cmd = `sample $parent 1 10 -file $report`
+        sampler = run(pipeline(cmd; stdout, stderr); wait=false)
+        if timedwait(() -> process_exited(sampler), timeout) === :timed_out
+            println("sample timed out after $timeout s")
+            kill(sampler, Base.SIGKILL)
+        elseif !success(sampler)
+            println("sample failed: ", sampler)
+        end
+        if isfile(report) && filesize(report) > 0
+            # The call graph precedes the list of binary images.
+            open(report) do io
+                limit = 256 * 1024
+                write(stdout, read(io, limit))
+                filesize(io) > limit && println("\n[sample truncated at 256 KiB]")
+            end
+        else
+            println("sample produced no report")
+        end
+    catch err
+        println("sample unavailable: ", sprint(showerror, err))
+    end
+    flush(stdout)
+end
+
 # A separate process: neither the test scheduler nor its libuv lock has to
 # make progress for the deadline, diagnostics or final SIGKILL to work.
 function watch(parent, seconds, capture)
@@ -36,21 +66,7 @@ function watch(parent, seconds, capture)
     try
         println("STALL: test process $parent after $seconds s, last stage: ", stage)
         flush(stdout)
-        # sample works even if Julia's signal handler cannot print. Don't
-        # wait indefinitely for the sampler either.
-        if Sys.isapple() && Sys.which("sample") !== nothing
-            report = tempname()
-            sampler = run(pipeline(`sample $parent 2 -mayDie -file $report`,
-                                   stdout=stdout, stderr=stderr); wait=false)
-            if timedwait(() -> process_exited(sampler), 6.0) === :timed_out
-                kill(sampler, Base.SIGKILL)
-            elseif success(sampler)
-                write(stdout, read(report))
-                flush(stdout)
-            else
-                println("sample failed: ", sampler)
-            end
-        end
+        Sys.isapple() && sample_stacks(parent)
         still_parent() || return
         signal = Sys.isbsd() ? "-INFO" : "-USR1"
         run(ignorestatus(`kill $signal $parent`))

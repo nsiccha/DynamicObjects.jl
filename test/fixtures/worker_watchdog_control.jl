@@ -30,7 +30,8 @@ elseif !Sys.iswindows()
         proc = open(log, "w") do io
             run(pipeline(cmd, stdout=io, stderr=io); wait=false)
         end
-        ended = timedwait(() -> process_exited(proc), 40.0)
+        # Leave room for the bounded macOS sampler and Julia's signal dump.
+        ended = timedwait(() -> process_exited(proc), 60.0)
         ended === :ok || kill(proc, Base.SIGKILL)
         wait(proc)
         output = read(log, String)
