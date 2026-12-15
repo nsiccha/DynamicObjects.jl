@@ -16,14 +16,16 @@ failing or silently behaving differently at run time.
 
 ## 0.5.70
 
-- Precompile the constructor of the early worker's cleanup hook. A system
-  image could still compile this method when the application accepted an
-  offer from `with-queue-worker`. Rebuild the image to include the fix.
+- Precompile the constructor of the early worker's cleanup hook. The
+  0.5.69 results below apply to the package image. With a system image,
+  the application could still compile this constructor when it received
+  an offer from `with-queue-worker`. Rebuild the image to include the fix.
   The launcher from 0.5.69 works unchanged.
 
 ## 0.5.69
 
-- Precompile both sides of the `with-queue-worker` handoff. Compared with a
+- Taking over an early queue worker started by `with-queue-worker` no longer
+  compiles DynamicObjects' handoff code in either process. Compared with a
   worker the queue starts itself, on Julia 1.10 with DynamicObjects' package
   image, the takeover compiled 32 more methods in the application and 30 more
   in the worker; it now compiles one more in the application (the timer of
