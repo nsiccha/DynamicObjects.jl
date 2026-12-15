@@ -841,9 +841,10 @@ else
     with_watchdog("exit status") do checkpoint
         function killed(signal)
             checkpoint("signal $signal")
-            p = run(`sleep 60`; wait=false)
-            kill(p, signal)
-            status(p)
+            # Avoid racing process startup. A sleep sent SIGBUS immediately
+            # after launch has slept the full minute and exited normally.
+            script = "kill -$signal \$\$"
+            status(run(ignorestatus(`sh -c $script`)))
         end
         @test killed(Base.SIGKILL) == "killed by signal 9 (SIGKILL)"
         @test killed(Base.SIGTERM) == "killed by signal 15 (SIGTERM)"
