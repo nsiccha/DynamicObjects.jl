@@ -1731,8 +1731,10 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         cnd = get(c.computing, key, nothing)
         if cnd !== nothing
             _on_hit!(c, key)
-            # A compute is already in flight (inline, or a prior poller's fire-and-forget).
-            return sync ? (:wait, cnd) : (:pending, cnd)
+            sync || return (:pending, cnd)
+            # Reject a self-wait before linking an ancestor into its own progress tree.
+            cycle = _self_wait_error(cnd)
+            return cycle === nothing ? (:wait, cnd) : (:error, cycle)
         end
         # Nobody computing — WE become the sole computer. Register the latch + (optional)
         # status so concurrent accessors dedup onto us and getstatus/pollers see progress.

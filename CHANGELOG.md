@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.68
+
+- A blocking read or `fetch(::Pending)` that would wait for a property already
+  computing on the same Julia task now reports the cycle (for example,
+  `a → b → a`) through `PropertyComputationError`. Other readers waiting for
+  that result receive the failure. Nonblocking polls still return a handle.
+
 ## 0.5.67
 
 - Early queue workers launched through `with-queue-worker` now start cleanly
