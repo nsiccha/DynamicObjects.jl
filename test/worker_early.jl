@@ -69,6 +69,11 @@ else
         @assert early_pid > 0 "expected early worker offer captured at __init__"
         @assert !any(k -> startswith(k, "DO_EARLY_WORKER_"), keys(ENV)) "handoff env should be cleared at __init__"
 
+        # A package image can inline the constructor where a system image dispatches
+        # to it. Exercise the standalone method without registering a second hook.
+        offer = DO._EARLY_WORKER_OFFER[]
+        @assert Base.invokelatest(DO._CleanupOfferAtExit, offer).offer === offer
+
         DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
                             worker_exeflags=["--threads=1,1", "--sysimage=" * $(repr(sysimage)), "-L", $(repr(preload_do))])
         t = Toy(3, mktempdir())
@@ -80,9 +85,10 @@ else
         println("PREINIT_TAKEOVER_OK ", early_pid)
         """)
 
+        app_trace = joinpath(dir, "app.trace")
         out_buf, err_buf = IOBuffer(), IOBuffer()
         cmd = addenv(
-            `$launcher --preload=WorkerToy --worker --threads=1,1 --sysimage=$sysimage -L $preload_do -- $julia_exe --startup-file=no --sysimage=$sysimage --project=$project -L $preload_do $app_script`,
+            `$launcher --preload=WorkerToy --worker --threads=1,1 --sysimage=$sysimage -L $preload_do -- $julia_exe --startup-file=no --sysimage=$sysimage --project=$project --trace-compile=$app_trace -L $preload_do $app_script`,
             "JULIA_LOAD_PATH" => load_path,
         )
         proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
@@ -93,6 +99,9 @@ else
         end
         @test success(proc)
         @test occursin("PREINIT_TAKEOVER_OK ", out_str)
+        trace = read(app_trace, String)
+        @test occursin("precompile(", trace)
+        @test !occursin("Tuple{Type{DynamicObjects._CleanupOfferAtExit}, DynamicObjects._EarlyWorkerOffer}", trace)
         @test !occursin("early queue worker", err_str)
         @test !occursin("ArgumentError", err_str)
     finally

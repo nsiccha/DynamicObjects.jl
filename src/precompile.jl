@@ -86,6 +86,9 @@ function early_worker_handoff()
     precompile(DO._open_inherited_pipe, (Cint,))
     precompile(DO._forward_lines, (Base.PipeEndpoint, Symbol, Int32))
     precompile(DO._forward_lines, (Base.PipeEndpoint, Symbol, Int32, DO._WorkerStderr))
+    # __init__ constructs the hook, possibly by dynamic dispatch in a system image.
+    # Calling it at exit is a separate specialization.
+    precompile(Tuple{Type{DO._CleanupOfferAtExit}, DO._EarlyWorkerOffer})
     precompile(Tuple{DO._CleanupOfferAtExit})
     precompile(DO._run_early_worker, ())
     precompile(DO._malt_serve, (DO.Malt.Sockets.TCPSocket,))

@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.70
+
+- Precompile the constructor of the early worker's cleanup hook. The
+  0.5.69 results below apply to the package image. With a system image,
+  the application could still compile this constructor when it received
+  an offer from `with-queue-worker`. Rebuild the image to include the fix.
+  The launcher from 0.5.69 works unchanged.
+
 ## 0.5.69
 
 - Taking over an early queue worker started by `with-queue-worker` no longer
