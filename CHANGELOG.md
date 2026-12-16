@@ -14,6 +14,17 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.71
+
+- Pin `nsiccha/Malt.jl` `dogfood` to `ca7ef5b8` and precompile its
+  `ExternalProcess` exit-polling task (`_PollExternalExit`), removing the last
+  remaining early-worker-specific application compilation (the `Timer` callback
+  closure inside `Base.wait(::Malt.ExternalProcess)` that previously compiled
+  0.5 s after taking over a `with-queue-worker` worker). Consumers using the
+  launcher should advance both `DynamicObjects` and `Malt` (`dogfood`
+  `ca7ef5b8`) and rebuild their system image; launchers installed by 0.5.69 or
+  later work unchanged.
+
 ## 0.5.70
 
 - Precompile the constructor of the early worker's cleanup hook. The

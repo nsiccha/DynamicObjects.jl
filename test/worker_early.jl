@@ -74,6 +74,7 @@ else
         offer = DO._EARLY_WORKER_OFFER[]
         @assert Base.invokelatest(DO._CleanupOfferAtExit, offer).offer === offer
 
+        t0 = time()
         DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
                             worker_exeflags=["--threads=1,1", "--sysimage=" * $(repr(sysimage)), "-L", $(repr(preload_do))])
         t = Toy(3, mktempdir())
@@ -81,6 +82,10 @@ else
         @assert res.value == 48
         @assert res.pid == early_pid "expected adopted early worker (\$early_pid), got \$(res.pid)"
         @assert DO.worker_status().pid == early_pid
+        # Let Malt's 0.5 s ExternalProcess wait timer tick before shutting down so any
+        # uncompiled wait-polling task closure surfaces in `--trace-compile`.
+        rem = 0.7 - (time() - t0)
+        rem > 0 && sleep(rem)
         DO.configure_queue!(; workers=0)
         println("PREINIT_TAKEOVER_OK ", early_pid)
         """)
@@ -102,6 +107,10 @@ else
         trace = read(app_trace, String)
         @test occursin("precompile(", trace)
         @test !occursin("Tuple{Type{DynamicObjects._CleanupOfferAtExit}, DynamicObjects._EarlyWorkerOffer}", trace)
+        if isdefined(DO.Malt, :_PollExternalExit)
+            @test !occursin("Malt.ExternalProcess}, Base.Timer", trace)
+            @test !occursin("_PollExternalExit", trace)
+        end
         @test !occursin("early queue worker", err_str)
         @test !occursin("ArgumentError", err_str)
     finally
