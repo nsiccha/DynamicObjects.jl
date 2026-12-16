@@ -76,6 +76,11 @@ function early_worker_handoff()
         precompile(DO._kill_at_exit!, (P, Int32, Threads.Atomic{Bool}))
         precompile(Tuple{DO._KillAtExit{P}})
         precompile(Tuple{DO._ForgetKillAtExit{P}})
+        if isdefined(DO.Malt, :_PollExternalExit)
+            precompile(Base.wait, (P,))
+            precompile(Tuple{Type{DO.Malt._PollExternalExit}, P, Timer})
+            precompile(Tuple{DO.Malt._PollExternalExit})
+        end
         precompile(DO._exit_status, (P,))  # when the adopted worker dies
         attach = NamedTuple{(:socket, :pid, :stdout, :stderr, :monitor_stdout, :monitor_stderr),
             Tuple{DO.Malt.Sockets.TCPSocket, Int32, Base.PipeEndpoint, Base.PipeEndpoint, Bool, Bool}}
