@@ -23,6 +23,10 @@ using TestItemRunner
         unknown(i::Int; v=Base.inferencebarrier(i)) = (BODY_RUNS[] += 1; 1)
         options(i::Int; rest...) = (BODY_RUNS[] += 1; i + length(rest))
         loosely_typed(i) = (BODY_RUNS[] += 1; 1)
+        failing(i::Int) = (BODY_RUNS[] += 1; error("always"))
+        @fresh live_failing(i::Int) = (BODY_RUNS[] += 1; error("always"))
+        positive(i::Int) = (BODY_RUNS[] += 1; i > 0 ? i : error("not positive"))
+        required(i::Int; v=error("pass v")) = (BODY_RUNS[] += 1; v)
     end
     T = PrecompileCatalog
     # The steps a report leaves out, so that a failure names them.
@@ -55,6 +59,30 @@ using TestItemRunner
             @test gaps(r) == none
             @test sort(r.accepted) == [:body, :call, :progress]
         end
+
+        # snag precompile-index-a9a370b1: a body that always throws returns nothing, so there
+        # is no `:store` step to miss, whether Julia infers that or the caller says so.
+        for (name, options) in ((:failing, (;)), (:failing, (; result_types=(Union{},))),
+                                (:failing, (; fresh=true)), (:live_failing, (;)))
+            r = precompile_property!(T, name, Tuple{Int}; owner_status, options...)
+            @test gaps(r) == none
+            @test r.result_type === Union{}
+            @test sort(r.accepted) == (name === :failing && !haskey(options, :fresh) ?
+                                       [:body, :call, :lookup, :progress] : [:body, :call, :progress])
+        end
+        # One that only sometimes throws still stores what it returns.
+        for options in ((;), (; result_types=(Int, Union{})))
+            r = precompile_property!(T, :positive, Tuple{Int}; owner_status, options...)
+            @test gaps(r) == none
+            @test r.result_type === Int
+            @test sort(r.accepted) == sort(memoized)
+        end
+        # A call that leaves out a required keyword throws before it reaches the body.
+        r = precompile_property!(T, :required, Tuple{Int}; owner_status)
+        @test gaps(r) == only_skipped(:body)
+        @test r.result_type === Union{}
+        @test gaps(precompile_property!(T, :required, Tuple{Int}; owner_status,
+                                        kwargs=@NamedTuple{v::Int})) == none
     end
 
     r = precompile_property!(T, :mixed, Tuple{Int})
@@ -67,6 +95,7 @@ using TestItemRunner
     @test gaps(r) == only_skipped(:store)
     @test gaps(precompile_property!(T, :opaque, Tuple{Int}; result_types=(Int,))) == none
     @test gaps(precompile_property!(T, :total, Tuple{}; result_types=(Integer,))) == only_skipped(:store)
+    @test gaps(precompile_property!(T, :total, Tuple{}; result_types=())) == only_skipped(:store)
 
     # A keyword default of unknown type leaves the body's own signature unknown.
     r = precompile_property!(T, :unknown, Tuple{Int})
@@ -84,6 +113,32 @@ using TestItemRunner
     DynamicObjects.iscached(::Any, ::Val{:loosely_typed}, ::Int) = false
     r = precompile_property!(T, :loosely_typed, Tuple{Int})
     @test gaps(r) == (; declined=[:body], skipped=Symbol[])
+
+    # snag precompile-index-a9a370b1: a progress node or executor that always throws has no
+    # type to request the steps that take it for; the others are still requested.
+    @dynamicstruct struct FailingStatus
+        base::Int
+        __status__ = error("always")
+        item(i::Int) = (BODY_RUNS[] += 1; i)
+    end
+    @dynamicstruct struct FailingSubstatus
+        base::Int
+        __substatus__(name, args...) = error("always")
+        item(i::Int) = (BODY_RUNS[] += 1; i)
+    end
+    @dynamicstruct struct FailingExecutor
+        base::Int
+        item(i::Int) = (BODY_RUNS[] += 1; i)
+    end
+    DynamicObjects.property_executor(::FailingExecutor, ::Val{:item}) = error("always")
+    for (F, options, skipped) in (
+            (FailingStatus, (;), (:progress, :body)), (FailingStatus, (; owner_status=Nothing), ()),
+            (FailingSubstatus, (;), (:body,)), (FailingSubstatus, (; owner_status=Nothing), (:body,)),
+            (FailingExecutor, (;), (:lookup,)), (FailingExecutor, (; fresh=true), (:call,)))
+        r = precompile_property!(F, :item, Tuple{Int}; options...)
+        @test (F, options, gaps(r)) == (F, options, only_skipped(skipped...))
+        @test r.result_type === Int
+    end
 
     @test BODY_RUNS[] == 0 && CONSTRUCTED[] == 0
 
