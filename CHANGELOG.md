@@ -14,6 +14,16 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.72
+
+- `DynamicObjects.precompile_indexed_property!(T, name, args; kwargs, fresh)` asks
+  Julia to compile a call such as `catalog.item(7; lang="en")` from its types,
+  without constructing a `T`, running the property or storing a value. It reports
+  which steps of the call (`:call`, `:lookup`, `:progress`, `:body`, `:store`) were
+  accepted, declined or skipped, so a package can decide whether incomplete coverage
+  is an error. A package that requested DynamicObjects' internal methods by name
+  can call this instead.
+
 ## 0.5.71
 
 - Pin `nsiccha/Malt.jl` `dogfood` to `ca7ef5b8` and precompile its

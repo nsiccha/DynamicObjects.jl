@@ -977,9 +977,13 @@ function _default_substatus(status::Treebars.ProgressNode, o, name, args...; tra
     else
         ""
     end
-    __pending__ ? Treebars.prepare_progress!(status; description=desc, transient) :
-                  Treebars.initialize_progress!(status; description=desc, transient)
+    _substatus_node(status, desc, transient, __pending__)
 end
+# On its own because the node's type does not depend on the description's, which is often
+# not inferred: `precompile_indexed_property!` infers the node from here.
+_substatus_node(status, description, transient, pending) =
+    pending ? Treebars.prepare_progress!(status; description, transient) :
+              Treebars.initialize_progress!(status; description, transient)
 
 # Lifecycle hooks — give DO's ThreadsafeDict-spawned substatuses the with_progress
 # init/run/finalize symmetry. Success path calls finalize (which detaches transient
@@ -1623,15 +1627,22 @@ _memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict
     end
     # Only a miss needs the computation and progress factories. `get!` still
     # arbitrates under its lock if another caller publishes after this peek.
-    substatus_f = if name != :__substatus__ && name != :__status__
+    get!(_indexed_compute(o, Val(name), args_key), cache, args_key;
+         fetch, substatus=_indexed_substatus_f(o, Val(name), args_key), retry_failed, trace_t0=t0, link)
+end
+# The progress factory and the computation of one memoized call. Each depends only on the
+# owner, the name and the key, so `precompile_indexed_property!` can infer its type.
+_indexed_substatus_f(o, ::Val{name}, key::_MemoKey) where {name} =
+    if name != :__substatus__ && name != :__status__
         () -> begin
             root = o.__status__
-            compute_property(o, Val(:__substatus__), name, indices...; __status__=root, __pending__=true, kwargs...)
+            compute_property(o, Val(:__substatus__), name, key.args...; __status__=root, __pending__=true, key.kwargs...)
         end
     else
         nothing
     end
-    compute = _Settling(o, name, indices, args_key.kwargs) do s
+_indexed_compute(o, ::Val{name}, key::_MemoKey) where {name} =
+    _Settling(o, name, key.args, key.kwargs) do s
         # Call `_computeproperty` directly, NOT `getorcomputeproperty`:
         # the latter, when `indices` and `kwargs` are both empty AND
         # `is_indexed_property(o, name)` (we're already inside the IP wrapper,
@@ -1641,11 +1652,9 @@ _memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict
         # the body — `@memo! o.foo()` on a 0-arg IP would never actually
         # compute anything. `_computeproperty` skips the wrapper short-circuit
         # and goes straight to the body.
-        v = _computeproperty(o, name, indices...; __status__=s, kwargs...)
-        _adopt_source_child(o, name, args_key, v)
+        v = _computeproperty(o, name, key.args...; __status__=s, key.kwargs...)
+        _adopt_source_child(o, name, key, v)
     end
-    get!(compute, cache, args_key; fetch, substatus=substatus_f, retry_failed, trace_t0=t0, link)
-end
 # The substatus is created pending and started by `_run_cache_compute!` when the compute
 # runs, so a compute waiting in an executor, a job queue or for a `:default` thread does not
 # render as running work and its clock covers only its run.
@@ -1713,6 +1722,9 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
     # lock, so building under it would deadlock.
     s = isnothing(substatus) ? nothing : substatus()
     sync = _is_blocking(fetch)
+    # Boxed, so the closures below have one type for all properties instead of one per `f`,
+    # and compile with this method instead of on each property's first miss.
+    work = Ref{Function}(f)
     executor = _selector_executor(fetch)
     action = lock(c.lock) do
         v = get(c.cache, key, _missing_sentinel)
@@ -1739,7 +1751,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # Nobody computing — WE become the sole computer. Register the latch + (optional)
         # status so concurrent accessors dedup onto us and getstatus/pollers see progress.
         cnd = _MemoLatch(c.lock)
-        _scope_new_generation!(c, key, f)
+        _scope_new_generation!(c, key, work[])
         c.computing[key] = cnd
         !isnothing(s) && (c.status[key] = s)
         sync && executor === nothing && return (:inline, cnd)
@@ -1765,7 +1777,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # We built `s` but aren't the computer; finalize it (the winner owns the status).
         !isnothing(s) && _finalize_substatus!(s)
         return _linked(link, link === nothing ? nothing : _status_of(c, key)) do
-            _await_cache_value!(c, key, action[2]::_MemoLatch, f; fetch)
+            _await_cache_value!(c, key, action[2]::_MemoLatch, work[]; fetch)
         end
     end
     if kind === :pending
@@ -1777,7 +1789,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
     if kind === :inline
         # Blocking first-arriver: compute on THIS thread (no spawn), publish, return value.
         return _linked(link, s) do
-            _run_cache_compute!(c, key, action[2]::_MemoLatch, f, s)
+            _run_cache_compute!(c, key, action[2]::_MemoLatch, work[], s)
         end
     end
     # :start — first-arriver of a poller, or of any caller with an executor: kick the
@@ -1791,7 +1803,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
     # A blocking caller waits for the compute it started and gets its outcome, as an inline
     # caller does, even when an invalidation retracted it meanwhile (`_await_own!`).
     sync && return _linked(link, s) do
-        _await_own!(c, key, cnd, f, executor)
+        _await_own!(c, key, cnd, work[], executor)
     end
     p = Pending(c, key, nothing, executor, _resolver(f, c, key, fetch, substatus, retry_failed), cnd)
     # An executor may have run the compute synchronously: hand back the value.
@@ -8581,6 +8593,7 @@ include("workers.jl")
 include("worker_early.jl")
 export with_compute_scope, compute_targets, prune_worker_mem_caches!
 
+include("precompile_indexed.jl")
 include("precompile.jl")
 
 end
