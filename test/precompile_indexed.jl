@@ -142,25 +142,23 @@ end
             "opaque" => (:opaque, o -> o.opaque(7)),
             "options" => (:options, o -> o.options(7; a=1)), "queued" => (:queued, o -> o.queued(7)),
         ]
-        # Compiled before the first marker, which then cannot split a traced line.
-        marker(text) = (write(stderr, text); flush(stderr))
-        marker("\n")
+        # Julia flushes the trace after every line, so its size tells which lines a call added.
+        const TRACE = only(ARGS)
         for (progress, object) in ("progress" => TracedCatalog(1),
                                    "none" => TracedCatalog(1; __status__=nothing))
             object.language
             for (label, (name, call)) in CALLS
                 getproperty(object, name)   # the wrapper, which an object builds once
-                begun, ended = "CALL $progress $label\n", "DONE\n"
-                marker(begun)
+                from = filesize(TRACE)
                 Base.invokelatest(call, Base.inferencebarrier(object))
-                marker(ended)
+                println("CALL\t$progress $label\t$from\t$(filesize(TRACE))")
             end
         end
     """
     project = dirname(Base.active_project())
     path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
     function traced(package)
-        script = joinpath(dir, "call_$package.jl")
+        script, trace = joinpath(dir, "call_$package.jl"), joinpath(dir, "$package.trace")
         write(script, """
             pushfirst!(LOAD_PATH, $(repr(dir)))
             using DynamicObjects, $package
@@ -168,22 +166,19 @@ end
             $calls""")
         # Coverage turns package images off, and with them the code the requests compiled.
         cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
-                      --project=$project --trace-compile=stderr $script`, "JULIA_DEPOT_PATH" => path)
-        err = IOBuffer()
-        ok = success(pipeline(ignorestatus(cmd); stdout=devnull, stderr=err))
-        log = String(take!(err))
-        ok || println(log)
+                      --project=$project --trace-compile=$trace $script $trace`, "JULIA_DEPOT_PATH" => path)
+        out, err = IOBuffer(), IOBuffer()
+        ok = success(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+        ok || println(String(take!(err)))
+        bytes = isfile(trace) ? read(trace) : UInt8[]
         compiled = Pair{String,Vector{String}}[]
-        open_call = false
-        for line in eachline(IOBuffer(log))
-            if startswith(line, "CALL ")
-                push!(compiled, line[6:end] => String[])
-                open_call = true
-            elseif line == "DONE"
-                open_call = false
-            elseif open_call && occursin("TracedCatalog", line) && !startswith(line, "precompile(Tuple{Main.")
-                push!(last(last(compiled)), line)   # not the script's own caller
-            end
+        for row in eachline(IOBuffer(take!(out)))
+            startswith(row, "CALL\t") || continue
+            _, label, from, to = split(row, '\t')
+            lines = collect(eachline(IOBuffer(bytes[parse(Int, from)+1:parse(Int, to)])))
+            # Without the script's own caller.
+            filter!(l -> occursin("TracedCatalog", l) && !startswith(l, "precompile(Tuple{Main."), lines)
+            push!(compiled, label => lines)
         end
         ok, compiled
     end
