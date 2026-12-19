@@ -39,6 +39,12 @@ DynamicObjects.await_deferred
 DynamicObjects.property_settled
 ```
 
+## Precompilation
+
+```@docs
+DynamicObjects.precompile_indexed_property!
+```
+
 ## Queue configuration
 
 ```@docs

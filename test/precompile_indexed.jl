@@ -1,0 +1,199 @@
+using TestItemRunner
+
+# snag reviewed-how-htm-eeb55299: HTMXObjects requested DynamicObjects' internal methods by
+# name to compile an indexed property without running it, behind ten `isdefined` checks, so a
+# rename would have dropped a request without a trace.
+
+@testitem "precompile_indexed_property! reports each step from types alone" tags=[:core] begin
+    using DynamicObjects
+    const precompile_property! = DynamicObjects.precompile_indexed_property!
+
+    const BODY_RUNS = Ref(0)
+    const CONSTRUCTED = Ref(0)
+    @dynamicstruct struct PrecompileCatalog
+        base::Int
+        registered = (CONSTRUCTED[] += 1; nothing)
+        language = "en"
+        item(i::Int; lang=language, limit=10) = (BODY_RUNS[] += 1; string(lang, i + base, limit))
+        total() = (BODY_RUNS[] += 1; base + 1)
+        @fresh live(i::Int; scale=2.0) = (BODY_RUNS[] += 1; scale * i)
+        mixed(i::Int) = (BODY_RUNS[] += 1; i > 0 ? i : nothing)
+        opaque(i::Int) = (BODY_RUNS[] += 1; Base.inferencebarrier(i))
+        computed(i::Int; columns=collect(1:i)) = (BODY_RUNS[] += 1; length(columns))
+        unknown(i::Int; v=Base.inferencebarrier(i)) = (BODY_RUNS[] += 1; 1)
+        options(i::Int; rest...) = (BODY_RUNS[] += 1; i + length(rest))
+        loosely_typed(i) = (BODY_RUNS[] += 1; 1)
+    end
+    T = PrecompileCatalog
+    # The steps a report leaves out, so that a failure names them.
+    gaps(r) = (; r.declined, r.skipped)
+    only_skipped(steps...) = (; declined=Symbol[], skipped=Symbol[steps...])
+    none = only_skipped()
+    memoized = [:call, :lookup, :progress, :body, :store]
+
+    for owner_status in (nothing, Nothing)
+        # A keyword default that reads a sibling property, a literal one, and a given keyword.
+        for K in (@NamedTuple{}, @NamedTuple{lang::String}, @NamedTuple{lang::String, limit::Int},
+                  @NamedTuple{fetch::typeof(Base.fetch), lang::String})
+            r = precompile_property!(T, :item, Tuple{Int}; kwargs=K, owner_status)
+            @test gaps(r) == none
+            @test r.result_type === String
+            @test sort(r.accepted) == sort(memoized)
+        end
+        # With progress, Julia does not infer the read of `base` in the body.
+        r = precompile_property!(T, :total, Tuple{}; owner_status)
+        @test gaps(r) == none
+        @test r.result_type === Int
+        @test gaps(precompile_property!(T, :computed, Tuple{Int}; owner_status)) == none
+        @test gaps(precompile_property!(T, :options, Tuple{Int}; owner_status,
+                                        kwargs=@NamedTuple{a::Int, b::String})) == none
+
+        # A fresh call has nothing to look up or store, whether the call or the
+        # declaration asks for it.
+        for (name, fresh) in ((:item, true), (:live, false), (:live, true))
+            r = precompile_property!(T, name, Tuple{Int}; fresh, owner_status)
+            @test gaps(r) == none
+            @test sort(r.accepted) == [:body, :call, :progress]
+        end
+    end
+
+    r = precompile_property!(T, :mixed, Tuple{Int})
+    @test gaps(r) == none
+    @test r.result_type === Union{Nothing,Int}
+
+    # An unknown result type skips storage instead of running the body; naming it fills the gap.
+    r = precompile_property!(T, :opaque, Tuple{Int})
+    @test r.result_type === Any
+    @test gaps(r) == only_skipped(:store)
+    @test gaps(precompile_property!(T, :opaque, Tuple{Int}; result_types=(Int,))) == none
+    @test gaps(precompile_property!(T, :total, Tuple{}; result_types=(Integer,))) == only_skipped(:store)
+
+    # A keyword default of unknown type leaves the body's own signature unknown.
+    r = precompile_property!(T, :unknown, Tuple{Int})
+    @test gaps(r) == only_skipped(:body)
+    @test gaps(precompile_property!(T, :unknown, Tuple{Int}; kwargs=@NamedTuple{v::Int})) == none
+
+    # No call passes an abstract type, so code for one would be useless, though Julia accepts it.
+    r = precompile_property!(T, :loosely_typed, Tuple{Integer})
+    @test :call in r.skipped && :body in r.skipped && isempty(r.declined)
+    # An object's progress node of unknown type is a gap too, not an object without progress.
+    r = precompile_property!(T, :total, Tuple{}; owner_status=Any)
+    @test :progress in r.skipped && :body in r.skipped
+
+    # Julia declines a request that no single method answers, here an ambiguous cache policy.
+    DynamicObjects.iscached(::Any, ::Val{:loosely_typed}, ::Int) = false
+    r = precompile_property!(T, :loosely_typed, Tuple{Int})
+    @test gaps(r) == (; declined=[:body], skipped=Symbol[])
+
+    @test BODY_RUNS[] == 0 && CONSTRUCTED[] == 0
+
+    @test_throws ArgumentError precompile_property!(T, :missing_name, Tuple{Int})
+    @test_throws ArgumentError precompile_property!(T, :language, Tuple{})
+    @test_throws ArgumentError precompile_property!(T, :base, Tuple{})
+    @test_throws ArgumentError precompile_property!(T, :item, Tuple{String})
+
+    # The positive control for the counters: the calls themselves do run the bodies.
+    object = T(1; __status__=nothing)
+    @test object.item(7; lang="de") == "de810" && BODY_RUNS[] == 1
+end
+
+# An accepted request proves nothing about the signature it named: a wrong one is accepted
+# too. So build a package image with and without the requests, and compare what Julia
+# compiles when each call is then made for the first time.
+@testitem "a precompiled indexed call compiles no method of its owner" tags=[:core] begin
+    using DynamicObjects
+
+    dir, depot = mktempdir(), mktempdir()
+    catalog = """
+        @dynamicstruct struct TracedCatalog
+            base::Int
+            language = "en"
+            "Item \$i in \$lang."
+            item(i::Int; lang=language, limit=10) = string(lang, i + base, limit)
+            total() = base + 1
+            @fresh live(i::Int; scale=2.0) = scale * i + base
+            mixed(i::Int) = i > base ? i : nothing
+            opaque(i::Int) = Base.inferencebarrier(i)
+            options(i::Int; rest...) = i + length(rest)
+            @queued queued(i::Int) = i + base
+        end
+    """
+    # Objects with and without progress, as `Catalog(1)` and `Catalog(1; __status__=nothing)`.
+    requests = """
+        for owner_status in (nothing, Nothing), (name, args, options) in (
+                (:item, Tuple{Int}, (; kwargs=@NamedTuple{lang::String})),
+                (:item, Tuple{Int}, (; kwargs=@NamedTuple{lang::String}, fresh=true)),
+                (:item, Tuple{Int}, (;)), (:total, Tuple{}, (;)), (:live, Tuple{Int}, (;)),
+                (:mixed, Tuple{Int}, (;)), (:opaque, Tuple{Int}, (; result_types=(Int,))),
+                (:options, Tuple{Int}, (; kwargs=@NamedTuple{a::Int})), (:queued, Tuple{Int}, (;)))
+            r = DynamicObjects.precompile_indexed_property!(TracedCatalog, name, args; owner_status, options...)
+            isempty(r.declined) && isempty(r.skipped) || error("incomplete: \$name \$r")
+        end
+    """
+    for (name, body) in ("PlainCatalogs" => catalog, "RequestedCatalogs" => catalog * requests)
+        write(joinpath(dir, "$name.jl"), "module $name\nusing DynamicObjects\n$body\nend\n")
+    end
+    calls = raw"""
+        const CALLS = [
+            "item(; lang)" => (:item, o -> o.item(7; lang="de")),
+            "fresh item(; lang)" => (:item, o -> fresh(o.item, 7; lang="de")),
+            "item" => (:item, o -> o.item(8)), "total" => (:total, o -> o.total()),
+            "live" => (:live, o -> o.live(7)), "mixed" => (:mixed, o -> o.mixed(7)),
+            "opaque" => (:opaque, o -> o.opaque(7)),
+            "options" => (:options, o -> o.options(7; a=1)), "queued" => (:queued, o -> o.queued(7)),
+        ]
+        # Compiled before the first marker, which then cannot split a traced line.
+        marker(text) = (write(stderr, text); flush(stderr))
+        marker("\n")
+        for (progress, object) in ("progress" => TracedCatalog(1),
+                                   "none" => TracedCatalog(1; __status__=nothing))
+            object.language
+            for (label, (name, call)) in CALLS
+                getproperty(object, name)   # the wrapper, which an object builds once
+                begun, ended = "CALL $progress $label\n", "DONE\n"
+                marker(begun)
+                Base.invokelatest(call, Base.inferencebarrier(object))
+                marker(ended)
+            end
+        end
+    """
+    project = dirname(Base.active_project())
+    path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
+    function traced(package)
+        script = joinpath(dir, "call_$package.jl")
+        write(script, """
+            pushfirst!(LOAD_PATH, $(repr(dir)))
+            using DynamicObjects, $package
+            const TracedCatalog = $package.TracedCatalog
+            $calls""")
+        # Coverage turns package images off, and with them the code the requests compiled.
+        cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
+                      --project=$project --trace-compile=stderr $script`, "JULIA_DEPOT_PATH" => path)
+        err = IOBuffer()
+        ok = success(pipeline(ignorestatus(cmd); stdout=devnull, stderr=err))
+        log = String(take!(err))
+        ok || println(log)
+        compiled = Pair{String,Vector{String}}[]
+        open_call = false
+        for line in eachline(IOBuffer(log))
+            if startswith(line, "CALL ")
+                push!(compiled, line[6:end] => String[])
+                open_call = true
+            elseif line == "DONE"
+                open_call = false
+            elseif open_call && occursin("TracedCatalog", line) && !startswith(line, "precompile(Tuple{Main.")
+                push!(last(last(compiled)), line)   # not the script's own caller
+            end
+        end
+        ok, compiled
+    end
+
+    # Two processes that share nothing but DynamicObjects' image, so they run together.
+    (plain_ok, plain), (ok, requested) = asyncmap(traced, ("PlainCatalogs", "RequestedCatalogs"))
+    @test plain_ok && ok
+    @test length(plain) == length(requested) == 18
+    @test all(!isempty ∘ last, plain[1:9])   # the positive control: without requests, every call compiles
+    for (label, lines) in requested
+        @test (label, lines) == (label, String[])
+    end
+end
