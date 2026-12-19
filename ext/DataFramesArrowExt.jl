@@ -1,6 +1,12 @@
 module DataFramesArrowExt
 
 using DynamicObjects, Arrow, DataFrames
+@static if pkgversion(Arrow) >= v"3"
+    using MappedArrays: ReadonlyMappedArray
+    using Arrow.DataStrings: DataString
+    using Arrow.Dates: DateTime, Millisecond, Period, TimeType
+    using Arrow.Durations: Timestamp
+end
 
 # Arrow-backed `@mmap` for a `DataFrame` property. Slots under the existing
 # `:mmap` disk-format token by value-type dispatch — no new marker, no macro
@@ -11,24 +17,152 @@ using DynamicObjects, Arrow, DataFrames
 # over the core `::AbstractArray` / `::Type{<:AbstractArray}` / `::Any` methods
 # (DataFrame and AbstractArray are disjoint).
 #
-# `copycols=false` keeps the columns as Arrow's memory-mapped, read-only
-# vectors (mutation faults with ReadOnlyMemoryError) — the same PROT_READ
-# contract as the array `@mmap` path. The columns live in the OS page cache,
-# not the GC heap.
+# The loaded columns are read-only views of the memory-mapped file (assigning
+# into one is an error) — the same contract as the array `@mmap` path. Their
+# data lives in the OS page cache, not the GC heap.
 #
 # This method is also what makes a `DataFrame` eligible for governed automatic
 # mmap: DO checks for a type's own `save` method. A `SubDataFrame` has none (and
 # would reload as a `DataFrame`), so it serializes, keeping its type.
 DynamicObjects.save(::Val{:mmap}, path::AbstractString, df::DataFrame) =
-    Arrow.write(path, df)
+    _write_frame(path, df)
 
-# `Arrow.Table` returns an empty 0-column table — it does NOT throw — when
-# handed a non-Arrow file (e.g. a stale Serialization `.sjl` left at the same
-# cache_path by a prior `@cached` version of this property). Without a guard,
-# DO's disk-cache load-failure catch (DynamicObjects.jl:1583-1591) never fires
-# and the empty table is served as a valid cache hit. Validate the Arrow file
-# magic (b"ARROW1") and throw on mismatch — mirroring the raw mmap path's
-# `_mmap_read_header` DOMM check — so the stale file is rm'd and recomputed.
+# A frame must come back from the cache with the element types it was saved with:
+# callers dispatch on them, `canonical_hash` covers them, and automatic storage
+# promises not to change a value's type.
+#
+# Arrow 2 and Arrow 3 misread some of each other's columns, without an error. So a
+# file written through Arrow 3 is marked, and what the other version could misread
+# is recomputed.
+const _ARROW3_MARK = "DynamicObjects" => "Arrow 3"
+function _arrow3_wrote(table)
+    metadata = Arrow.getmetadata(table)
+    metadata !== nothing && get(metadata, first(_ARROW3_MARK), "") == last(_ARROW3_MARK)
+end
+
+@static if pkgversion(Arrow) < v"3"
+
+# Arrow 2 restores the saved element types itself.
+_write_frame(path, df) = Arrow.write(path, df)
+function _read_frame(path)
+    table = Arrow.Table(path)
+    _arrow3_wrote(table) && error("@mmap DataFrame: $path was written through Arrow 3, which stores e.g. UUID and Day columns in a way Arrow $(pkgversion(Arrow)) misreads; throwing so DynamicObjects recomputes.")
+    DataFrame(table; copycols=false)
+end
+
+else
+
+# One batch holds every row, so each loaded column is one contiguous view. By
+# default Arrow splits a longer frame and reads its columns back in chunks.
+function _write_frame(path, df)
+    bad = [n for n in names(df) if !_restores(df[!, n])]
+    isempty(bad) || error("@mmap DataFrame: Arrow $(pkgversion(Arrow)) cannot restore column $(join(bad, ", ")): it loses tuples, records and Dicts that hold a type it labels, such as Symbol, UUID, Char or Day, and tuples that hold `missing`. Store this property with `@cached` instead.")
+    Arrow.write(path, df; batchsize=max(nrow(df), 1), metadata=[_ARROW3_MARK])
+end
+
+# Arrow 3 reads a tuple, record or `Dict` back as a plain list when a value inside it
+# carries a type label, and a tuple also when it can hold `missing`. In a file that
+# Arrow 2 wrote, dates and times carry a label too, and the list does not say what
+# it was; so a nested column of such a file is recomputed.
+const _NESTED = Union{AbstractVector,AbstractDict,NamedTuple,Tuple}
+_is_nested(T) = any(Base.uniontypes(nonmissingtype(T))) do t
+    t !== Union{} && (t <: _NESTED || isabstracttype(t))
+end
+
+# Whether `c` will be read back with the same nesting, found by writing one row, or
+# every row if the element type is abstract and says nothing about the values.
+const _FLAT = Union{Missing,Number,AbstractString,AbstractChar,Symbol,TimeType,Period}
+function _restores(c)
+    S = eltype(c)
+    S <: _FLAT && return true
+    rows = first(c, 1)
+    if isabstracttype(nonmissingtype(S))
+        rows = c
+        S = mapreduce(typeof, (a, b) -> Union{a,b}, c; init=Union{})
+    end
+    io = IOBuffer()
+    Arrow.write(io, (; rows))
+    _same_nesting(S, eltype(Arrow.Table(take!(io))[1]))
+end
+function _same_nesting(S, R)
+    S, R = nonmissingtype(S), nonmissingtype(R)
+    (S === Union{} || R === Union{}) && return true
+    S isa Union && return !_is_nested(S) && !_is_nested(R)
+    for K in (AbstractVector, AbstractDict, NamedTuple, Tuple)
+        S <: K && return R <: K && all(splat(_same_nesting), zip(_inner(S), _inner(R)))
+    end
+    !(R <: Vector || isabstracttype(R))   # e.g. a struct, which comes back as a record
+end
+_inner(T) = T <: AbstractVector ? (eltype(T),) : T <: AbstractDict ? (keytype(T), valtype(T)) : fieldtypes(T)
+
+# Automatic storage serializes a frame that Arrow cannot restore or write.
+DynamicObjects._automatic_mmap_eligible(df::DataFrame) =
+    try all(_restores, eachcol(df)) catch; false end
+
+# Arrow 3 reads strings, timestamps and nested values as types of its own. Its
+# conversions (`stringtype=String`, `select=[:at => DateTime]`) copy the whole
+# column onto the heap, so convert each value as it is read instead. (Arrow 3
+# itself keeps 16 bytes per string in memory; the text stays in the file.)
+_saved_value(x) = x
+_saved_value(x::DataString) = String(x)
+_saved_value(x::Timestamp{Millisecond}) = DateTime(x)   # what a `DateTime` is written as
+_saved_value(x::Arrow.ListValue) = _saved_column(x)
+_saved_value(x::Tuple) = map(_saved_value, x)
+_saved_value(x::T) where {T<:NamedTuple} = _saved_type(T)(map(_saved_value, Tuple(x)))
+_saved_value(x::T) where {T<:Arrow.MapValue} =
+    _saved_type(T)(_owned_value(k) => _owned_value(v) for (k, v) in x)
+# A `Dict` is rebuilt in memory, and so are the lists in it.
+_owned_value(x) = _saved_value(x)
+_owned_value(x::Arrow.ListValue{T}) where {T} = _owned_type(T)[_owned_value(y) for y in x]
+
+# The types those functions return. Spelled out, because inference gives up on a
+# record in a record. Foldable, so that reading a value needs no type computation.
+Base.@assume_effects :foldable _saved_type(T) =
+    T isa Union ? Union{_saved_type(T.a),_saved_type(T.b)} :
+    T === Union{} ? T :
+    T === DataString ? String :
+    T === Timestamp{Millisecond} ? DateTime :
+    T <: Arrow.ListValue ? _list_type(T, _saved_type(eltype(T))) :
+    T <: Arrow.MapValue ? Dict{_owned_type(keytype(T)),_owned_type(valtype(T))} :
+    T <: NamedTuple ? NamedTuple{fieldnames(T),_saved_type(Tuple{fieldtypes(T)...})} :
+    T <: Tuple ? Tuple{map(_saved_type, fieldtypes(T))...} : T
+Base.@assume_effects :foldable _owned_type(T) =
+    T isa Union ? Union{_owned_type(T.a),_owned_type(T.b)} :
+    T !== Union{} && T <: Arrow.ListValue ? Vector{_owned_type(eltype(T))} : _saved_type(T)
+_list_type(L, S) = S === eltype(L) ? L : _mapped_type(L, S)
+_mapped_type(L, S) = ReadonlyMappedArray{S,1,L,_Saved{S}}
+
+struct _Saved{T} <: Function end
+(::_Saved{T})(x) where {T} = _saved_value(x)::T
+
+function _saved_column(c::AbstractVector)
+    S = _saved_type(eltype(c))
+    S === eltype(c) ? c : _mapped_type(typeof(c), S)(_Saved{S}(), c)
+end
+
+function _read_frame(path)
+    # `mmap=true`: Arrow 3 reads a path into memory on Windows unless told otherwise.
+    table = Arrow.Table(path; mmap=true)
+    columns = AbstractVector[table[i] for i in 1:length(names(table))]
+    bad = _arrow3_wrote(table) ? [] : [n for (n, c) in zip(names(table), columns) if _is_nested(eltype(c))]
+    isempty(bad) || error("@mmap DataFrame: $path was written through Arrow 2, and Arrow $(pkgversion(Arrow)) can misread its nested column $(join(bad, ", ")); throwing so DynamicObjects recomputes.")
+    # For a pooled column `stringtype=String` converts only the distinct values, and
+    # the column keeps the pool that grouping uses, which a converting view would hide.
+    pooled = findall(c -> c isa Arrow.DictEncoded, columns)
+    if !isempty(pooled)
+        strings = Arrow.Table(path; mmap=true, stringtype=String, select=pooled)
+        for (k, i) in enumerate(pooled)
+            columns[i] = strings[k]
+        end
+    end
+    DataFrame(map!(_saved_column, columns, columns), names(table); copycols=false)
+end
+
+end # Arrow version
+
+# Checked before parsing: a wrong or truncated cache file (a stale Serialization
+# `.sjl` left at the same path, a disk that filled mid-write) must throw, so that
+# DO deletes it and recomputes.
 const _ARROW_MAGIC = (0x41, 0x52, 0x52, 0x4f, 0x57, 0x31)  # b"ARROW1"
 
 # `@mmap df = …` with NO `::DataFrame` annotation: the disk path calls
@@ -47,18 +181,14 @@ function DynamicObjects.load(::Val{:mmap}, path::AbstractString, ::Type{DataFram
         magic = ntuple(_ -> eof(io) ? 0x00 : read(io, UInt8), 6)
         magic == _ARROW_MAGIC ||
             error("@mmap DataFrame: $path is not an Arrow file (bad magic $magic, expected b\"ARROW1\") — likely a stale cache in a different format; throwing so DynamicObjects recomputes.")
-        # An Arrow IPC file repeats the magic AFTER its footer, so a truncated file
-        # keeps the leading magic and loses the trailing one. `Arrow.Table` does NOT
-        # throw on that — it silently yields a 0-row table (measured), which the disk
-        # cache would then serve as a valid hit: empty draws, no warning. Arrow also
-        # mmaps and `unsafe_wrap`s buffers at offsets read from the (now missing)
-        # footer, which is a fault waiting to happen. Reject before parsing.
+        # An Arrow IPC file repeats the magic after its footer, so a truncated file
+        # keeps the leading magic and loses the trailing one.
         seek(io, fsz - length(_ARROW_MAGIC))
         tail = ntuple(_ -> read(io, UInt8), 6)
         tail == _ARROW_MAGIC ||
             error("@mmap DataFrame: $path is truncated — missing the trailing b\"ARROW1\" magic (found $tail). A partial cache file (e.g. the disk filled mid-write); it will be deleted and recomputed.")
     end
-    DataFrame(Arrow.Table(path); copycols=false)
+    _read_frame(path)
 end
 
 # Content-canonical hash key for a bare `DataFrame` in `hash_fields`. Without

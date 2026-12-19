@@ -226,10 +226,10 @@ uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.6.0"
 
 [[deps.DynamicObjects]]
-deps = ["FileWatching", "Malt", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
+deps = ["FileWatching", "Malt", "MappedArrays", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
 path = ".."
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
-version = "0.5.64"
+version = "0.5.73"
 
     [deps.DynamicObjects.extensions]
     DataFramesArrowExt = ["Arrow", "DataFrames"]
@@ -502,9 +502,16 @@ version = "0.5.17"
 
 [[deps.Malt]]
 deps = ["Distributed", "Logging", "RelocatableFolders", "Serialization", "Sockets"]
-git-tree-sha1 = "3b0e05e491f2b32da90009fc6669ab8281d64533"
+git-tree-sha1 = "7ec84d85a91b2adb63381898bc543b64deb66fa0"
+repo-rev = "ca7ef5b85aba45fd4bae96fefb79195159dff9a3"
+repo-url = "https://github.com/nsiccha/Malt.jl.git"
 uuid = "36869731-bdee-424d-aa32-cab38c994e3b"
 version = "1.5.0"
+
+[[deps.MappedArrays]]
+git-tree-sha1 = "0ee4497a4e80dbd29c058fcee6493f5219556f40"
+uuid = "dbb5928d-eab1-5f90-85c2-b9b0edb7c900"
+version = "0.4.3"
 
 [[deps.Markdown]]
 deps = ["Base64"]

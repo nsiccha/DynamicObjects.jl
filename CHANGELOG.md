@@ -14,6 +14,27 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.73
+
+- `@mmap` DataFrames work with Arrow 3 as well as Arrow 2 (`[compat] Arrow = "2, 3"`),
+  and no longer need a fork of Arrow. Cache files that Arrow 2 wrote stay valid with
+  Arrow 3, except that a frame with a list, tuple, record or `Dict` column is recomputed.
+  Arrow 2 recomputes every frame that Arrow 3 wrote.
+  CategoricalArrays releases after 0.10.8 accept only Arrow 2, so a project that uses
+  one stays on Arrow 2. With Arrow 3 a categorical column comes back as `String`.
+- With Arrow 3, a loaded `@mmap` DataFrame keeps the element types it was saved with:
+  `String`, `DateTime` and `Dict` values do not become Arrow 3's own types. They are
+  converted as they are read, so text stays in the mapped file; Arrow 3 itself keeps 16
+  bytes per string in memory.
+- **Breaking** once a project moves to Arrow 3: a declared `@mmap` DataFrame with a
+  string that is not valid UTF-8 fails to save. So does one with a tuple, record or
+  `Dict` column that holds a type Arrow stores with a label, such as `Symbol`, `UUID`,
+  `Char` or `Day`, or with tuples that can hold `missing`. Store the property with
+  `@cached` instead.
+- With Arrow 3, assigning into a column of a loaded `@mmap` DataFrame is still an error,
+  but no longer a `ReadOnlyMemoryError`. Copy the frame to change it.
+- New dependency: MappedArrays.
+
 ## 0.5.72
 
 - `DynamicObjects.precompile_indexed_property!(T, name, args; kwargs, fresh)` asks
