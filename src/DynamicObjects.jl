@@ -793,9 +793,9 @@ end
 # in a struct body is that struct's *standalone* default.
 compute_property(o, ::Val{:__status__}) = Treebars.initialize_progress!(:state; description="")
 compute_property(o, ::Val{:__strict__}) = true
-compute_property(o, ::Val{:__substatus__}, name, args...; kwargs...) =
+compute_property(o, ::Val{:__substatus__}, name, args::Vararg{Any,N}; kwargs...) where {N} =
     _default_substatus(o.__status__, o, name, args...; kwargs...)
-_default_substatus(status, o, name, args...; kwargs...) = nothing
+_default_substatus(status, o, name, args::Vararg{Any,N}; kwargs...) where {N} = nothing
 
 # ── Magic-property deprecations (2026-07-07, decision 2canrl) ──────────────
 # The data-side auto-properties were renamed to the dunder namespace and
@@ -951,7 +951,7 @@ end
 # node made before its computation runs — DO's compute paths pass it and start the node
 # (`_start_substatus!`) when the body begins, so a computation waiting for an executor or a
 # job-queue slot does not look like running work. The default creates a running node.
-function _default_substatus(status::Treebars.ProgressNode, o, name, args...; transient=true, __pending__=false, kwargs...)
+function _default_substatus(status::Treebars.ProgressNode, o, name, args::Vararg{Any,N}; transient=true, __pending__=false, kwargs...) where {N}
     # Gate the label PER CALL SIGNATURE: `_is_property_documented` dispatches on
     # `args...` (one method emitted per declaration — `true` if documented,
     # `false` if not), so a property with multiple signatures resolves its OWN
@@ -1152,7 +1152,11 @@ end
 # (default `false`, emitted `true` per `@fresh` prop) routes it to the uncached
 # `fresh` (= `_computeproperty`) instead. `name` is a type param and
 # `_never_cache` returns a constant `Bool`, so the branch constant-folds.
-(ip::IndexableProperty{name})(indices...; kwargs...) where {name} =
+# `Vararg{Any,N}` specializes the indexed-call pipeline on exact argument count so 2+
+# positional arguments do not widen to `(arg1, Vararg{Any})`, which otherwise breaks
+# inlining/precompilation across `memoize!`, `_memoize_linked!`, `fresh`, `_computeproperty`,
+# `_computeproperty_body`, and `_default_substatus` (snag precompile-index-146f8706).
+(ip::IndexableProperty{name})(indices::Vararg{Any,N}; kwargs...) where {name,N} =
     _never_cache(ip.o, Val(name)) ? fresh(ip, indices...; kwargs...) :
                                     memoize!(ip, indices...; kwargs...)
 """
@@ -1180,7 +1184,7 @@ For two-phase access (returning a [`Pending`](@ref) handle while computing) on
 call-site in `maybememoize!(callee, args...; kwargs...)` so cached IPs and
 plain functions can share the same syntax.
 """
-memoize!(ip::IndexableProperty{name}, args...; fetch=Base.fetch, kwargs...) where {name} = begin
+memoize!(ip::IndexableProperty{name}, args::Vararg{Any,N}; fetch=Base.fetch, kwargs...) where {name,N} = begin
     args_key = _memo_key(args, (;kwargs...))
     rv = get!(ip.cache, args_key) do
         # Compute via `_computeproperty` directly, NOT the call form `ip(args...)`:
@@ -1207,7 +1211,7 @@ The bare call form `o.prop(args...; kwargs...)` caches by default; use
 when you specifically need to recompute and bypass the cache entirely (no read,
 no store).
 """
-fresh(ip::IndexableProperty{name}, args...; kwargs...) where {name} =
+fresh(ip::IndexableProperty{name}, args::Vararg{Any,N}; kwargs...) where {name,N} =
     _fresh_through(property_executor(ip.o, Val(name)),
                    _FreshCompute(ip.o, name, args, (; kwargs...), nothing))
 include("process_memory.jl")
@@ -1609,12 +1613,12 @@ n_running(c::AbstractThreadsafeDict) = lock(c.lock) do; length(c.computing); end
 Base.show(io::IO, c::ThreadsafeDict{K,V}) where {K,V} = lock(c.lock) do
     print(io, "ThreadsafeDict{", K, ",", V, "}(", length(c.cache), " cached, ", length(c.computing), " running)")
 end
-memoize!(ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices...; fetch=Base.fetch, retry_failed=true, kwargs...) where {name} =
+memoize!(ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {name,N} =
     _memoize_linked!(nothing, ip, indices...; fetch, retry_failed, kwargs...)
 # `memoize!` whose blocking computation or wait also shows under `link` (see `get!`): the
 # memoized call a threaded read makes (`_call_threaded`).
-_memoize_linked!(link, ip::IndexableProperty, indices...; kwargs...) = memoize!(ip, indices...; kwargs...)
-_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices...; fetch=Base.fetch, retry_failed=true, kwargs...) where {name} = begin
+_memoize_linked!(link, ip::IndexableProperty, indices::Vararg{Any,N}; kwargs...) where {N} = memoize!(ip, indices...; kwargs...)
+_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {name,N} = begin
     (;o, cache) = ip
     t0 = _trace_clock()   # traced hits include key construction and hashing
     args_key = _memo_key(indices, (;kwargs...))
@@ -3218,7 +3222,7 @@ end
 # Every computation of a property goes through here: memoized, fresh, or loaded from disk.
 # Under an active compute trace it runs as a traced computation (`_traced_compute`); a
 # publish guard on this task means a memoized computation.
-_computeproperty(o, name, indices...; __status__=nothing, kwargs...) = begin
+_computeproperty(o, name, indices::Vararg{Any,N}; __status__=nothing, kwargs...) where {N} = begin
     scope = _trace_scope()
     (scope === nothing || !_traced_name(name)) &&
         return _computeproperty_body(o, name, indices...; __status__, kwargs...)
@@ -3226,7 +3230,7 @@ _computeproperty(o, name, indices...; __status__=nothing, kwargs...) = begin
         _computeproperty_body(o, name, indices...; __status__, kwargs...)
     end
 end
-_computeproperty_body(o, name, indices...; __status__=nothing, kwargs...) = begin
+_computeproperty_body(o, name, indices::Vararg{Any,N}; __status__=nothing, kwargs...) where {N} = begin
     vname = Val(name)
     guard = _publish_guard(; take=true)   # this computation's own, if memoized
     isnothing(__status__) && name != :__status__ && (__status__ = getorcomputeproperty(o, :__status__))
@@ -5599,7 +5603,7 @@ Return a human-readable description for the property `name` with the given argum
 Override generated per-property when a docstring is present in @dynamicstruct.
 Default: "name(arg1,arg2,...; k1=v1,k2=v2)" — kwargs section is omitted when empty.
 """
-_property_description(o, ::Val{name}, args...; kwargs...) where {name} = begin
+_property_description(o, ::Val{name}, args::Vararg{Any,N}; kwargs...) where {name,N} = begin
     # Bubble: if `name` is a registered nested-struct property and the
     # nested type carries a user docstring, use that as the description.
     # Inline `@struct child = begin "doc" … end` declarations emit their
@@ -5685,7 +5689,7 @@ behavior, and the per-signature fix rolls in as each is naturally re-expanded.
 Distinct from `property_doc(info)`, which reads a single meta entry — this
 dispatches on the actual call signature.
 """
-_is_property_documented(o, ::Val{name}, args...; kwargs...) where {name} =
+_is_property_documented(o, ::Val{name}, args::Vararg{Any,N}; kwargs...) where {name,N} =
     !isnothing(property_doc(metafirst(typeof(o), name)))
 is_generated_property(o, name) = false
 is_indexed_property(o, name) = false
@@ -6931,8 +6935,15 @@ constructs differently — a constructor argument read rebound context — stays
 the view's own. Inline `@struct` children are resolved on the source by
 `_inline_child` instead.
 """
-_adopt_source_child(o, name, key, child) = hasfield(typeof(o), :cache) ?
-    _adopt_source_child(getfield(o, :cache), o, name, key, child) : child
+# Guard the remount-only dispatch inline: `o.cache` is typed abstract `PropertyCache`, so
+# calling the 5-arg method unconditionally forces a runtime dispatch on ordinary objects
+# whenever `typeof(o)` declares any nested child (`_nested_struct_type` non-nothing).
+function _adopt_source_child(o, name, key, child)
+    hasfield(typeof(o), :cache) || return child
+    pc = getfield(o, :cache)
+    pc isa PropertyCache{<:MountedThreadsafeDict} ?
+        _adopt_source_child(pc, o, Val(name), key, child) : child
+end
 _adopt_source_child(_, o, name, key, child) = child
 _adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, name::Symbol, key, child) =
     _adopt_source_child(pc, o, Val(name), key, child)

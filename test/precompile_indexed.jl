@@ -197,3 +197,110 @@ end
         @test (label, lines) == (label, String[])
     end
 end
+
+# snag precompile-index-146f8706 (and co-report c4757286-b457-4719-ac42-5b27ec2941d6):
+# 2+ positional arguments widened to `Vararg{Any}` across the call pipeline (leaving
+# `_indexed_compute`, `fresh`'s keyword body, `memoize!`, and order-dependent 1-arg
+# `_computeproperty` gaps); owners with a nested child dynamically dispatched to 5-arg
+# `_adopt_source_child`; and progress-only `fresh` calls missed `_computeproperty_body`
+# with `__status__::Nothing` (masked when a test also precompiled `owner_status=Nothing`).
+@testitem "precompiled multi-arg, nested-child, and progress-only fresh calls compile nothing" tags=[:core] begin
+    using DynamicObjects
+
+    dir, depot = mktempdir(), mktempdir()
+    catalog = """
+        struct RouteVerb{V} end
+        @dynamicstruct struct MultiCatalog
+            base::Int
+            language = "en"
+            @struct child = begin
+                value = base + 1
+            end
+            one(v::RouteVerb{:GET}) = string(v, base)
+            "Two \$v \$i."
+            two(v::RouteVerb{:GET}, i::Int) = string(v, i + base)
+            two_kw(v::RouteVerb{:GET}, i::Int; lang=language) = string(lang, i + base)
+            three(v::RouteVerb{:GET}, i::Int, s::String) = string(s, i + base)
+            save(v::RouteVerb{:POST}, i::Int) = string("saved ", i + base)
+            save1(v::RouteVerb{:POST}) = string("saved1 ", base)
+            @fresh live_two(v::RouteVerb{:POST}, i::Int) = string("live ", i + base)
+        end
+    """
+    # Only `owner_status=nothing` (progress enabled): do not also precompile `Nothing`, so
+    # fresh calls must supply `_computeproperty_body(..., __status__::Nothing)` themselves.
+    # Request 2-arg `save` before 1-arg `save1` to catch `Vararg{Any}` subsumption.
+    requests = """
+        for (name, args, options) in (
+                (:one, Tuple{RouteVerb{:GET}}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:two, Tuple{RouteVerb{:GET}, Int}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:two_kw, Tuple{RouteVerb{:GET}, Int}, (;)),
+                (:three, Tuple{RouteVerb{:GET}, Int, String}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:save, Tuple{RouteVerb{:POST}, Int}, (; fresh=true)),
+                (:save1, Tuple{RouteVerb{:POST}}, (; fresh=true)),
+                (:live_two, Tuple{RouteVerb{:POST}, Int}, (;)))
+            r = DynamicObjects.precompile_indexed_property!(MultiCatalog, name, args; options...)
+            isempty(r.declined) && isempty(r.skipped) || error("incomplete: \$name \$r")
+        end
+    """
+    for (name, body) in ("PlainMulti" => catalog, "RequestedMulti" => catalog * requests)
+        write(joinpath(dir, "$name.jl"), "module $name\nusing DynamicObjects\n$body\nend\n")
+    end
+    calls = raw"""
+        const CALLS = [
+            "one(fetch)" => (:one, o -> o.one(RouteVerb{:GET}(); fetch=Base.fetch)),
+            "two(fetch) splat" => (:two, o -> begin
+                p = Base.inferencebarrier(o.two)
+                a = Any[RouteVerb{:GET}(), 3]
+                p(a...; fetch=Base.fetch)
+            end),
+            "two_kw" => (:two_kw, o -> o.two_kw(RouteVerb{:GET}(), 3)),
+            "three(fetch)" => (:three, o -> o.three(RouteVerb{:GET}(), 3, "x"; fetch=Base.fetch)),
+            "fresh save" => (:save, o -> fresh(o.save, RouteVerb{:POST}(), 2)),
+            "fresh save1" => (:save1, o -> fresh(o.save1, RouteVerb{:POST}())),
+            "live_two" => (:live_two, o -> o.live_two(RouteVerb{:POST}(), 2)),
+        ]
+        const TRACE = only(ARGS)
+        object = MultiCatalog(1)
+        object.language
+        for (label, (name, call)) in CALLS
+            getproperty(object, name)
+            from = filesize(TRACE)
+            Base.invokelatest(call, Base.inferencebarrier(object))
+            println("CALL\t$label\t$from\t$(filesize(TRACE))")
+        end
+    """
+    project = dirname(Base.active_project())
+    path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
+    function traced(package)
+        script, trace = joinpath(dir, "call_$package.jl"), joinpath(dir, "$package.trace")
+        write(script, """
+            pushfirst!(LOAD_PATH, $(repr(dir)))
+            using DynamicObjects, $package
+            const MultiCatalog = $package.MultiCatalog
+            const RouteVerb = $package.RouteVerb
+            $calls""")
+        cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
+                      --project=$project --trace-compile=$trace $script $trace`, "JULIA_DEPOT_PATH" => path)
+        out, err = IOBuffer(), IOBuffer()
+        ok = success(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+        ok || println(String(take!(err)))
+        bytes = isfile(trace) ? read(trace) : UInt8[]
+        compiled = Pair{String,Vector{String}}[]
+        for row in eachline(IOBuffer(take!(out)))
+            startswith(row, "CALL\t") || continue
+            _, label, from, to = split(row, '\t')
+            lines = collect(eachline(IOBuffer(bytes[parse(Int, from)+1:parse(Int, to)])))
+            filter!(l -> occursin("MultiCatalog", l) && !startswith(l, "precompile(Tuple{Main."), lines)
+            push!(compiled, label => lines)
+        end
+        ok, compiled
+    end
+
+    (plain_ok, plain), (ok, requested) = asyncmap(traced, ("PlainMulti", "RequestedMulti"))
+    @test plain_ok && ok
+    @test length(plain) == length(requested) == 7
+    @test all(!isempty ∘ last, plain)   # positive control: without requests, every call compiles
+    for (label, lines) in requested
+        @test (label, lines) == (label, String[])
+    end
+end
