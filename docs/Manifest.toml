@@ -229,7 +229,7 @@ version = "1.6.0"
 deps = ["FileWatching", "Malt", "MappedArrays", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
 path = ".."
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
-version = "0.5.74"
+version = "0.5.75"
 
     [deps.DynamicObjects.extensions]
     DataFramesArrowExt = ["Arrow", "DataFrames"]

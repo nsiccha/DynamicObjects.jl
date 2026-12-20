@@ -14,6 +14,16 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.75
+
+- `DynamicObjects.precompile_indexed_property!` no longer throws `Tuple field type
+  cannot be Union{}` for a memoized call that always throws, such as
+  `boom(i::Int) = error("always")`. It requests the call's other steps and returns the
+  report, with `result_type` `Union{}` and no `:store` step: such a call never stores a
+  value, so nothing is missing. `Union{}` in `result_types` is ignored in the same way.
+  A `__status__`, `__substatus__` or `property_executor` that always throws no longer
+  stops it either: the steps that need its value are reported as `skipped`.
+
 ## 0.5.74
 
 - `@mmap` DataFrames work with Arrow 3 as well as Arrow 2 (`[compat] Arrow = "2, 3"`),

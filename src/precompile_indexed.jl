@@ -29,21 +29,22 @@ DynamicObjects.precompile_indexed_property!(Catalog, :item, Tuple{Int};
   constructed with `__status__=nothing`.
 - `result_types` lists the concrete types the property can return. By default Julia infers them.
 
-Returns a `NamedTuple` with the inferred `result_type` (`Any` when Julia cannot infer one)
-and three vectors of steps, `accepted`, `declined` and `skipped`. Each step that applies to
-the call is in exactly one of them:
+Returns a `NamedTuple` with the inferred `result_type` (`Any` when Julia cannot infer one,
+`Union{}` when the call always throws) and three vectors of steps, `accepted`, `declined`
+and `skipped`. Each step that applies to the call is in exactly one of them:
 
 - `:call`: the call itself;
 - `:lookup`: building the memory key and looking it up (memoized calls);
 - `:progress`: creating the call's progress node, or reading the object's;
 - `:body`: the property's body with its keyword defaults;
-- `:store`: storing a result of each result type in memory (memoized calls).
+- `:store`: storing a result of each result type in memory (memoized calls). It does not
+  apply to a call that always throws, which returns nothing to store.
 
 A step is `declined` when Julia refused at least one of its requests. It is `skipped` when a
 type it needs is not concrete, because Julia would compile code that no call uses: an abstract
 type in `args` or `kwargs`, a result type (`:store`), a keyword default (`:body`) or a progress
-node (`:progress`, `:body`) that Julia cannot infer. To require full coverage, check that both
-vectors are empty:
+node (`:progress`, `:body`) that Julia cannot infer. A keyword default or progress node that
+always throws has no type either. To require full coverage, check that both vectors are empty:
 
 ```julia
 report = DynamicObjects.precompile_indexed_property!(Catalog, :item, Tuple{Int})
@@ -51,9 +52,9 @@ isempty(report.declined) && isempty(report.skipped) || error("incomplete: \$repo
 ```
 
 An accepted request does not promise that a later call compiles nothing. Functions the body
-calls through dynamic dispatch, reading and writing `@cached` and `@mmap` files, and calls
-on a [`remount`](@ref) view are not covered. Throws an `ArgumentError` when `T` has no
-indexed property `name` that accepts `args`.
+calls through dynamic dispatch, reading and writing `@cached` and `@mmap` files, recording
+the failure of a call that throws, and calls on a [`remount`](@ref) view are not covered.
+Throws an `ArgumentError` when `T` has no indexed property `name` that accepts `args`.
 """
 function precompile_indexed_property!(T::Type, name::Symbol, args::Type{<:Tuple};
         kwargs::Type{<:NamedTuple}=@NamedTuple{}, fresh::Bool=false,
@@ -62,8 +63,8 @@ function precompile_indexed_property!(T::Type, name::Symbol, args::Type{<:Tuple}
     info = _checked_indexed_property(T, name, args)
     memoized = !(fresh || info.fresh)
     call = _IndexedCall(T, name, args, memoized ? _drop_keywords(kwargs, (:fetch, :retry_failed)) : kwargs)
-    owner_status = something(owner_status, _owner_status_type(T))
-    status = something(status, _body_status_type(call, owner_status, memoized))
+    owner_status = _or_any(something(owner_status, _owner_status_type(T)))
+    status = _or_any(something(status, _body_status_type(call, owner_status, memoized)))
     steps = OrderedDict{Symbol,Symbol}()
     if memoized
         _request_memoized_call!(steps, call, kwargs, owner_status, status)
@@ -137,9 +138,8 @@ function _request_memoized_call!(steps, c::_IndexedCall, kwargs, owner_status, s
     _request!(steps, :lookup, Tuple{typeof(_memo_key),c.args,K})
     _request!(steps, :lookup, Tuple{typeof(_peek_hit),cache,key})
     substatus = Base.promote_op(_indexed_substatus_f, c.owner, Val{c.name}, key)
-    executor = Base.promote_op(property_executor, c.owner, Val{c.name})
     compute = Base.promote_op(_indexed_compute, c.owner, Val{c.name}, key)
-    for E in Base.uniontypes(executor)
+    for E in _executor_types(c)
         selector = Base.promote_op(_declared_fetch, E, fetch)
         options = _add_keywords((; fetch=selector, substatus, retry_failed=Bool, trace_t0=UInt64,
                                    link=Nothing), @NamedTuple{})
@@ -173,7 +173,7 @@ function _request_fresh_call!(steps, c::_IndexedCall, explicit)
     _request!(steps, :call, explicit ? _signature(c.kwargs, typeof(fresh), _property(c), args...) :
                                        _signature(c.kwargs, _property(c), args...))
     compute = _FreshCompute{c.owner,c.args,c.kwargs}
-    for E in Base.uniontypes(Base.promote_op(property_executor, c.owner, Val{c.name}))
+    for E in _executor_types(c)
         _request!(steps, :call, Tuple{typeof(_fresh_through),E,compute})
     end
     _request!(steps, :body, _signature(_add_keywords((; __status__=Nothing), c.kwargs),
@@ -204,7 +204,13 @@ end
 
 # --- Types ------------------------------------------------------------------------------
 
+# Julia infers `Union{}` for code that always throws, and no signature can hold that type.
+# A step that needs the value is skipped, as for a value of unknown type.
+_or_any(R) = R === Union{} ? Any : R
+
 _owner_status_type(T) = Base.promote_op(compute_property, T, Val{:__status__})
+_executor_types(c::_IndexedCall) =
+    Base.uniontypes(_or_any(Base.promote_op(property_executor, c.owner, Val{c.name})))
 
 # The type of the progress node the body receives: its own, created under the object's
 # (`_indexed_substatus_f`), or the object's when the call creates none. The default
@@ -322,6 +328,8 @@ end
 # does not infer.
 function _request_store!(steps, c::_IndexedCall, result_types)
     isempty(result_types) && return _record!(steps, :store, :skipped)
+    # A call that always throws stores nothing, so it misses no request here.
+    result_types = [R for R in result_types if R !== Union{}]
     key, cache = _key_type(c), ThreadsafeDict{Any,Any}
     compute = Base.promote_op(_indexed_compute, c.owner, Val{c.name}, key)
     for R in result_types
