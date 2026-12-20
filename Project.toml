@@ -1,13 +1,14 @@
 name = "DynamicObjects"
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com> and contributors"]
-version = "0.5.73"
+version = "0.5.74"
 
 [deps]
 FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 OrderedCollections = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Malt = "36869731-bdee-424d-aa32-cab38c994e3b"
+MappedArrays = "dbb5928d-eab1-5f90-85c2-b9b0edb7c900"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 ScopedValues = "7e506255-f358-4e82-b7e4-beb19740aa63"
@@ -22,7 +23,6 @@ DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 DataFramesArrowExt = ["Arrow", "DataFrames"]
 
 [sources]
-Arrow = {url = "https://github.com/nsiccha/arrow-julia.git", rev = "78b93c0a1f9475dbf09143b037e1ec2ea58012a9"}
 Malt = {url = "https://github.com/nsiccha/Malt.jl.git", rev = "ca7ef5b85aba45fd4bae96fefb79195159dff9a3"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
@@ -31,9 +31,10 @@ Treebars = {url = "https://github.com/nsiccha/Treebars.jl", rev = "main"}
 [compat]
 OrderedCollections = "1, 2"
 PrecompileTools = "1.4"
-Arrow = "2"
+Arrow = "2, 3"
 DataFrames = "1"
 Malt = "1.5"
+MappedArrays = "0.4.3"
 ScopedValues = "1.6"
 SelectiveTests = "0.1.1"
 TestItemRunner = "1"
@@ -43,6 +44,7 @@ julia = "1.10"
 [extras]
 Arrow = "69666777-d1a9-59fb-9406-91d4454c9d45"
 DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
@@ -50,4 +52,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
 [targets]
-test = ["Arrow", "DataFrames", "Logging", "Random", "SelectiveTests", "Test", "TestItemRunner"]
+test = ["Arrow", "DataFrames", "Dates", "Logging", "Random", "SelectiveTests", "Test", "TestItemRunner"]

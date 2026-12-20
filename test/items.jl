@@ -1802,7 +1802,7 @@ read-only mappings plus truncated-file recovery.
     # the columns stay memory-mapped read-only.
     @test o.tbl_bare isa DataFrame
     @test o.tbl_bare.a == [3.0, 4.0]
-    @test_throws ReadOnlyMemoryError o.tbl_bare.a[1] = 0.0
+    @test_throws (pkgversion(Arrow) < v"3" ? ReadOnlyMemoryError : "read-only") o.tbl_bare.a[1] = 0.0
 
     # `save` without its `load`: the file is written, then nothing can read it back.
     # The error must name the type and the missing half, not just the format token.
