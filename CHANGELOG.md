@@ -14,6 +14,12 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.76
+
+- `execute_materialization(context, object, :result, :draft)` now accepts a
+  `Symbol` as the first index. It uses the same cache entry as
+  `execute_materialization(context, object, object, :result, :draft)`.
+
 ## 0.5.75
 
 - `DynamicObjects.precompile_indexed_property!` no longer throws `Tuple field type

@@ -7830,7 +7830,9 @@ Execute a DynamicObjects property under framework-owned storage governance.
 `context` is the pure-data `(; scope, key, retention)` record supplied by a
 semantic host; ordinary applications call their operations normally and never
 construct a store. `root` is the retained application root and `target` is the
-mounted object that owns `property`.
+mounted object that owns `property`. Omit `target` to execute on the root itself.
+For example, `execute_materialization(context, root, :result, :draft)` executes
+`root.result(:draft)` under the same policy as the explicit root-and-target form.
 For indexed properties, `fetch` selects synchronous or deferred execution;
 it reaches the property cache without entering the application argument key
 or automatic storage path.
@@ -7865,8 +7867,22 @@ function execute_materialization(f::F, context::NamedTuple, root) where {F}
     end
 end
 
-function execute_materialization(context::NamedTuple, root, target,
-        name::Symbol, args...; fetch=Base.fetch, kwargs...)
+execute_materialization(context::NamedTuple, root, target, name::Symbol,
+        args...; kwargs...) =
+    _execute_materialization(context, root, target, name, args; kwargs...)
+
+execute_materialization(context::NamedTuple, object, name::Symbol,
+        args...; kwargs...) =
+    _execute_materialization(context, object, object, name, args; kwargs...)
+
+# A Symbol cannot own a DynamicObjects property. When both positions are
+# Symbols, they name the root's property and its first index, respectively.
+execute_materialization(context::NamedTuple, object, name::Symbol,
+        index::Symbol, args...; kwargs...) =
+    _execute_materialization(context, object, object, name, (index, args...); kwargs...)
+
+function _execute_materialization(context, root, target, name, args;
+        fetch=Base.fetch, kwargs...)
     descriptor = property_descriptor(typeof(target), name)
     descriptor === nothing && error(
         "$(typeof(target)) has no DynamicObjects property `$name`")
@@ -7889,10 +7905,6 @@ function execute_materialization(context::NamedTuple, root, target,
             timed.elapsed_seconds)
     end
 end
-
-execute_materialization(context::NamedTuple, object, name::Symbol,
-        args...; kwargs...) =
-    execute_materialization(context, object, object, name, args...; kwargs...)
 
 """
     release_materialization!(context, root; reason=:released)
