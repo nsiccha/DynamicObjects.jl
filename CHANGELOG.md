@@ -14,6 +14,18 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.73
+
+- `DynamicObjects.precompile_indexed_property!` now covers indexed calls with two
+  or more positional arguments, owners with nested `@struct` / `@include` children,
+  and `fresh` / `@fresh` calls on progress-enabled objects without leaving
+  DynamicObjects methods to compile on the first call. The indexed-call pipeline
+  specializes on argument count (`Vararg{Any,N}`) instead of widening trailing
+  arguments to `Vararg{Any}`, `_adopt_source_child` guards its `remount`-view
+  dispatch inline so ordinary objects do not dynamically dispatch on abstract
+  `PropertyCache`, and fresh calls request `_computeproperty_body` with
+  `__status__::Nothing` as runtime calls pass it.
+
 ## 0.5.72
 
 - `DynamicObjects.precompile_indexed_property!(T, name, args; kwargs, fresh)` asks
