@@ -122,13 +122,7 @@ function _cleanup_unclaimed_offer!(offer::_EarlyWorkerOffer)
         true
     end
     unclaimed || return nothing
-    if offer.pid > 0
-        try; ccall(:uv_kill, Cint, (Cint, Cint), offer.pid, Base.SIGKILL); catch; end
-    end
-    _close_raw_fd!(offer.stdout_fd); offer.stdout_fd = Cint(-1)
-    _close_raw_fd!(offer.stderr_fd); offer.stderr_fd = Cint(-1)
-    try; rm(offer.dir; recursive=true, force=true); catch; end
-    nothing
+    _discard_early_worker!(offer, nothing, nothing)
 end
 
 # An exit hook is a named callable rather than a closure so the precompile workload can
@@ -275,124 +269,6 @@ function _parse_threads_spec(s::AbstractString)
     (max(1, def), max(0, inter))
 end
 
-# Partition Julia CLI flags into:
-# - semantic overrides checked directly against the running worker's JLOptions/runtime state
-#   (sysimage, project, threads, heap_size_hint);
-# - codegen/runtime options reflected in `Base.julia_cmd()` (`codegen::Dict{String,String}`);
-# - any other explicit flags (`other::Vector{String}`, e.g. `-L`, `--trace-compile`, `--gcthreads`).
-function _parse_worker_flags(flags::AbstractVector{<:AbstractString})
-    sysimage = nothing
-    project = nothing
-    threads = nothing
-    heap_hint = nothing
-    codegen = Dict{String,String}()
-    other = String[]
-
-    # Separate-arg codegen options normalized to a canonical long key.
-    codegen_two_arg = Dict(
-        "-C" => "--cpu-target", "--cpu-target" => "--cpu-target",
-        "-O" => "--optimize", "--optimize" => "--optimize",
-        "--min-optlevel" => "--min-optlevel",
-        "-g" => "-g",
-        "--compile" => "--compile",
-        "--depwarn" => "--depwarn",
-        "--check-bounds" => "--check-bounds",
-        "--inline" => "--inline",
-        "--math-mode" => "--math-mode",
-        "--compiled-modules" => "--compiled-modules",
-        "--pkgimages" => "--pkgimages",
-        "--warn-overwrite" => "--warn-overwrite",
-        "--warn-scope" => "--warn-scope",
-    )
-    other_two_arg = Set(["-L", "--load", "--gcthreads", "--trace-compile", "--trace-compile-timing",
-                         "--banner", "--color", "--handle-signals", "--history-file",
-                         "-e", "--eval", "-E", "--print", "-p", "--procs", "--machine-file"])
-
-    i = 1
-    n = length(flags)
-    while i <= n
-        f = String(flags[i])
-        if f == "-J" || f == "--sysimage"
-            i < n && (sysimage = String(flags[i + 1]); i += 2) || (i += 1)
-        elseif startswith(f, "-J")
-            sysimage = f[3:end]; i += 1
-        elseif startswith(f, "--sysimage=")
-            sysimage = f[12:end]; i += 1
-        elseif f == "--project"
-            project = "@."; i += 1
-        elseif startswith(f, "--project=")
-            project = f[11:end]; i += 1
-        elseif f == "-t" || f == "--threads"
-            i < n && (threads = String(flags[i + 1]); i += 2) || (i += 1)
-        elseif startswith(f, "-t")
-            threads = f[3:end]; i += 1
-        elseif startswith(f, "--threads=")
-            threads = f[11:end]; i += 1
-        elseif f == "--heap-size-hint"
-            i < n && (heap_hint = String(flags[i + 1]); i += 2) || (i += 1)
-        elseif startswith(f, "--heap-size-hint=")
-            heap_hint = f[18:end]; i += 1
-        elseif f == "--startup-file"
-            i += (i < n ? 2 : 1)
-        elseif startswith(f, "--startup-file=")
-            i += 1
-        elseif f == "--code-coverage"
-            codegen["--code-coverage"] = "user"; i += 1
-        elseif startswith(f, "--code-coverage=")
-            codegen["--code-coverage"] = f[17:end]; i += 1
-        elseif f == "--track-allocation"
-            codegen["--track-allocation"] = "user"; i += 1
-        elseif startswith(f, "--track-allocation=")
-            codegen["--track-allocation"] = f[20:end]; i += 1
-        elseif haskey(codegen_two_arg, f)
-            key = codegen_two_arg[f]
-            if i < n
-                codegen[key] = String(flags[i + 1])
-                i += 2
-            else
-                i += 1
-            end
-        elseif startswith(f, "-C")
-            codegen["--cpu-target"] = f[3:end]; i += 1
-        elseif startswith(f, "--cpu-target=")
-            codegen["--cpu-target"] = f[14:end]; i += 1
-        elseif startswith(f, "-O")
-            codegen["--optimize"] = f[3:end]; i += 1
-        elseif startswith(f, "--optimize=")
-            codegen["--optimize"] = f[12:end]; i += 1
-        elseif startswith(f, "--min-optlevel=")
-            codegen["--min-optlevel"] = f[16:end]; i += 1
-        elseif startswith(f, "-g")
-            codegen["-g"] = f[3:end]; i += 1
-        elseif startswith(f, "--compile=")
-            codegen["--compile"] = f[11:end]; i += 1
-        elseif startswith(f, "--depwarn=")
-            codegen["--depwarn"] = f[11:end]; i += 1
-        elseif startswith(f, "--check-bounds=")
-            codegen["--check-bounds"] = f[16:end]; i += 1
-        elseif startswith(f, "--inline=")
-            codegen["--inline"] = f[10:end]; i += 1
-        elseif startswith(f, "--math-mode=")
-            codegen["--math-mode"] = f[13:end]; i += 1
-        elseif startswith(f, "--compiled-modules=")
-            codegen["--compiled-modules"] = f[20:end]; i += 1
-        elseif startswith(f, "--pkgimages=")
-            codegen["--pkgimages"] = f[13:end]; i += 1
-        elseif startswith(f, "--warn-overwrite=")
-            codegen["--warn-overwrite"] = f[18:end]; i += 1
-        elseif startswith(f, "--warn-scope=")
-            codegen["--warn-scope"] = f[14:end]; i += 1
-        elseif f in other_two_arg && i < n
-            push!(other, f, String(flags[i + 1]))
-            i += 2
-        else
-            push!(other, f)
-            i += 1
-        end
-    end
-    (; sysimage, project, threads, heap_hint, codegen, other)
-end
-
 const _JULIA_CODEGEN_DEFAULTS = Dict(
     "--optimize" => "2",
     "--min-optlevel" => "0",
@@ -408,6 +284,71 @@ const _JULIA_CODEGEN_DEFAULTS = Dict(
     "--warn-overwrite" => "no",
     "--warn-scope" => "yes",
 )
+
+# Julia spells some switches three ways, e.g. -t2, -t 2 and --threads=2.
+# Decode the spelling once, before deciding how the setting is compared.
+const _WORKER_SHORT_FLAGS = Dict(
+    "-J" => "--sysimage", "-t" => "--threads",
+    "-C" => "--cpu-target", "-O" => "--optimize", "-g" => "-g",
+)
+const _WORKER_OTHER_WITH_ARG = Set([
+    "-L", "--load", "--gcthreads", "--trace-compile", "--trace-compile-timing",
+    "--banner", "--color", "--handle-signals", "--history-file",
+    "-e", "--eval", "-E", "--print", "-p", "--procs", "--machine-file",
+])
+
+function _worker_flag_parts(flag::String)
+    if startswith(flag, "--")
+        parts = split(flag, '='; limit=2)
+        return String(first(parts)), length(parts) == 1 ? nothing : String(last(parts))
+    end
+    key = get(_WORKER_SHORT_FLAGS, first(flag, 2), nothing)
+    key === nothing && return (flag, nothing)
+    key, ncodeunits(flag) == 2 ? nothing : flag[3:end]
+end
+
+# Compare semantic settings against the running worker, codegen options against
+# Base.julia_cmd(), and all other explicit options as an ordered argument list.
+function _parse_worker_flags(flags::AbstractVector{<:AbstractString})
+    sysimage = project = threads = heap_hint = nothing
+    codegen = Dict{String,String}()
+    other = String[]
+    i = 1
+    while i <= length(flags)
+        flag = String(flags[i])
+        i += 1
+        key, value = _worker_flag_parts(flag)
+        if key == "--project"
+            project = something(value, "@.")
+        elseif key == "--code-coverage" || key == "--track-allocation"
+            codegen[key] = something(value, "user")
+        elseif key in ("--sysimage", "--threads", "--heap-size-hint", "--startup-file",
+                       "--cpu-target", "-g") || haskey(_JULIA_CODEGEN_DEFAULTS, key)
+            if value === nothing
+                i > length(flags) && continue
+                value = String(flags[i])
+                i += 1
+            end
+            if key == "--sysimage"
+                sysimage = value
+            elseif key == "--threads"
+                threads = value
+            elseif key == "--heap-size-hint"
+                heap_hint = value
+            elseif key != "--startup-file"
+                codegen[key] = value
+            end
+        else
+            push!(other, flag)
+            # A script name or expression can itself look like a Julia option.
+            if flag in _WORKER_OTHER_WITH_ARG && i <= length(flags)
+                push!(other, flags[i])
+                i += 1
+            end
+        end
+    end
+    (; sysimage, project, threads, heap_hint, codegen, other)
+end
 
 function _normalize_codegen(d::Dict{String,String})
     out = Dict{String,String}()

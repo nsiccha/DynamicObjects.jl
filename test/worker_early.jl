@@ -39,22 +39,35 @@ withenv(app_env...) do
 end
 end
 
-@testitem "early worker: takeover succeeds when DynamicObjects initializes before worker_startup.jl" tags=[:core, :workers] begin
+@testmodule EarlyWorkerFixtures begin
+using DynamicObjects
+export launcher_setup, run_launcher
+
+function launcher_setup(dir)
+    fixtures = joinpath(@__DIR__, "fixtures", "workers")
+    julia_exe = first(Base.julia_cmd().exec)
+    project = Base.active_project()
+    load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
+    launcher = DynamicObjects.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+    (; launcher, julia_exe, project, load_path)
+end
+
+function run_launcher(cmd)
+    out, err = IOBuffer(), IOBuffer()
+    proc = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+    out_str, err_str = String(take!(out)), String(take!(err))
+    success(proc) || error("Launcher failed: $cmd\nSTDOUT:\n$out_str\nSTDERR:\n$err_str")
+    out_str, err_str
+end
+end
+
+@testitem "early worker: takeover succeeds when DynamicObjects initializes before worker_startup.jl" tags=[:core, :workers] setup=[EarlyWorkerFixtures] begin
 if !Sys.isunix()
     @test_skip "early worker launcher is Unix-only"
 else
-    using DynamicObjects
-    const DO = DynamicObjects
-
-    dir = mktempdir()
-    fixtures = joinpath(@__DIR__, "fixtures", "workers")
-    julia_exe = first(Base.julia_cmd().exec)
-    sysimage = unsafe_string(Base.JLOptions().image_file)
-    project = Base.active_project()
-    load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
-
-    try
-        launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+    mktempdir() do dir
+        (; launcher, julia_exe, project, load_path) = launcher_setup(dir)
+        sysimage = unsafe_string(Base.JLOptions().image_file)
         # Loading DynamicObjects via -L runs DynamicObjects.__init__() before
         # worker_startup.jl executes, matching a system image holding DynamicObjects.
         preload_do = joinpath(dir, "preload_do.jl")
@@ -72,11 +85,11 @@ else
         # A package image can inline the constructor where a system image dispatches
         # to it. Exercise the standalone method without registering a second hook.
         offer = DO._EARLY_WORKER_OFFER[]
-        @assert Base.invokelatest(DO._CleanupOfferAtExit, offer).offer === offer
+        @assert Base.inferencebarrier(DO._CleanupOfferAtExit)(offer).offer === offer
 
         t0 = time()
         DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
-                            worker_exeflags=["--threads=1,1", "--sysimage=" * $(repr(sysimage)), "-L", $(repr(preload_do))])
+                            worker_exeflags=["-t", "1,1", "-J", $(repr(sysimage)), "-L", $(repr(preload_do))])
         t = Toy(3, mktempdir())
         res = t.square(4)
         @assert res.value == 48
@@ -91,30 +104,21 @@ else
         """)
 
         app_trace = joinpath(dir, "app.trace")
-        out_buf, err_buf = IOBuffer(), IOBuffer()
         cmd = addenv(
             `$launcher --preload=WorkerToy --worker --threads=1,1 --sysimage=$sysimage -L $preload_do -- $julia_exe --startup-file=no --sysimage=$sysimage --project=$project --trace-compile=$app_trace -L $preload_do $app_script`,
             "JULIA_LOAD_PATH" => load_path,
         )
-        proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
-        out_str = String(take!(out_buf))
-        err_str = String(take!(err_buf))
-        if !success(proc)
-            println(stderr, "app_preinit failed:\nSTDOUT:\n", out_str, "\nSTDERR:\n", err_str)
-        end
-        @test success(proc)
+        out_str, err_str = run_launcher(cmd)
         @test occursin("PREINIT_TAKEOVER_OK ", out_str)
         trace = read(app_trace, String)
         @test occursin("precompile(", trace)
         @test !occursin("Tuple{Type{DynamicObjects._CleanupOfferAtExit}, DynamicObjects._EarlyWorkerOffer}", trace)
-        if isdefined(DO.Malt, :_PollExternalExit)
+        if isdefined(DynamicObjects.Malt, :_PollExternalExit)
             @test !occursin("Malt.ExternalProcess}, Base.Timer", trace)
             @test !occursin("_PollExternalExit", trace)
         end
         @test !occursin("early queue worker", err_str)
         @test !occursin("ArgumentError", err_str)
-    finally
-        rm(dir; recursive=true, force=true)
     end
 end
 end
@@ -141,20 +145,12 @@ finally
 end
 end
 
-@testitem "early worker: launcher starts beside app, takes over on match, forwards stdio, exit status, and restarts normally" tags=[:core, :workers] begin
-using DynamicObjects
-const DO = DynamicObjects
+@testitem "early worker: launcher starts beside app, takes over on match, forwards stdio, exit status, and restarts normally" tags=[:core, :workers] setup=[EarlyWorkerFixtures] begin
 if !Sys.isunix()
     @test_skip "early worker launcher is Unix-only"
 else
-dir = mktempdir()
-fixtures = joinpath(@__DIR__, "fixtures", "workers")
-julia_exe = first(Base.julia_cmd().exec)
-project = Base.active_project()
-load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
-
-try
-    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+mktempdir() do dir
+    (; launcher, julia_exe, project, load_path) = launcher_setup(dir)
 
     # 1. Happy path: exact takeover with preload, stdout/stderr, shouts (SIGKILL), exits(7), and restart
     app_script = joinpath(dir, "app_happy.jl")
@@ -197,18 +193,11 @@ try
     println("HAPPY_OK ", early_pid, " ", res2.pid)
     """)
 
-    out_buf, err_buf = IOBuffer(), IOBuffer()
     cmd = addenv(
         `$launcher --preload=WorkerToy --worker --threads=1,1 -- $julia_exe --startup-file=no --project=$project $app_script`,
         "JULIA_LOAD_PATH" => load_path,
     )
-    proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
-    out_str = String(take!(out_buf))
-    err_str = String(take!(err_buf))
-    if !success(proc)
-        println(stderr, "app_happy failed:\nSTDOUT:\n", out_str, "\nSTDERR:\n", err_str)
-    end
-    @test success(proc)
+    out_str, err_str = run_launcher(cmd)
     @test occursin("HAPPY_OK ", out_str)
     @test occursin("toy stdout only", out_str)
     @test occursin(r"\[Worker \d+\]: toy line 10 of 10", err_str)
@@ -284,26 +273,16 @@ try
     )
     out3 = read(cmd3, String)
     @test occursin("RESTART_OK ", out3)
-finally
-    rm(dir; recursive=true, force=true)
 end
 end
 end
 
-@testitem "early worker: mismatches stop the early worker, print what differed, and start a normal worker" tags=[:core, :workers] begin
-using DynamicObjects
-const DO = DynamicObjects
+@testitem "early worker: mismatches stop the early worker, print what differed, and start a normal worker" tags=[:core, :workers] setup=[EarlyWorkerFixtures] begin
 if !Sys.isunix()
     @test_skip "early worker launcher is Unix-only"
 else
-dir = mktempdir()
-fixtures = joinpath(@__DIR__, "fixtures", "workers")
-julia_exe = first(Base.julia_cmd().exec)
-project = Base.active_project()
-load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
-
-try
-    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+mktempdir() do dir
+    (; launcher, julia_exe, project, load_path) = launcher_setup(dir)
 
     function run_mismatch_case(name, launcher_args, app_body)
         script = joinpath(dir, "mismatch_$(name).jl")
@@ -326,18 +305,11 @@ try
         DO.configure_queue!(; workers=0)
         println("MISMATCH_OK_", $(repr(name)))
         """)
-        out_buf, err_buf = IOBuffer(), IOBuffer()
         cmd = addenv(
             `$launcher $launcher_args -- $julia_exe --startup-file=no --project=$project $script`,
             "JULIA_LOAD_PATH" => load_path,
         )
-        proc = run(pipeline(ignorestatus(cmd); stdout=out_buf, stderr=err_buf); wait=true)
-        out_s = String(take!(out_buf))
-        err_s = String(take!(err_buf))
-        if !success(proc)
-            println(stderr, "mismatch_$(name) failed:\nSTDOUT:\n", out_s, "\nSTDERR:\n", err_s)
-        end
-        @test success(proc)
+        out_s, err_s = run_launcher(cmd)
         @test occursin("MISMATCH_OK_" * name, out_s)
         err_s
     end
@@ -364,10 +336,29 @@ try
         ["--preload=WorkerToy", "--worker", "--threads=invalid"],
         """DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy], worker_exeflags=["--threads=1,1"])""")
     @test occursin("exited before announcing its port", err)
-finally
-    rm(dir; recursive=true, force=true)
 end
 end
+end
+
+@testitem "early worker: flag values can be separate arguments" tags=[:core, :workers] begin
+using DynamicObjects: _parse_worker_flags
+
+joined = _parse_worker_flags(["--sysimage=dir/α=β.so", "--threads=2,1", "--heap-size-hint=512M",
+                              "--cpu-target=native", "--optimize=3", "-g1"])
+@test joined == (; sysimage="dir/α=β.so", project=nothing, threads="2,1", heap_hint="512M",
+                  codegen=Dict("--cpu-target"=>"native", "--optimize"=>"3", "-g"=>"1"), other=String[])
+@test _parse_worker_flags(["-J", "dir/α=β.so", "-t", "2,1", "--heap-size-hint", "512M",
+                          "-C", "native", "-O", "3", "-g", "1"]) == joined
+@test _parse_worker_flags(["--sysimage", "dir/α=β.so", "--threads", "2,1", "--heap-size-hint", "512M",
+                          "--cpu-target", "native", "--optimize", "3", "-g1"]) == joined
+@test _parse_worker_flags(["-Jdir/α=β.so", "-t2,1", "--heap-size-hint=512M", "-Cnative", "-O3", "-g1"]) == joined
+
+flags = _parse_worker_flags(["--project", "--code-coverage", "--track-allocation", "-L", "-t2",
+                            "--startup-file", "no", "--threads=1", "-t", "3", "--custom=a=b"])
+@test flags.project == "@."
+@test flags.codegen == Dict("--code-coverage"=>"user", "--track-allocation"=>"user")
+@test flags.threads == "3"
+@test flags.other == ["-L", "-t2", "--custom=a=b"]
 end
 
 @testitem "early worker: mismatch classifier checks every configured dimension" tags=[:core, :workers] begin
@@ -482,20 +473,12 @@ write(ready_path, DO._EARLY_READY_HEADER * "protocol\0" * "1\0port")
 @test_throws ArgumentError DO._read_early_ready(ready_path)
 end
 
-@testitem "early worker: token auth rejects rogue local clients, unconnected workers self-exit, and SIGTERM kills a stopped worker" tags=[:core, :workers] begin
-using DynamicObjects, Serialization
-const DO = DynamicObjects
+@testitem "early worker: token auth rejects rogue local clients, unconnected workers self-exit, and SIGTERM kills a stopped worker" tags=[:core, :workers] setup=[EarlyWorkerFixtures] begin
 if !Sys.isunix()
     @test_skip "early worker launcher is Unix-only"
 else
-dir = mktempdir()
-fixtures = joinpath(@__DIR__, "fixtures", "workers")
-julia_exe = first(Base.julia_cmd().exec)
-project = Base.active_project()
-load_path = join(unique(vcat(LOAD_PATH, [fixtures])), ":")
-
-try
-    launcher = DO.install_worker_launcher(joinpath(dir, "with-queue-worker"))
+mktempdir() do dir
+    (; launcher, julia_exe, project, load_path) = launcher_setup(dir)
 
     # 1. Rogue client sending wrong token is rejected, then real app connects and runs
     rogue_app = joinpath(dir, "rogue_app.jl")
@@ -623,8 +606,6 @@ try
         process_running(proc) && kill(proc, Base.SIGKILL)
         wpid > 0 && ccall(:uv_kill, Cint, (Cint, Cint), wpid, Base.SIGKILL)
     end
-finally
-    rm(dir; recursive=true, force=true)
 end
 end
 end
