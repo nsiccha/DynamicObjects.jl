@@ -14,6 +14,12 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.76
+
+- On Windows, an `@mmap` DataFrame can now be recomputed when switching
+  Arrow versions. The reader releases the rejected file before cache recovery
+  deletes it. A successful read keeps its columns mapped as before.
+
 ## 0.5.75
 
 - `DynamicObjects.precompile_indexed_property!` no longer throws `Tuple field type
