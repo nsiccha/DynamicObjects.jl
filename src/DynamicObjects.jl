@@ -508,6 +508,10 @@ _automatic_mmap_eligible(value) = _has_own_mmap_save(typeof(value))
 _automatic_mmap_eligible(value::Array) =
     isbitstype(eltype(value)) && eltype(value) in _MMAP_ELTYPE_TAGS
 
+# A format may discover an unsupported value only while encoding it. Return
+# false with nothing published to use serialization. Write errors must throw.
+_try_save_automatic_mmap(path, value) = _atomic_save(Val(:mmap), path, value)
+
 function _has_own_mmap_save(::Type{T}) where {T}
     method = try
         which(save, Tuple{Val{:mmap},String,T})
@@ -7778,8 +7782,10 @@ function _persist_automatic_materialization!(owner, root, target, name,
             mkpath(dirname(cache_path))
             format = choice.format
             stored = nothing
+            if format === :mmap && !_try_save_automatic_mmap(cache_path, value)
+                format = :serial
+            end
             if format === :mmap
-                _atomic_save(Val(:mmap), cache_path, value)
                 stored = load(Val(:mmap), cache_path, nothing)
                 if typeof(stored) !== typeof(value)
                     # The type's mmap format does not round-trip this value's

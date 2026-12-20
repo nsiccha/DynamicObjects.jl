@@ -54,10 +54,24 @@ else
 
 # One batch holds every row, so each loaded column is one contiguous view. By
 # default Arrow splits a longer frame and reads its columns back in chunks.
-function _write_frame(path, df)
-    bad = [n for n in names(df) if !_restores(df[!, n])]
-    isempty(bad) || error("@mmap DataFrame: Arrow $(pkgversion(Arrow)) cannot restore column $(join(bad, ", ")): it loses tuples, records and Dicts that hold a type it labels, such as Symbol, UUID, Char or Day, and tuples that hold `missing`. Store this property with `@cached` instead.")
+_write_arrow(path, df) =
     Arrow.write(path, df; batchsize=max(nrow(df), 1), metadata=[_ARROW3_MARK])
+
+# Arrow 3 checks every string (including nested and pooled values) as it writes.
+# It exposes this failure as an ArgumentError with a column and optional row.
+# Recognize only that diagnostic, without scanning valid strings a second time.
+_invalid_utf8(err) = err isa ArgumentError && startswith(err.msg, "column ") &&
+    occursin(" holds a string that is not valid UTF-8", err.msg)
+
+function _write_frame(path, df)
+    try
+        bad = [n for n in names(df) if !_restores(df[!, n], n)]
+        isempty(bad) || error("@mmap DataFrame: Arrow $(pkgversion(Arrow)) cannot restore column $(join(bad, ", ")): it loses tuples, records and Dicts that hold a type it labels, such as Symbol, UUID, Char or Day, and tuples that hold `missing`. Store this property with `@cached` instead.")
+        _write_arrow(path, df)
+    catch err
+        _invalid_utf8(err) || rethrow()
+        throw(ArgumentError("@mmap DataFrame: $(err.msg). Store this property with `@cached` instead."))
+    end
 end
 
 # Arrow 3 reads a tuple, record or `Dict` back as a plain list when a value inside it
@@ -72,7 +86,7 @@ end
 # Whether `c` will be read back with the same nesting, found by writing one row, or
 # every row if the element type is abstract and says nothing about the values.
 const _FLAT = Union{Missing,Number,AbstractString,AbstractChar,Symbol,TimeType,Period}
-function _restores(c)
+function _restores(c, name="rows")
     S = eltype(c)
     S <: _FLAT && return true
     rows = first(c, 1)
@@ -81,7 +95,7 @@ function _restores(c)
         S = mapreduce(typeof, (a, b) -> Union{a,b}, c; init=Union{})
     end
     io = IOBuffer()
-    Arrow.write(io, (; rows))
+    Arrow.write(io, DataFrame(name => rows; copycols=false))
     _same_nesting(S, eltype(Arrow.Table(take!(io))[1]))
 end
 function _same_nesting(S, R)
@@ -98,6 +112,17 @@ _inner(T) = T <: AbstractVector ? (eltype(T),) : T <: AbstractDict ? (keytype(T)
 # Automatic storage serializes a frame that Arrow cannot restore or write.
 DynamicObjects._automatic_mmap_eligible(df::DataFrame) =
     try all(_restores, eachcol(df)) catch; false end
+
+# Eligibility already checked nesting. A later row can still fail Arrow's
+# UTF-8 check. Let the atomic write discard its temporary file before retrying.
+function DynamicObjects._try_save_automatic_mmap(path, df::DataFrame)
+    try
+        DynamicObjects._atomic_write(tmp -> _write_arrow(tmp, df), path)
+    catch err
+        _invalid_utf8(err) || rethrow()
+        false
+    end
+end
 
 # Arrow 3 reads strings, timestamps and nested values as types of its own. Its
 # conversions (`stringtype=String`, `select=[:at => DateTime]`) copy the whole
