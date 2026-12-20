@@ -502,6 +502,27 @@ directory. Identity/version and retention remain reflected in the lifecycle.
     @test read(unowned_file, String) == "keep"
 end
 
+@testitem "governed materialization accepts a Symbol as the first index" tags=[:semantic] begin
+    @dynamicstruct struct SymbolIndexFixture
+        source::Symbol
+        result(path...; scale=1) = [(source, path, scale)]
+    end
+
+    context = (;scope=:request, key="", retention=nothing)
+    object = SymbolIndexFixture(:root)
+    value = execute_materialization(context, object, :result, :invalid)
+    @test value == [(:root, (:invalid,), 1)]
+    @test execute_materialization(context, object, object, :result, :invalid) === value
+
+    other = execute_materialization(context, object, :result, :draft, 2; scale=3)
+    @test other == [(:root, (:draft, 2), 3)]
+    @test execute_materialization(context, object, object, :result, :draft, 2; scale=3) === other
+
+    target = SymbolIndexFixture(:child)
+    @test execute_materialization(context, object, target, :result, :invalid) ==
+        [(:child, (:invalid,), 1)]
+end
+
 @testitem "governed execution keeps fetch selectors out of storage keys" tags=[:semantic] setup=[SemanticFixtures] begin
     using DynamicObjects
 
