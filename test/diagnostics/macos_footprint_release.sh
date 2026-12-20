@@ -19,35 +19,15 @@ trap 'rm -rf "$dir"' EXIT
 probe="$dir/test/diagnostics/macos_footprint_release.jl"
 src="$dir/src"
 total=${PROBE_TOTAL_MIB:-1024}
-J=${JULIA:-$HOME/.juliaup/bin/julia}
-[ -x "$J" ] || J=$(command -v julia)
-
-echo "== host"
-uname -sm
-sw_vers 2>/dev/null || true
-sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu 2>/dev/null || true
-echo "julia: $J"
-"$J" --startup-file=no -e 'println(VERSION, " commit ", Base.GIT_VERSION_INFO.commit_short)'
-# The system-wide free percentage memory_pressure prints, read without it.
-free_pct=$(sysctl -n kern.memorystatus_level 2>/dev/null || true)
-case "$free_pct" in *[!0-9]*) free_pct= ;; esac
-echo "system-wide memory free: ${free_pct:-unknown} %"
-if [ -n "$free_pct" ] && [ "$free_pct" -lt 10 ]; then
-  echo "under 10 % of the Mac's memory is free: not starting ${total} MiB probes" >&2
-  exit 3
-fi
+# shellcheck source=test/diagnostics/macos_footprint_common.sh
+source "$dir/test/diagnostics/macos_footprint_common.sh" 10 "${total} MiB probes"
 
 out="$dir/results.tsv"
 : > "$out"
-# Each libmalloc switch applies to the whole process; unknown ones are ignored.
 for class in control pool big12k m64k m1m m8m m64m mixed; do
-  for variant in default MallocSpaceEfficient=1 MallocLargeCache=0; do
+  for variant in "${malloc_variants[@]}"; do
     echo "== $class, $variant"
-    # Split on purpose: no value holds a space (bash 3.2 treats an empty "$@" as unset).
-    envs="PROBE_ENV_LABEL=$variant"
-    [ "$variant" = default ] || envs="$variant $envs"
-    env $envs "$J" --startup-file=no --history-file=no -t 4 \
-      "$probe" "$src" "$class" "$total" | tee -a "$out"
+    run_malloc_variant "$variant" "$probe" "$src" "$class" "$total" | tee -a "$out"
   done
 done
 
