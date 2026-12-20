@@ -110,6 +110,7 @@ if pkgversion(Arrow) < v"3"
     path = tempname()
     Arrow.write(path, dated; metadata = ["DynamicObjects" => "Arrow 3"])
     @test_throws "written through Arrow 3" DO.load(Val(:mmap), path, DataFrame)
+    rm(path)  # a rejected mapping must be removable immediately, also on Windows
 else
     for r in (NTuple{2,Union{Missing,Int}}[(1, missing), (2, 3)], Any[(id = 1, kind = :a)])
         @test_throws "cannot restore column r" DO.save(Val(:mmap), tempname(), DataFrame(; r))
@@ -204,12 +205,15 @@ for name in names(expected)
     @test eltype(owner.frame[!, name]) == eltype(expected[!, name])
 end
 
-# Arrow 3 can misread a nested column that Arrow 2 wrote: recomputed, once.
-pkgversion(Arrow) < v"3" ||
-    @test_throws "nested column visit, span" DynamicObjects.load(Val(:mmap), ARROW2_FILES.visits, DataFrame)
+# Arrow 3 must release the rejected mapping before recovery unlinks this file.
 path = @cache_path owner.visits
 mkpath(dirname(path))
 cp(ARROW2_FILES.visits, path)
+if pkgversion(Arrow) >= v"3"
+    @test_throws "nested column visit, span" DynamicObjects.load(Val(:mmap), path, DataFrame)
+    rm(path)
+    cp(ARROW2_FILES.visits, path)
+end
 for recomputed in (pkgversion(Arrow) < v"3" ? (0, 0) : (1, 0))
     ARROW_FRAME_CALLS[] = 0
     visits = ArrowFrameOwner(owner.__cache_base__).visits
@@ -217,13 +221,13 @@ for recomputed in (pkgversion(Arrow) < v"3" ? (0, 0) : (1, 0))
     @test eltype.(eachcol(visits)) == eltype.(eachcol(visit_frame()))
     @test ARROW_FRAME_CALLS[] == recomputed
 end
+@test isequal(owner.frame, expected)  # a successful mapping remains usable
 end
 
 @testitem "a damaged @mmap DataFrame file is recomputed" tags=[:core] setup=[ArrowFrameFixtures] begin
 using DynamicObjects, Arrow, DataFrames
 
-base = mktempdir()
-owner = ArrowFrameOwner(base)
+owner = ArrowFrameOwner(mktempdir())
 @test isequal(owner.frame, arrow_frame())
 path = @cache_path owner.frame
 intact = read(path)
@@ -238,12 +242,16 @@ damaged = [
 # Arrow 2 does not read the footer: the rows before it still load correctly.
 pkgversion(Arrow) < v"3" || push!(damaged, "footer overwritten" => zeroed_footer)
 for (label, bytes) in damaged
+    # Each successful read can keep its file mapped. Start the next case
+    # at a fresh path so Windows never has to replace a live mapping.
+    base = mktempdir()
+    reader = ArrowFrameOwner(base)
+    damaged_path = @cache_path reader.frame
+    mkpath(dirname(damaged_path))
+    write(damaged_path, bytes)
     ARROW_FRAME_CALLS[] = 0
-    # Replaced by rename: `owner.frame` may still map the old file.
-    write(path * ".damaged", bytes)
-    mv(path * ".damaged", path; force = true)
     @testset "$label" begin
-        @test isequal(ArrowFrameOwner(base).frame, arrow_frame())
+        @test isequal(reader.frame, arrow_frame())
         @test ARROW_FRAME_CALLS[] == 1
         @test isequal(ArrowFrameOwner(base).frame, arrow_frame())
         @test ARROW_FRAME_CALLS[] == 1

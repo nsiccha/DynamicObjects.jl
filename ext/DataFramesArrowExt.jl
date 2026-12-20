@@ -1,6 +1,7 @@
 module DataFramesArrowExt
 
 using DynamicObjects, Arrow, DataFrames
+import Mmap
 @static if pkgversion(Arrow) >= v"3"
     using MappedArrays: ReadonlyMappedArray
     using Arrow.DataStrings: DataString
@@ -40,13 +41,27 @@ function _arrow3_wrote(table)
     metadata !== nothing && get(metadata, first(_ARROW3_MARK), "") == last(_ARROW3_MARK)
 end
 
+# Windows cannot unlink a mapped cache file. Only release a rejected read,
+# before any column has escaped. From Julia 1.11 Mmap attaches its finalizer
+# to the backing Memory instead of the vector.
+function _unmap(bytes::Vector{UInt8})
+    @static if VERSION >= v"1.11"
+        finalize(bytes.ref.mem)
+    else
+        finalize(bytes)
+    end
+end
+
 @static if pkgversion(Arrow) < v"3"
 
 # Arrow 2 restores the saved element types itself.
 _write_frame(path, df) = Arrow.write(path, df)
-function _read_frame(path)
-    table = Arrow.Table(path)
-    _arrow3_wrote(table) && error("@mmap DataFrame: $path was written through Arrow 3, which stores e.g. UUID and Day columns in a way Arrow $(pkgversion(Arrow)) misreads; throwing so DynamicObjects recomputes.")
+function _read_frame(path, bytes)
+    table = Arrow.Table(bytes)
+    if _arrow3_wrote(table)
+        _unmap(bytes)
+        error("@mmap DataFrame: $path was written through Arrow 3, which stores e.g. UUID and Day columns in a way Arrow $(pkgversion(Arrow)) misreads; throwing so DynamicObjects recomputes.")
+    end
     DataFrame(table; copycols=false)
 end
 
@@ -165,17 +180,30 @@ function _saved_column(c::AbstractVector)
     S === eltype(c) ? c : _mapped_type(typeof(c), S)(_Saved{S}(), c)
 end
 
-function _read_frame(path)
-    # `mmap=true`: Arrow 3 reads a path into memory on Windows unless told otherwise.
-    table = Arrow.Table(path; mmap=true)
+# Arrow 3 normally unmaps a file on a parse error. With a caller-owned
+# buffer it leaves that step to us (e.g. for a damaged footer).
+function _arrow3_table(bytes; kwargs...)
+    try
+        Arrow.Table(bytes; kwargs...)
+    catch
+        _unmap(bytes)
+        rethrow()
+    end
+end
+
+function _read_frame(path, bytes)
+    table = _arrow3_table(bytes)
     columns = AbstractVector[table[i] for i in 1:length(names(table))]
     bad = _arrow3_wrote(table) ? [] : [n for (n, c) in zip(names(table), columns) if _is_nested(eltype(c))]
-    isempty(bad) || error("@mmap DataFrame: $path was written through Arrow 2, and Arrow $(pkgversion(Arrow)) can misread its nested column $(join(bad, ", ")); throwing so DynamicObjects recomputes.")
+    if !isempty(bad)
+        _unmap(bytes)
+        error("@mmap DataFrame: $path was written through Arrow 2, and Arrow $(pkgversion(Arrow)) can misread its nested column $(join(bad, ", ")); throwing so DynamicObjects recomputes.")
+    end
     # For a pooled column `stringtype=String` converts only the distinct values, and
     # the column keeps the pool that grouping uses, which a converting view would hide.
     pooled = findall(c -> c isa Arrow.DictEncoded, columns)
     if !isempty(pooled)
-        strings = Arrow.Table(path; mmap=true, stringtype=String, select=pooled)
+        strings = _arrow3_table(bytes; stringtype=String, select=pooled)
         for (k, i) in enumerate(pooled)
             columns[i] = strings[k]
         end
@@ -199,10 +227,10 @@ __init__() = DynamicObjects.register_mmap_container!(collect(UInt8, _ARROW_MAGIC
     path -> DynamicObjects.load(Val(:mmap), path, DataFrame))
 
 function DynamicObjects.load(::Val{:mmap}, path::AbstractString, ::Type{DataFrame})
-    fsz = filesize(path)
-    fsz >= 2 * length(_ARROW_MAGIC) ||
-        error("@mmap DataFrame: $path is $fsz bytes — too short to be an Arrow file; throwing so DynamicObjects recomputes.")
-    open(path, "r") do io
+    bytes = open(path, "r") do io
+        fsz = filesize(io)
+        fsz >= 2 * length(_ARROW_MAGIC) ||
+            error("@mmap DataFrame: $path is $fsz bytes — too short to be an Arrow file; throwing so DynamicObjects recomputes.")
         magic = ntuple(_ -> eof(io) ? 0x00 : read(io, UInt8), 6)
         magic == _ARROW_MAGIC ||
             error("@mmap DataFrame: $path is not an Arrow file (bad magic $magic, expected b\"ARROW1\") — likely a stale cache in a different format; throwing so DynamicObjects recomputes.")
@@ -212,8 +240,11 @@ function DynamicObjects.load(::Val{:mmap}, path::AbstractString, ::Type{DataFram
         tail = ntuple(_ -> read(io, UInt8), 6)
         tail == _ARROW_MAGIC ||
             error("@mmap DataFrame: $path is truncated — missing the trailing b\"ARROW1\" magic (found $tail). A partial cache file (e.g. the disk filled mid-write); it will be deleted and recomputed.")
+        # Both Arrow readers borrow the bytes. A successful frame keeps the
+        # mapping alive through its columns, including any pooled columns.
+        Mmap.mmap(io, Vector{UInt8}, fsz, 0; grow=false)
     end
-    _read_frame(path)
+    _read_frame(path, bytes)
 end
 
 # Content-canonical hash key for a bare `DataFrame` in `hash_fields`. Without
