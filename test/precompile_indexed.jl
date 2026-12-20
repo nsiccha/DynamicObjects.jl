@@ -110,8 +110,9 @@ using TestItemRunner
     @test :progress in r.skipped && :body in r.skipped
 
     # Julia declines a request that no single method answers, here an ambiguous cache policy.
-    DynamicObjects.iscached(::Any, ::Val{:loosely_typed}, ::Int) = false
-    r = precompile_property!(T, :loosely_typed, Tuple{Int})
+    struct AmbiguousIndex end
+    DynamicObjects.iscached(::Any, ::Val{:loosely_typed}, ::AmbiguousIndex) = false
+    r = precompile_property!(T, :loosely_typed, Tuple{AmbiguousIndex})
     @test gaps(r) == (; declined=[:body], skipped=Symbol[])
 
     # snag precompile-index-a9a370b1: a progress node or executor that always throws has no
@@ -135,7 +136,7 @@ using TestItemRunner
             (FailingStatus, (;), (:progress, :body)), (FailingStatus, (; owner_status=Nothing), ()),
             (FailingSubstatus, (;), (:body,)), (FailingSubstatus, (; owner_status=Nothing), (:body,)),
             (FailingExecutor, (;), (:lookup,)), (FailingExecutor, (; fresh=true), (:call,)))
-        r = precompile_property!(F, :item, Tuple{Int}; options...)
+        local r = precompile_property!(F, :item, Tuple{Int}; options...)
         @test (F, options, gaps(r)) == (F, options, only_skipped(skipped...))
         @test r.result_type === Int
     end
@@ -148,17 +149,91 @@ using TestItemRunner
     @test_throws ArgumentError precompile_property!(T, :item, Tuple{String})
 
     # The positive control for the counters: the calls themselves do run the bodies.
-    object = T(1; __status__=nothing)
-    @test object.item(7; lang="de") == "de810" && BODY_RUNS[] == 1
+    function first_call()
+        object = T(1; __status__=nothing)
+        object.item(7; lang="de")
+    end
+    @test first_call() == "de810" && BODY_RUNS[] == 1
+end
+
+@testmodule IndexedCallTraces begin
+using Test
+export check_traces
+
+# This runs inside the child, after the fixture package and call closures are defined.
+# Keep the first use in the constructor's world. Hiding the callee from inference keeps
+# its compilation inside the measured interval without advancing the world age.
+const TRACE_CALLS = raw"""
+    function trace_calls(T, prefix=""; kwargs...)
+        object = T(1; kwargs...)
+        object.language
+        trace = only(ARGS)
+        for (label, (name, call)) in CALLS
+            getproperty(object, name)   # the wrapper, which an object builds once
+            from = filesize(trace)
+            Base.inferencebarrier(call)(object)
+            to = filesize(trace)
+            println("CALL\t$prefix$label\t$from\t$to")
+        end
+    end
+"""
+
+function check_traces(owner, catalog, requests, calls; expected, controls=expected)
+    dir, depot = mktempdir(), mktempdir()
+    project = dirname(Base.active_project())
+    path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
+    function traced(request)
+        # Keep the owner name out of the module name. A signature mentioning
+        # only an argument type such as RouteVerb isn't a method of the owner.
+        package = request ? "RequestedFixture" : "PlainFixture"
+        body = request ? catalog * requests : catalog
+        write(joinpath(dir, "$package.jl"), """
+            module $package
+            using DynamicObjects
+            export $owner
+            $body
+            end
+            """)
+        script, trace = joinpath(dir, "call_$package.jl"), joinpath(dir, "$package.trace")
+        write(script, """
+            pushfirst!(LOAD_PATH, $(repr(dir)))
+            using DynamicObjects, $package
+            $TRACE_CALLS
+            $calls""")
+        # Coverage turns package images off, and with them the code the requests compiled.
+        cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
+                      --project=$project --trace-compile=$trace $script $trace`, "JULIA_DEPOT_PATH" => path)
+        out = read(cmd, String)
+        # Julia flushes each trace line, so the two byte offsets isolate one call.
+        bytes = read(trace)
+        compiled = Pair{String,Vector{String}}[]
+        for row in eachline(IOBuffer(out))
+            startswith(row, "CALL\t") || continue
+            _, label, from, to = split(row, '\t')
+            lines = collect(eachline(IOBuffer(bytes[parse(Int, from)+1:parse(Int, to)])))
+            # Without the script's own caller.
+            filter!(l -> occursin(owner, l) && !startswith(l, "precompile(Tuple{Main."), lines)
+            push!(compiled, label => lines)
+        end
+        compiled
+    end
+
+    # These processes share only DynamicObjects' image. The first object in each
+    # plain process must compile every call, or the measurement is inconclusive.
+    plain, requested = asyncmap(traced, (false, true))
+    @test length(plain) == length(requested) == expected
+    @test first.(plain) == first.(requested)
+    @test all(!isempty ∘ last, plain[1:controls])
+    for (label, lines) in requested
+        @test (label, lines) == (label, String[])
+    end
+end
 end
 
 # An accepted request proves nothing about the signature it named: a wrong one is accepted
 # too. So build a package image with and without the requests, and compare what Julia
 # compiles when each call is then made for the first time.
-@testitem "a precompiled indexed call compiles no method of its owner" tags=[:core] begin
-    using DynamicObjects
-
-    dir, depot = mktempdir(), mktempdir()
+@testitem "a precompiled indexed call compiles no method of its owner" tags=[:core] setup=[IndexedCallTraces] begin
     catalog = """
         @dynamicstruct struct TracedCatalog
             base::Int
@@ -185,9 +260,6 @@ end
             isempty(r.declined) && isempty(r.skipped) || error("incomplete: \$name \$r")
         end
     """
-    for (name, body) in ("PlainCatalogs" => catalog, "RequestedCatalogs" => catalog * requests)
-        write(joinpath(dir, "$name.jl"), "module $name\nusing DynamicObjects\n$body\nend\n")
-    end
     calls = raw"""
         const CALLS = [
             "item(; lang)" => (:item, o -> o.item(7; lang="de")),
@@ -197,55 +269,10 @@ end
             "opaque" => (:opaque, o -> o.opaque(7)),
             "options" => (:options, o -> o.options(7; a=1)), "queued" => (:queued, o -> o.queued(7)),
         ]
-        # Julia flushes the trace after every line, so its size tells which lines a call added.
-        const TRACE = only(ARGS)
-        for (progress, object) in ("progress" => TracedCatalog(1),
-                                   "none" => TracedCatalog(1; __status__=nothing))
-            object.language
-            for (label, (name, call)) in CALLS
-                getproperty(object, name)   # the wrapper, which an object builds once
-                from = filesize(TRACE)
-                Base.invokelatest(call, Base.inferencebarrier(object))
-                println("CALL\t$progress $label\t$from\t$(filesize(TRACE))")
-            end
-        end
+        trace_calls(TracedCatalog, "progress ")
+        trace_calls(TracedCatalog, "none "; __status__=nothing)
     """
-    project = dirname(Base.active_project())
-    path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
-    function traced(package)
-        script, trace = joinpath(dir, "call_$package.jl"), joinpath(dir, "$package.trace")
-        write(script, """
-            pushfirst!(LOAD_PATH, $(repr(dir)))
-            using DynamicObjects, $package
-            const TracedCatalog = $package.TracedCatalog
-            $calls""")
-        # Coverage turns package images off, and with them the code the requests compiled.
-        cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
-                      --project=$project --trace-compile=$trace $script $trace`, "JULIA_DEPOT_PATH" => path)
-        out, err = IOBuffer(), IOBuffer()
-        ok = success(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
-        ok || println(String(take!(err)))
-        bytes = isfile(trace) ? read(trace) : UInt8[]
-        compiled = Pair{String,Vector{String}}[]
-        for row in eachline(IOBuffer(take!(out)))
-            startswith(row, "CALL\t") || continue
-            _, label, from, to = split(row, '\t')
-            lines = collect(eachline(IOBuffer(bytes[parse(Int, from)+1:parse(Int, to)])))
-            # Without the script's own caller.
-            filter!(l -> occursin("TracedCatalog", l) && !startswith(l, "precompile(Tuple{Main."), lines)
-            push!(compiled, label => lines)
-        end
-        ok, compiled
-    end
-
-    # Two processes that share nothing but DynamicObjects' image, so they run together.
-    (plain_ok, plain), (ok, requested) = asyncmap(traced, ("PlainCatalogs", "RequestedCatalogs"))
-    @test plain_ok && ok
-    @test length(plain) == length(requested) == 18
-    @test all(!isempty ∘ last, plain[1:9])   # the positive control: without requests, every call compiles
-    for (label, lines) in requested
-        @test (label, lines) == (label, String[])
-    end
+    check_traces("TracedCatalog", catalog, requests, calls; expected=18, controls=9)
 end
 
 # snag precompile-index-146f8706 (and co-report c4757286-b457-4719-ac42-5b27ec2941d6):
@@ -254,11 +281,9 @@ end
 # `_computeproperty` gaps); owners with a nested child dynamically dispatched to 5-arg
 # `_adopt_source_child`; and progress-only `fresh` calls missed `_computeproperty_body`
 # with `__status__::Nothing` (masked when a test also precompiled `owner_status=Nothing`).
-@testitem "precompiled multi-arg, nested-child, and progress-only fresh calls compile nothing" tags=[:core] begin
-    using DynamicObjects
-
-    dir, depot = mktempdir(), mktempdir()
+@testitem "precompiled multi-arg, nested-child, and progress-only fresh calls compile no owner method" tags=[:core] setup=[IndexedCallTraces] begin
     catalog = """
+        export RouteVerb
         struct RouteVerb{V} end
         @dynamicstruct struct MultiCatalog
             base::Int
@@ -292,9 +317,6 @@ end
             isempty(r.declined) && isempty(r.skipped) || error("incomplete: \$name \$r")
         end
     """
-    for (name, body) in ("PlainMulti" => catalog, "RequestedMulti" => catalog * requests)
-        write(joinpath(dir, "$name.jl"), "module $name\nusing DynamicObjects\n$body\nend\n")
-    end
     calls = raw"""
         const CALLS = [
             "one(fetch)" => (:one, o -> o.one(RouteVerb{:GET}(); fetch=Base.fetch)),
@@ -309,48 +331,7 @@ end
             "fresh save1" => (:save1, o -> fresh(o.save1, RouteVerb{:POST}())),
             "live_two" => (:live_two, o -> o.live_two(RouteVerb{:POST}(), 2)),
         ]
-        const TRACE = only(ARGS)
-        object = MultiCatalog(1)
-        object.language
-        for (label, (name, call)) in CALLS
-            getproperty(object, name)
-            from = filesize(TRACE)
-            Base.invokelatest(call, Base.inferencebarrier(object))
-            println("CALL\t$label\t$from\t$(filesize(TRACE))")
-        end
+        trace_calls(MultiCatalog)
     """
-    project = dirname(Base.active_project())
-    path = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
-    function traced(package)
-        script, trace = joinpath(dir, "call_$package.jl"), joinpath(dir, "$package.trace")
-        write(script, """
-            pushfirst!(LOAD_PATH, $(repr(dir)))
-            using DynamicObjects, $package
-            const MultiCatalog = $package.MultiCatalog
-            const RouteVerb = $package.RouteVerb
-            $calls""")
-        cmd = addenv(`$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
-                      --project=$project --trace-compile=$trace $script $trace`, "JULIA_DEPOT_PATH" => path)
-        out, err = IOBuffer(), IOBuffer()
-        ok = success(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
-        ok || println(String(take!(err)))
-        bytes = isfile(trace) ? read(trace) : UInt8[]
-        compiled = Pair{String,Vector{String}}[]
-        for row in eachline(IOBuffer(take!(out)))
-            startswith(row, "CALL\t") || continue
-            _, label, from, to = split(row, '\t')
-            lines = collect(eachline(IOBuffer(bytes[parse(Int, from)+1:parse(Int, to)])))
-            filter!(l -> occursin("MultiCatalog", l) && !startswith(l, "precompile(Tuple{Main."), lines)
-            push!(compiled, label => lines)
-        end
-        ok, compiled
-    end
-
-    (plain_ok, plain), (ok, requested) = asyncmap(traced, ("PlainMulti", "RequestedMulti"))
-    @test plain_ok && ok
-    @test length(plain) == length(requested) == 7
-    @test all(!isempty ∘ last, plain)   # positive control: without requests, every call compiles
-    for (label, lines) in requested
-        @test (label, lines) == (label, String[])
-    end
+    check_traces("MultiCatalog", catalog, requests, calls; expected=7)
 end

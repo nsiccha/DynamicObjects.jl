@@ -21,22 +21,8 @@ esac
 trap 'rm -rf "$dir"' EXIT
 reps=${POD_REPS:-2}
 pod_n=${POD_N:-1500}
-J=${JULIA:-$HOME/.juliaup/bin/julia}
-[ -x "$J" ] || J=$(command -v julia)
-
-echo "== host"
-uname -sm
-sw_vers 2>/dev/null || true
-sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu 2>/dev/null || true
-echo "julia: $J"
-"$J" --startup-file=no -e 'println(VERSION, " commit ", Base.GIT_VERSION_INFO.commit_short)'
-free_pct=$(sysctl -n kern.memorystatus_level 2>/dev/null || true)
-case "$free_pct" in *[!0-9]*) free_pct= ;; esac
-echo "system-wide memory free: ${free_pct:-unknown} %"
-if [ -n "$free_pct" ] && [ "$free_pct" -lt 30 ]; then
-  echo "under 30 % of the Mac's memory is free: not starting runs of up to 7 GiB" >&2
-  exit 3
-fi
+# shellcheck source=test/diagnostics/macos_footprint_common.sh
+source "$dir/cand/test/diagnostics/macos_footprint_common.sh" 30 "runs of up to 7 GiB"
 
 # The bundled depot supplies the standard library's compiled images.
 share=$("$J" --startup-file=no -e 'print(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"))')
