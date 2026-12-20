@@ -117,6 +117,53 @@ else
 end
 end
 
+@testitem "Arrow 3 invalid UTF-8 needs @cached or automatic serialization" tags=[:core] begin
+using DynamicObjects, Arrow, DataFrames
+const DO = DynamicObjects
+const calls = Ref(0)
+@dynamicstruct struct TextOwner
+    __cache_base__
+    source
+    result = (calls[] += 1; source)
+end
+
+function check_storage(df, tier)
+    owner = TextOwner(mktempdir(), df)
+    context = (; scope=:job, key=(; job=:text), retention=(; max_entries=1, ttl=60.0))
+    calls[] = 0
+    @test isequal(execute_materialization(context, owner, :result), df)
+    observed = materialization_observation(owner, :result)
+    @test observed.stored
+    @test observed.tier === tier
+    clear_mem_caches!(owner)
+    @test materialization_state(owner, :result) === :stored
+    back = execute_materialization(context, owner, :result)
+    @test calls[] == 1
+    @test isequal(back, df)
+    @test eltype(back.text) == eltype(df.text)
+end
+
+large = repeat("x", 1_100_000)
+valid = DataFrame(text=[large * "ü"])
+check_storage(valid, :mmap)
+if pkgversion(Arrow) >= v"3"
+    # The Arrow 3 migration promises @cached guidance even if the invalid
+    # string is in the nesting probe itself, or beyond the row it sampled.
+    bad = String(UInt8[0xff, 0x61])
+    for text in ([bad], [[bad]], [missing, bad], [["ok"], ["a", bad]])
+        path = tempname()
+        @test_throws r"column text.*UTF-8.*@cached" DO.save(Val(:mmap), path, DataFrame(; text))
+        @test !isfile(path)
+    end
+    check_storage(DataFrame(text=[large * String(UInt8[0xff])]), :serialized)
+    check_storage(DataFrame(text=[missing, large, bad]), :serialized)
+    check_storage(DataFrame(text=[["ok"], [large, bad]]), :serialized)
+
+    # A failed rename over a directory is a storage error, not a format refusal.
+    @test_throws Base.IOError DO._try_save_automatic_mmap(mktempdir(), valid)
+end
+end
+
 @testitem "loading an @mmap DataFrame leaves its strings in the file" tags=[:core] begin
 using DynamicObjects, Arrow, DataFrames
 const DO = DynamicObjects

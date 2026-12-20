@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.76
+
+- When Arrow 3 rejects a string with invalid UTF-8, automatic storage now
+  serializes the DataFrame so its original bytes survive a cache reload.
+  An explicit `@mmap` reports the offending column and suggests `@cached`.
+  Valid strings still use memory mapping.
+
 ## 0.5.75
 
 - `DynamicObjects.precompile_indexed_property!` no longer throws `Tuple field type
