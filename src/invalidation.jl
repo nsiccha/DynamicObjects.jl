@@ -717,7 +717,7 @@ function _drop_view_copies!(view, targets)
         value, in_flight = lock(c.lock) do
             (get(c.cache.overlay, name, _missing_sentinel), haskey(c.computing.overlay, name))
         end
-        if value isa IndexableProperty
+        if _own_wrapper(view, name, value)
             length(value.cache) > 0 && push!(local_dropped, name)
             empty!(value.cache)
         elseif value !== _missing_sentinel || in_flight
@@ -821,7 +821,7 @@ function _drop_property!(o, shared::ThreadsafeDict, name::Symbol; disk::Bool=tru
     value, in_flight = lock(shared.lock) do
         (get(shared.cache, name, _missing_sentinel), haskey(shared.computing, name))
     end
-    dropped = if value isa IndexableProperty
+    dropped = if _own_wrapper(o, name, value)
         held, entry_keys = lock(value.cache.lock) do
             held = collect(keys(value.cache.cache))
             (held, union(held, keys(value.cache.computing)))

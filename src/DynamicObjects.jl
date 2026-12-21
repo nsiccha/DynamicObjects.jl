@@ -2895,9 +2895,10 @@ and settled or in-flight `@state` values. A later read recomputes a derived valu
 or reloads its disk entry. Constructor overrides and mounted request context
 are restored, so clearing does not change the object's inputs.
 
-Indexed wrappers remain attached and their subcaches are emptied in place.
-Held handles and remount views therefore observe subsequent computations and
-clears. Derived child objects are dropped and recreated on demand.
+The object's own indexed wrappers stay attached and their subcaches are emptied
+in place, so held handles and remount views observe subsequent computations and
+clears. If a bare property returns another object's wrapper, clearing drops only
+the cached reference. Derived child objects are dropped and recreated on demand.
 
 Dropping derived values advances the object's version. Holders invalidate what
 they derived from it on their next [`sync!`](@ref). To free memory without that
@@ -2919,7 +2920,7 @@ function _clear_mem_caches_local!(obj)
     pc = getfield(obj, :cache)
     c = pc.cache
     state = _state_names(typeof(obj))
-    held = _trace_scope() === nothing ? nothing : _trace_held(c, state)
+    held = _trace_scope() === nothing ? nothing : _trace_held(obj, state)
     # The object's indexed-property wrappers are kept, their subcaches emptied in place,
     # as `clear_cache!`/`sync!` do: a per-argument subcache outlives the
     # top-level entry through every alias — a mounted request view shares it by
@@ -2940,8 +2941,7 @@ function _clear_mem_caches_local!(obj)
                 if !(value isa Pending) && (name in state || _own_wrapper(obj, name, value))]
         running = [(status, computing, name, computing[name], get(status, name, nothing))
                    for (_, status, computing) in parts for name in state if haskey(computing, name)]
-        subcaches = [(name, value.cache) for (cache, _, _) in parts for (name, value) in cache
-                     if value isa IndexableProperty && !(name in state)]
+        subcaches = [(name, value.cache) for (_, name, value) in kept if !(name in state)]
         # What a holder may have derived from: the values dropped here, except the
         # inputs `_restore_seeds!` puts back and DO's own `__…__` entries.
         dropped = Symbol[name for (cache, _, _) in parts for (name, value) in cache
@@ -2963,22 +2963,23 @@ function _clear_mem_caches_local!(obj)
     end
     _restore_seeds!(pc)
     isempty(dropped) || _object_cleared!(obj, unique!(dropped))
-    held === nothing || _trace_invalidation!(:clear_mem_caches!, obj, _trace_cleared(held, c, state))
+    held === nothing || _trace_invalidation!(:clear_mem_caches!, obj, _trace_cleared(held, obj, state))
     nothing
 end
 
 # What a whole-object clear finds, for a compute trace: the names holding a value, and the
 # indexed ones whose wrapper holds entries (a clear empties those, except `@state` ones).
-function _trace_held(c, state)
+function _trace_held(obj, state)
+    c = getfield(obj, :cache).cache
     entries = lock(c.lock) do
         [(name, value) for (cache, _, _) in _clear_parts(c) for (name, value) in cache]
     end
     (Set{Symbol}(first(e) for e in entries),
      Symbol[name for (name, value) in entries
-            if value isa IndexableProperty && !(name in state) && length(value.cache) > 0])
+            if !(name in state) && _own_wrapper(obj, name, value) && length(value.cache) > 0])
 end
 # The names a clear dropped: gone afterwards (seeds come back), or emptied wrappers.
-_trace_cleared((names, filled), c, state) = union(setdiff(names, first(_trace_held(c, state))), filled)
+_trace_cleared((names, filled), obj, state) = union(setdiff(names, first(_trace_held(obj, state))), filled)
 
 # The raw `(values, status, computing)` dictionaries a whole-object clear
 # empties: a remount view's own and those of its retained object, including
@@ -2987,10 +2988,11 @@ _clear_parts(c::ThreadsafeDict) = ((c.cache, c.status, c.computing),)
 _clear_parts(c::MountedThreadsafeDict) = ((c.shared.cache, c.shared.status, c.shared.computing),
     (c.cache.overlay, c.status.overlay, c.computing.overlay))
 
-# Whether `value`, cached under `name`, is the wrapper of `obj`'s own indexed property
-# `name` — not a value that a bare property computed, which a clear drops.
+# A view also clears its retained object's wrappers. Even a matching indexed
+# name can hold a constructor override borrowed from a different instance.
 _own_wrapper(obj, name::Symbol, value) =
-    value isa IndexableProperty{name} && is_indexed_property(obj, name)
+    value isa IndexableProperty{name} && is_indexed_property(obj, name) &&
+    (value.o === obj || value.o === _retained_object(obj))
 
 # The constructor inputs a whole-object clear puts back (`_restore_seeds!`): for a
 # remount view, its request context and its retained object's own inputs.

@@ -2,7 +2,7 @@ using TestItemRunner
 
 @testmodule RemountClearFixtures begin
 using DynamicObjects
-export RemountStore, RC_CALLS, RC_GEN
+export RemountStore, WrapperHolder, RC_CALLS, RC_GEN
 
 const RC_CALLS = Dict{Any,Int}()
 const RC_GEN = Ref(0)
@@ -18,6 +18,69 @@ _rc_bump!(k) = (RC_CALLS[k] = get(RC_CALLS, k, 0) + 1)
     # Reads the context, so a view computes it in its own subcache.
     tagged(key) = (_rc_bump!((:tagged, key, RC_GEN[])); (tag, RC_GEN[], key))
 end
+
+@dynamicstruct struct WrapperHolder
+    store::RemountStore
+    local_tag = false
+    read_value = local_tag ? store.tagged : store.read_value
+end
+end
+
+@testitem "clearing a bare property drops the reference and leaves borrowed entries intact" setup=[RemountClearFixtures] begin
+using DynamicObjects
+
+for clear in (clear_mem_caches!, o -> DynamicObjects.clear_cache!(o, :read_value))
+    store = RemountStore()
+    holder = WrapperHolder(store)
+    view = remount(holder; local_tag=true)
+    RC_GEN[] = 1
+    @test holder.read_value === store.read_value
+    @test view.read_value === store.tagged
+    @test holder.read_value(1) == (1, 1)
+    @test view.read_value(1) == ("retained", 1, 1)
+    RC_GEN[] = 2
+    clear(view)
+    @test materialization_state(holder, :read_value) === :unmaterialized
+    @test materialization_state(view, :read_value) === :unmaterialized
+    @test store.read_value(1) == (1, 1)
+    @test store.tagged(1) == ("retained", 1, 1)
+    clear_mem_caches!(store)
+    @test store.read_value(1) == (2, 1)
+    @test store.tagged(1) == ("retained", 2, 1)
+end
+end
+
+@testitem "sync! drops a borrowed handle without evicting the owner's unchanged entries" setup=[RemountClearFixtures] begin
+using DynamicObjects
+
+store = RemountStore()
+holder = WrapperHolder(store)
+RC_GEN[] = 1
+@test holder.read_value(1) == (1, 1)
+@test store.tag == "retained"
+sync!(holder)
+RC_GEN[] = 2
+# Move the store's version without touching its context-independent property.
+DynamicObjects.clear_cache!(store, :tag)
+@test sync!(holder) == [:read_value]
+@test materialization_state(holder, :read_value) === :unmaterialized
+@test holder.read_value(1) == (1, 1)
+end
+
+@testitem "a borrowed indexed override survives a clear without reporting an eviction" setup=[RemountClearFixtures] begin
+using DynamicObjects
+
+store = RemountStore()
+holder = RemountStore(; read_value=store.read_value)
+RC_GEN[] = 1
+@test holder.read_value(1) == (1, 1)
+version = object_version(holder)
+RC_GEN[] = 2
+_, trace = with_compute_trace(() -> clear_mem_caches!(holder))
+@test isempty(only(trace.invalidations).dropped)
+@test object_version(holder) == version
+@test holder.read_value === store.read_value
+@test store.read_value(1) == (1, 1)
 end
 
 @testitem "remount shares the retained indexed subcache" setup=[RemountClearFixtures] begin

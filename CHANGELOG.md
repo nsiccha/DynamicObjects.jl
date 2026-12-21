@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.79
+
+- Clearing or invalidating a property that returns another object's indexed
+  handle now drops the cached reference and preserves the owner's entries.
+  `clear_mem_caches!` also preserves entries behind a borrowed constructor
+  override, even when both objects use the same property name.
+
 ## 0.5.78
 
 - On Windows, an `@mmap` DataFrame can now be recomputed when switching
