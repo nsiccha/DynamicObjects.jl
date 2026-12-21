@@ -11,6 +11,11 @@ slots() = DO.worker_status().processes
 gate(obj, x) = obj.gated(x; dir, fetch=identity)
 release(x) = touch(joinpath(dir, "go_$x"))
 started(x) = settles(() -> any(startswith("started_$(x)_"), readdir(dir)), 120.0)
+Base.@noinline function release_lazy_queue()
+    q = DO.JobQueue()
+    DO.configure_queue!(q; workers=1)
+    WeakRef(q)
+end
 try
     DO.configure_queue!(; workers=2, max_running=2)
     @test memo_retention_stats(DO.job_queue()).workers == [nothing, nothing]
@@ -52,13 +57,22 @@ try
     # objects bypass the requester memo while reaching the identical worker address.
     first = Toy(2, root).square(7)
     @test first.pid == pids[1] && second.pid == pids[2]
-    invalidate!(t.square, 7)
+    # A lazy queue is registered even before its first job. Defer finalizers
+    # so its weak key can disappear before the registry learns of the loss.
+    lock(ReentrantLock()) do
+        released = release_lazy_queue()
+        GC.gc(true)
+        @test isnothing(released.value)
+        invalidate!(t.square, 7)
+    end
     invalidate!(t.cube, 7)
     @test !isfile(DO.get_cache_path(t, :cube, 7))
-    @test Toy(2, root).square(7).n > first.n
+    refreshed = Toy(2, root).square(7)
+    @test refreshed.pid == first.pid && refreshed.n > first.n
     hold = gate(t, 4)
     started(4) || error("replacement fit did not start")
-    @test Toy(2, root).square(7).n > second.n
+    refreshed = Toy(2, root).square(7)
+    @test refreshed.pid == second.pid && refreshed.n > second.n
     @test Toy(2, root).cube(7).n > disk.n
 
     # A busy surplus worker survives idle cleanup. Its sibling's abrupt exit fails only

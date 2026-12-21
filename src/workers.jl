@@ -2154,7 +2154,16 @@ function _forward_entry_invalidation(address, name::Symbol, indices::Tuple, kwar
     _forward_invalidation(address, :invalidate!, name, wired...)
 end
 
-_live_connections() = _live_connections(lock(() -> collect(keys(_WORKER_QUEUES)), _WORKER_QUEUES_LOCK))
+function _live_connections()
+    queues = lock(_WORKER_QUEUES_LOCK) do
+        # Iterate the WeakKeyDict directly. Its keys view can count a queue
+        # that GC has cleared, leaving an unassigned slot in the snapshot.
+        JobQueue[q for (q, _) in _WORKER_QUEUES]
+    end
+    # Configuration takes the queue lock before the registry lock.
+    _live_connections(queues)
+end
+
 function _live_connections(queues)
     live = Tuple{_WorkerConn,_QueueWorker}[]
     for q in queues
