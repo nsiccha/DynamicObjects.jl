@@ -10,7 +10,7 @@ using TestItemRunner
 @testmodule ParentReadFixtures begin
 using DynamicObjects
 export ReadParent, ReadHolder, ReadSub, ReadSubDestructured, ReadSubOverridden,
-    ReadVersioned, PR_CALLS, PR_CACHE_BASE
+    ReadVersioned, ReadGroup, OtherHolder, PR_CALLS, PR_CACHE_BASE
 
 const PR_CALLS = Dict{Any,Int}()
 _pr!(key) = (PR_CALLS[key] = get(PR_CALLS, key, 0) + 1)
@@ -21,6 +21,7 @@ const PR_CACHE_BASE = Ref("")
     request = "retained"
     tracked = TrackedFile(path; read = p -> read(p, String))
     content = read(tracked)
+    label = request * ":" * content
     other = "o"
     fit(k::Symbol) = string(content, "-fit-", k)
     @struct child(k::Symbol) = begin
@@ -29,6 +30,8 @@ const PR_CACHE_BASE = Ref("")
         stable = (_pr!((:stable, k)); other * string(k))
         via_fit = fit(k) * "!"
         explicit = __parent__.content * "|"
+        requested = (__parent__.content, __parent__.request)
+        via_label = uppercase(__parent__.label)
         size = length(read(__parent__.tracked))
         @struct leaf = begin
             deep = seen * "."
@@ -46,6 +49,11 @@ end
 @dynamicstruct struct ReadSub
     (; content) = __parent__
     seen = content * "/sub"
+end
+
+@dynamicstruct struct OtherHolder
+    child::ReadSub
+    total = child.seen * "!"
 end
 
 @dynamicstruct struct ReadSubDestructured
@@ -67,6 +75,14 @@ end
     @include overridden = ReadSubOverridden(; content = "fixed")
     subs = [ReadSub(; __parent__ = __self__) for _ in 1:2]
     total = join((sub.seen, destructured.seen, overridden.seen, subs[2].seen), " ")
+end
+
+@dynamicstruct struct ReadGroup
+    group::Function
+    source::Base.RefValue{String}
+    content = source[]
+    kids = group(ReadSub(; __parent__=__self__), ReadSub(; __parent__=__self__))
+    total = (_pr!(:total); join(sort!([k.seen for k in values(kids)]), ","))
 end
 
 # A versioned parent: its children's disk entries live under its cache path.
@@ -166,6 +182,77 @@ write(path, "bb"); notify_change!(h.tracked)
 @test h.overridden.content == "fixed"
 end
 
+@testitem "a targeted parent clear accounts for the children in a container exactly once" setup=[ParentReadFixtures] begin
+using DynamicObjects
+
+for group in ((a, b) -> [a, b], tuple, (a, b) -> Dict(:a => a, :b => b)), warm in (false, true)
+    empty!(PR_CALLS)
+    source = Ref("a")
+    p = ReadGroup(group, source)
+    @test p.total == "a/sub,a/sub"
+    warm && sync!(p)
+    for next in ("b", "c")
+        source[] = next
+        DynamicObjects.clear_cache!(p, :content)
+        @test p.total == "$next/sub,$next/sub"
+    end
+    @test isempty(sync!(p))
+    @test p.total == "c/sub,c/sub"
+    @test isempty(sync!(p))
+    @test PR_CALLS[:total] == 3
+
+    # A separate change before the next sync must still reach the holder.
+    DynamicObjects.clear_cache!(p, :content)
+    @test p.total == "c/sub,c/sub"
+    DynamicObjects.clear_cache!(first(values(p.kids)), :seen)
+    @test sync!(p) == [:total]
+    @test p.total == "c/sub,c/sub"
+    @test PR_CALLS[:total] == 5
+    @test isempty(sync!(p))
+end
+end
+
+@testitem "a separately held child follows its parent without syncing the parent through a back-reference" setup=[ParentReadFixtures] begin
+using DynamicObjects
+
+for clear in (clear_mem_caches!, p -> DynamicObjects.clear_cache!(p, :content), sync!)
+    path = tempname()
+    write(path, "a")
+    p = ReadParent(path)
+    h = OtherHolder(ReadSub(; __parent__=p))
+    @test h.total == "a/sub!"
+    sync!(h)
+    write(path, "bb")
+    notify_change!(p.tracked)
+    @test isempty(sync!(h)) # the parent is outside this walk
+    clear(p)
+    @test h.child.seen == "bb/sub"
+    @test sync!(h) == [:total]
+    @test h.total == "bb/sub!"
+    @test isempty(sync!(h))
+end
+end
+
+@testitem "a parent does not retain readers after their holder or request ends" setup=[ParentReadFixtures] begin
+using DynamicObjects
+
+Base.@noinline function read_and_release(p)
+    c = ReadSub(; __parent__=p, __status__=nothing)
+    c.seen
+    view = remount(p; request="temporary")
+    view.child(:x).requested
+    (WeakRef(getfield(c, :cache).cache.cache), WeakRef(DynamicObjects._requester_token(view)))
+end
+path = tempname()
+write(path, "a")
+p = ReadParent(path; __status__=nothing)
+refs = read_and_release(p)
+GC.gc(true)
+GC.gc(true)
+@test all(ref -> ref.value === nothing, refs)
+@test p.content == "a"
+end
+
 @testitem "a child's cache path follows its parent's re-keyed version" setup=[ParentReadFixtures] begin
 using DynamicObjects
 
@@ -216,12 +303,23 @@ path = tempname(); write(path, "a")
 p = ReadParent(path)
 old = remount(p; request = "old")
 @test old.child(:x).seen == "ax"           # its child view copied `content`
+held = old.child(:x)
+@test held.explicit == "a|"
+@test held.requested == ("a", "old")
+@test held.via_label == "OLD:A"
+held.visits[] = 3
 write(path, "bb"); notify_change!(p.tracked)
 new = remount(p; request = "new")
 @test :content in sync!(new)
 # The old view was not synced: its child view re-reads the forwarded name
 # through its parent instead of recomputing the shared `seen` from its copy.
 @test old.child(:x).seen == "bbx"
+@test held.explicit == "bb|"
+@test held.requested == ("bb", "old")
+@test held.via_label == "OLD:BB"
+@test held.visits[] == 3
+@test new.child(:x).requested == ("bb", "new")
+@test remount(p; request="fresh").child(:x).requested == ("bb", "fresh")
 @test new.child(:x).seen == "bbx"
 @test p.child(:x).seen == "bbx"
 end

@@ -14,6 +14,18 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.79
+
+- Clearing or invalidating a property that returns another object's indexed
+  handle now drops the cached reference and preserves the owner's entries.
+  `clear_mem_caches!` also preserves entries behind a borrowed constructor
+  override, even when both objects use the same property name.
+- After `clear_cache!` refreshes children in a container, the next unchanged
+  `sync!` keeps results recomputed from those children. An independent change
+  to any element still invalidates its dependents.
+- A child held by another object or an older remount view now refreshes
+  cached parent reads when the parent changes. Each view keeps its own inputs.
+
 ## 0.5.78
 
 - On Windows, an `@mmap` DataFrame can now be recomputed when switching

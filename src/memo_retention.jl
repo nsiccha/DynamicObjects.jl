@@ -39,6 +39,12 @@ _unwrap_memo(v) = v isa _RetainedMemo ? v.value : v
 # latches identify a generation in the process that created it.
 Serialization.serialize(s::Serialization.AbstractSerializer, m::_RetainedMemo) = Serialization.serialize(s, m.value)
 
+# The child owns this identity token. Its parent can notify it without keeping
+# an otherwise unreachable immutable child or an entire request alive.
+mutable struct _ParentReader
+    child::Any
+end
+
 # Remount and materialization ownership use the physical store as a weak
 # identity token. An immutable wrapper could be collected while its Dict lives.
 mutable struct _MemoValues{K,V} <: AbstractDict{K,V}
@@ -48,8 +54,10 @@ mutable struct _MemoValues{K,V} <: AbstractDict{K,V}
     # owning this store (`_record_publication_site!`). A hint for the worker's
     # address, checked against the parent before use, and local to this process.
     @atomic published_as::Any
+    @atomic parent_reader::Union{Nothing,_ParentReader}
+    readers::Union{Nothing,WeakKeyDict{_ParentReader,Nothing}}
 end
-_MemoValues(d::Dict{K,V}) where {K,V} = _MemoValues{K,V}(d, nothing, nothing)
+_MemoValues(d::Dict{K,V}) where {K,V} = _MemoValues{K,V}(d, nothing, nothing, nothing, nothing)
 
 # Scope bookkeeping belongs to this process, not to a persisted or transported
 # object. Keep the original one-field wire format, including its cycles/aliases.
