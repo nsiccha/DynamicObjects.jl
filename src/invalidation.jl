@@ -477,7 +477,9 @@ end
 function _drop_other_reads!(o, shared, reach, handled; stored, repath, verb, facts, syncwalk, clearing=nothing)
     children = lock(shared.lock) do
         readers = shared.cache.readers
-        readers === nothing ? () : Any[r.child for r in keys(readers)]
+        # WeakKeyDict has unknown iteration size. Its keys view advertises a
+        # length that GC can shrink, leaving unassigned slots in the snapshot.
+        readers === nothing ? () : Any[r.child for (r, _) in readers]
     end
     isempty(children) && return
     refreshed = Base.IdSet{Any}()
