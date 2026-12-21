@@ -26,13 +26,22 @@ function _dependency_map(T::Type)
     dependencies
 end
 
+# A targeted clear can invalidate a child between syncs. For a container, keep
+# the exact generation changes the holder has already handled until the next
+# comparison. A combined stamp alone cannot be advanced one element at a time.
+struct _SyncStamp
+    id::UInt
+    version::Union{Nothing,UInt64}
+    advances::Union{Nothing,Dict{UInt,Tuple{UInt64,UInt64}}}
+end
+
 # Per-object sync state, anchored on the retained cache's lock: a DO object is an
 # immutable struct and cannot be weakly referenced, its cache lock can. A remount
 # view resolves to its retained source, so the source and every view share one
 # record — the shared cache is what holds the derived values.
 mutable struct _SyncRecord
-    # slot (`name`, or `(name, indexed key)`) => (objectid of the observed value, version)
-    stamps::Dict{Any,Tuple{UInt,UInt64}}
+    # slot (`name`, or `(name, indexed key)`) => last observation and pending advances
+    stamps::Dict{Any,_SyncStamp}
     generation::UInt64
 end
 
@@ -40,7 +49,12 @@ const _SYNC_LOCK = ReentrantLock()
 const _SYNC_RECORDS = WeakKeyDict{ReentrantLock,_SyncRecord}()
 
 _sync_record(shared::ThreadsafeDict) = lock(_SYNC_LOCK) do
-    get!(() -> _SyncRecord(Dict{Any,Tuple{UInt,UInt64}}(), UInt64(1)), _SYNC_RECORDS, shared.lock)
+    get!(() -> _SyncRecord(Dict{Any,_SyncStamp}(), UInt64(1)), _SYNC_RECORDS, shared.lock)
+end
+
+function _stamp(record, slot, id)
+    stamp = get(record.stamps, slot, nothing)
+    stamp !== nothing && stamp.id == id ? stamp : _SyncStamp(id, nothing, nothing)
 end
 
 # An invalidation dropped values of `record`'s object: its version moves, so a
@@ -58,9 +72,12 @@ end
 # the values about to be dropped and stamp the moved version.
 function _object_cleared!(o, dropped)
     lock(_SYNC_LOCK) do
-        record = _sync_record(last(_remount_source(o)))
+        source, shared = _remount_source(o)
+        record = _sync_record(shared)
         filter!(p -> !(_slot_name(first(p)) in dropped), record.stamps)
         _version_moved!(record)
+        _drop_other_reads!(source, shared, dropped, (); stored=false, repath=false,
+                           verb=:clear_mem_caches!, facts=IdDict{Type,Any}(), syncwalk=nothing)
     end
 end
 
@@ -137,6 +154,10 @@ probe per tracked file plus a walk of the cached entries. Each object is synced
 once per call however many parents hold it; `__parent__` back-references are not
 followed. Cycles settle in one call: each changed object's version advances at
 most once, and an unchanged second call leaves both caches and versions alone.
+When a parent changes, children held elsewhere also lose their cached reads
+of those properties. A separate holder drops its own dependent results when
+it next syncs. A live child view re-reads changed parent data even when a
+different request synced the retained object. Its request inputs stay local.
 On a [`remount`](@ref) view it syncs the retained object and then
 drops the view's own copies of the dropped names, and its child views' copies
 of what they read of them. `sync!` of a value that is not
@@ -278,9 +299,12 @@ function _sync!(o)
     root = _sync_collect!(o, walk)
     versions = IdDict{_SyncNode,Tuple{UInt64,UInt64}}()
     for slot in walk.slots
-        current, baseline = _sync_versions(slot.node, versions)
-        previous = get(slot.visit.record.stamps, slot.slot, nothing)
-        reference = previous !== nothing && first(previous) == slot.id ? last(previous) : baseline
+        stamp = _stamp(slot.visit.record, slot.slot, slot.id)
+        # A correction belongs to just this holder and slot. Other holders
+        # compare against the real generations, as does the final stamp below.
+        current, baseline = stamp.advances === nothing ? _sync_versions(slot.node, versions) :
+            _sync_versions(slot.node, empty(versions), stamp.advances)
+        reference = something(stamp.version, baseline)
         reference == current || _sync_changed!(walk, slot.visit, slot.name)
     end
     next = 1
@@ -305,7 +329,7 @@ function _sync!(o)
     empty!(versions)
     for slot in walk.slots
         slot.name in slot.visit.stale && continue
-        slot.visit.record.stamps[slot.slot] = (slot.id, first(_sync_versions(slot.node, versions)))
+        slot.visit.record.stamps[slot.slot] = _SyncStamp(slot.id, first(_sync_versions(slot.node, versions)), nothing)
     end
     local_dropped = Symbol[]
     for (view, visit) in walk.views
@@ -317,13 +341,20 @@ function _sync!(o)
     sort!(unique!(append!(copy(root.dropped), local_dropped)))
 end
 
-function _sync_versions(node::_SyncNode, memo)
+function _sync_versions(node::_SyncNode, memo, advances=nothing)
     get!(memo, node) do
         source = node.source
-        source isa _SyncRecord && return (source.generation, UInt64(1))
+        if source isa _SyncRecord
+            current = source.generation
+            if advances !== nothing
+                move = get(advances, objectid(source), nothing)
+                move !== nothing && last(move) == current && (current = first(move))
+            end
+            return (current, UInt64(1))
+        end
         current = baseline = UInt64(0)
         for child in node.children
-            c, b = _sync_versions(child, memo)
+            c, b = _sync_versions(child, memo, advances)
             current = UInt64(hash(c, UInt(current)))
             baseline = UInt64(hash(b, UInt(baseline)))
         end
@@ -347,7 +378,7 @@ end
 # `clear_mem_caches!` restores them. Returns `(dropped, stale)`: the names that
 # held a value (in memory, or on disk with `stored`), and every name now unset.
 function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
-                        moved=(), stored::Bool=false, repath::Bool=false, verb::Symbol=:sync!,
+                        moved=(), stored::Bool=false, repath::Bool=false, verb::Symbol=:sync!, clearing=nothing,
                         facts=IdDict{Type,Any}(), syncwalk=nothing)
     T = typeof(o)
     f = _type_facts(facts, T)
@@ -360,7 +391,8 @@ function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
     while !isempty(reach)
         stored && append!(dropped, (n for n in sort!(collect(targets)) if _drop_stored_entries!(o, shared, n)))
         filter!(p -> !(_slot_name(first(p)) in targets), record.stamps)
-        append!(dropped, (n for n in sort!(collect(targets)) if _drop_property!(o, shared, n)))
+        disk = verb !== :clear_mem_caches!
+        append!(dropped, (n for n in sort!(collect(targets)) if _drop_property!(o, shared, n; disk)))
         union!(stale, targets)
         # After the drops above: their disk entries live under the current cache path.
         rekey = rekeyed || isempty(stale) ? nothing : _version_rekey(T, stale, inputs)
@@ -371,7 +403,7 @@ function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
             union!(reach, rekey)
             rekeyed = true
         end
-        holders = _drop_child_reads!(o, shared, record, reach; stored, verb, facts, syncwalk)
+        holders = _drop_child_reads!(o, shared, record, reach; stored, verb, facts, syncwalk, clearing)
         targets = setdiff!(_dependents_in(f.dependencies, holders), f.state, inputs, stale)
         reach = copy(targets)
     end
@@ -390,7 +422,7 @@ end
 # anything went. Returns the names of `o`'s slots holding a child that dropped
 # something: what `o` derived from those slots is stale too.
 function _drop_child_reads!(o, shared::ThreadsafeDict, record::_SyncRecord, reach;
-                            stored::Bool, repath::Bool=false, verb::Symbol, facts, syncwalk=nothing)
+                            stored::Bool, repath::Bool=false, verb::Symbol, facts, syncwalk=nothing, clearing=nothing)
     holders = Set{Symbol}()
     isempty(reach) && !repath && return holders
     moves = IdDict{Any,Any}()
@@ -407,13 +439,70 @@ function _drop_child_reads!(o, shared::ThreadsafeDict, record::_SyncRecord, reac
         end
         from === nothing && continue
         push!(holders, name)
-        # `o` drops what it derived from this slot now, so a stamp that saw the
-        # child's previous version moves with it: `o`'s next `sync!` must not drop
-        # the recomputed values again. (A container's stamp is a combined version;
-        # its next `sync!` drops its dependents once more.)
-        value === child && _advance_stamp!(record, slot, child, from)
+        # A sync walk stamps the final versions itself after propagation.
+        syncwalk === nothing && _advance_stamp!(record, slot, value, child, from)
     end
+    _drop_other_reads!(o, shared, reach, keys(moves); stored, repath, verb, facts, syncwalk, clearing)
     holders
+end
+
+# Register once on a child's first memo computation, before it can read its
+# parent. Registration and the snapshot use only the parent's lock. Never hold
+# it across a child drop, or follow a parent back-reference in the sync walk.
+function _register_parent_reader!(child)
+    pc = getfield(child, :cache)
+    parent = get(pc.seed, :__parent__, nothing)
+    _is_dynamic_object(parent) || return
+    c = pc.cache
+    c isa MountedThreadsafeDict && c.probe !== nothing && return
+    store = c isa MountedThreadsafeDict ? c.cache.overlay : c.cache
+    (@atomic store.parent_reader) === nothing || return
+    shared = last(_remount_source(parent))
+    lock(shared.lock) do
+        (@atomic store.parent_reader) === nothing || return
+        readers = shared.cache.readers
+        if readers === nothing
+            readers = shared.cache.readers = WeakKeyDict{_ParentReader,Nothing}()
+        end
+        reader = _ParentReader(child)
+        readers[reader] = nothing
+        @atomic store.parent_reader = reader
+    end
+    nothing
+end
+
+# A child can outlive its parent's memo, belong to a different holder, or be
+# local to another request. Invalidate only what it read of this parent. A
+# separate holder sees the child's generation move when it next synchronizes.
+function _drop_other_reads!(o, shared, reach, handled; stored, repath, verb, facts, syncwalk, clearing=nothing)
+    children = lock(shared.lock) do
+        readers = shared.cache.readers
+        readers === nothing ? () : Any[r.child for r in keys(readers)]
+    end
+    isempty(children) && return
+    refreshed = Base.IdSet{Any}()
+    for child in children
+        child in handled && continue
+        pc = getfield(child, :cache)
+        parent = pc.seed.__parent__
+        names = parent === o ? reach : setdiff(reach, keys(getfield(parent, :cache).seed))
+        # A child can read a view-local expression of the changed data.
+        # The initiating view reports its own drops through the usual path.
+        if parent !== o && parent !== clearing && !(parent in refreshed) &&
+                (syncwalk === nothing || !haskey(syncwalk.views, parent))
+            push!(refreshed, parent)
+            dropped = _drop_view_copies!(parent, names)
+            isempty(dropped) || _trace_invalidation!(verb, parent, dropped)
+        end
+        if pc.cache isa MountedThreadsafeDict
+            _drop_view_reads!(child, parent, names, verb, facts)
+        else
+            # Only a child already in this walk has slots to notify in it.
+            walk = syncwalk !== nothing && haskey(syncwalk.visits, _sync_record(pc.cache)) ? syncwalk : nothing
+            _drop_parent_reads!(child, parent, getfield(parent, :cache).cache, names;
+                                stored, repath, verb, facts, syncwalk=walk)
+        end
+    end
 end
 
 # Drop `child`'s properties that read a parent property named in `reach`, and
@@ -422,7 +511,7 @@ end
 # wrapper emptied in place — stays; only what derives from it goes. Inputs
 # (`__parent__`, index arguments, overrides) and `@state` stay. Returns the
 # child's `object_version` before it moved, or `nothing` when nothing went.
-function _drop_parent_reads!(child, parent, pshared::ThreadsafeDict, reach;
+function _drop_parent_reads!(child, parent, pshared::AbstractThreadsafeDict, reach;
                              stored::Bool, repath::Bool, verb::Symbol, facts, syncwalk=nothing)
     source, shared = _remount_source(child)
     targets = _parent_read_targets(_type_facts(facts, typeof(source)), source, shared, parent, pshared, reach)
@@ -515,13 +604,25 @@ _peek(o, c::AbstractThreadsafeDict, name::Symbol) = name !== :cache && hasfield(
     getfield(o, name) : get(c, name, _missing_sentinel)
 _same_value(a, b) = a !== _missing_sentinel && a === b
 
-# A holder that stamped `child` at exactly `from` already dropped what it derived
-# from it: stamp the version the child moved to.
-function _advance_stamp!(record::_SyncRecord, slot, child, from)
-    id = objectid(child)
-    stamp = get(record.stamps, slot, nothing)
-    seen = stamp !== nothing && first(stamp) == id ? last(stamp) : UInt64(1)
-    seen == from && (record.stamps[slot] = (id, object_version(child)))
+# Only a contiguous sequence of changes already handled here can be skipped.
+# Any prior unseen change or subsequent independent move still invalidates.
+function _advance_stamp!(record::_SyncRecord, slot, value, child, from)
+    stamp = _stamp(record, slot, objectid(value))
+    child_record = _sync_record(last(_remount_source(child)))
+    to = child_record.generation
+    if value === child
+        something(stamp.version, UInt64(1)) == from &&
+            (record.stamps[slot] = _SyncStamp(stamp.id, to, nothing))
+    else
+        advances = stamp.advances
+        if advances === nothing
+            advances = Dict{UInt,Tuple{UInt64,UInt64}}()
+            record.stamps[slot] = _SyncStamp(stamp.id, stamp.version, advances)
+        end
+        id = objectid(child_record)
+        start, stop = get(advances, id, (from, from))
+        stop == to || (advances[id] = (stop == from ? start : from, to))
+    end
     nothing
 end
 
@@ -579,7 +680,7 @@ function _invalidate_property!(o, name::Symbol)
     targets = push!(_dependents_of(T, (name,)), name)
     result = lock(_SYNC_LOCK) do
         record = _sync_record(shared)
-        dropped, stale = _drop_targets!(source, shared, record, targets; stored=true, verb=:clear_cache!)
+        dropped, stale = _drop_targets!(source, shared, record, targets; stored=true, verb=:clear_cache!, clearing=o)
         if source !== o
             append!(dropped, _drop_view_copies!(o, stale))
             _drop_view_child_reads!(o, stale, :clear_cache!)
@@ -684,12 +785,17 @@ function _drop_view_child_reads!(view, reach, verb::Symbol, facts=IdDict{Type,An
     isempty(reach) && return nothing
     c = getfield(view, :cache).cache
     for child in _view_children(view, c)
-        cc = getfield(child, :cache).cache
-        targets = _parent_read_targets(_type_facts(facts, typeof(child)), child, cc, view, c, reach)
-        dropped = _drop_view_copies!(child, targets)
-        isempty(dropped) || _trace_invalidation!(verb, child, dropped)
-        _drop_view_child_reads!(child, targets, verb, facts)
+        _drop_view_reads!(child, view, reach, verb, facts)
     end
+end
+
+function _drop_view_reads!(child, view, reach, verb, facts)
+    c = getfield(view, :cache).cache
+    cc = getfield(child, :cache).cache
+    targets = _parent_read_targets(_type_facts(facts, typeof(child)), child, cc, view, c, reach)
+    dropped = _drop_view_copies!(child, targets)
+    isempty(dropped) || _trace_invalidation!(verb, child, dropped)
+    _drop_view_child_reads!(child, targets, verb, facts)
 end
 
 # The child views `view` holds in its own (view-local) entries, deduplicated.

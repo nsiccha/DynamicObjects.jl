@@ -2133,7 +2133,10 @@ struct _Settling{F,O,A<:Tuple,K<:NamedTuple,L<:Union{Nothing,Base.RefValue{Any}}
 end
 _Settling(f, o, name::Symbol, args::Tuple=(), kwargs::NamedTuple=(;)) =
     _Settling(f, o, name, args, kwargs, nothing)
-(s::_Settling)(status) = s.f(status)
+function (s::_Settling)(status)
+    _register_parent_reader!(s.o)
+    s.f(status)
+end
 
 _settled!(f, value) = nothing
 _settled!(s::_Settling, value) = _property_settled!(s.o, s.name, value, s.args, s.kwargs)
@@ -2899,6 +2902,7 @@ The object's own indexed wrappers stay attached and their subcaches are emptied
 in place, so held handles and remount views observe subsequent computations and
 clears. If a bare property returns another object's wrapper, clearing drops only
 the cached reference. Derived child objects are dropped and recreated on demand.
+Children still held elsewhere lose their cached reads of the cleared values.
 
 Dropping derived values advances the object's version. Holders invalidate what
 they derived from it on their next [`sync!`](@ref). To free memory without that
