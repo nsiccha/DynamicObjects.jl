@@ -657,13 +657,11 @@ _blocking(wait, executor) = await_deferred(wait, executor)
 """
     Pending
 
-Cheap, non-`Task` handle a poller (`fetchindex` / `fetchproperty` / `get!(…; fetch=identity)`)
-gets back while a value is still being computed. It points at where the value will land — a
-`Slot` (bare props) or the backing `(cache, key)` — plus the in-flight latch, so a caller can
-`fetch(p)` to BLOCK for the value (rethrowing if the compute failed) or ignore it and poll
-again later. Replaces the former "`rv` is a `Task` while in-flight" poll contract: callers
-now branch on `rv isa Pending` (still computing) vs. the value (done). The progress/status
-node stays optional and is never relied on for readiness.
+A handle to an in-flight computation returned by polling with `fetchindex`,
+`fetchproperty` or `get!(…; fetch=identity)`. For both bare and indexed properties,
+the handle identifies the cache and key. If `rv isa Pending`, poll again later
+or call `fetch(rv)` to wait for the value. If the computation fails, `fetch`
+rethrows the error. Readiness is independent of the optional progress node.
 
 A handle for a computation started through an executor (a `Deferred` selector, or the
 property's `DynamicObjects.property_executor`) carries that executor, and a blocking
@@ -677,7 +675,7 @@ re-resolves at the invalidation, not when the invalidated computation ends.
 struct Pending{C<:AbstractThreadsafeDict, K, S, E, R}
     cache::C
     key::K
-    slot::S       # a `Slot{T}` for slotted bare props; `nothing` for `cache`-backed keys
+    slot::S       # optional storage with an atomic `set` flag and `value`. Property reads pass `nothing`.
     executor::E   # the executor a blocking `fetch` waits through; `nothing` for none
     resolve::R    # re-runs the access once its computation was retracted; `nothing` for none
     delivery::Union{Nothing,_MemoLatch}

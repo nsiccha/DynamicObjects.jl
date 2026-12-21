@@ -401,6 +401,19 @@ end # @testmodule DOMemberMethodFixtures
     @test DynamicObjects.property_descriptor(MemberMethods, :member_middle) === nothing
 end
 
+@testitem "long-form definitions without __self__ suggest properties and member methods" tags=[:core] begin
+    using DynamicObjects
+
+    # A long-form member method needs a positional receiver. A property uses assignment.
+    ex = :(@dynamicstruct struct Example
+        function scale(x)
+            2x
+        end
+    end)
+    hints = ["short-form", "indexed property", "member method", "positional `__self__`"]
+    @test_throws hints macroexpand(@__MODULE__, ex)
+end
+
 @testitem "inline children call parent member methods as methods" tags=[:core] setup=[DOImports, DOMemberMethodFixtures] begin
     # snag member-method-ca-f20fb4ef: the inline-child auto-forward turned a
     # short-form member method into a `__parent__.name` property, so a bare
