@@ -368,27 +368,11 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             push!(prepend, :(__hash_fields__ = $(Expr(:tuple, :__parent__,
                 (:(DynamicObjects._disk_key($name)) for name in (index_params..., kwarg_names...))...))))
         end
-        # Forward each parent prop as a `@fetch!`-marked property
-        # (`@fetch! nm = __parent__.nm`) rather than one
-        # `(; nm... ) = __parent__` destructure, so a bare reference to a
-        # progress-annotated parent prop threads progress instead of computing
-        # the parent IP with no substatus attached (the "Starting (spinner)"
-        # bug). The existing @fetch! property marker (731e012) wraps each body
-        # at emission as `@fetch! __status__ __parent__.nm` →
-        # `maybefetchproperty!(__status__, __parent__, :nm)`. This degrades to
-        # plain `getproperty(__parent__, nm)` — byte-identical to the old
-        # destructure — when `__status__ === nothing` (Treebars off / no
-        # progress), for serial caches, and for forwarded IPs (wrapper
-        # returned); it attaches a progress substatus only in the
-        # `:parallel`-non-indexed case, and only renders a node for documented
-        # props (undocumented → bare wrapper Treebars inlines). No Task ever
-        # leaks — `fetchproperty!`'s callback applies `Base.fetch`, blocking to
-        # the same value `getproperty` returns today. The destructure is
-        # already split per-member by the main `:tuple` lowering, so emitting
-        # per-member markers (vs one destructure) produces the SAME child
-        # properties, just `@fetch!`-marked. (decision `1vwuhqj`: user chose
-        # fix-directly; @fetch! call-site destructure recognition is the
-        # orthogonal sibling item (a), not used here.)
+        # Forward each parent property separately so `@fetch!` threads the
+        # child's progress through `maybefetchproperty!(__status__, __parent__, :nm)`.
+        # Without progress this calls `getproperty`. With progress, a bare
+        # computation can attach its substatus while the reader waits for the
+        # value. Reading an indexed property returns the wrapper for later calls.
         for nm in forwarded
             push!(prepend, :(@fetch! $nm = __parent__.$nm))
         end
@@ -596,8 +580,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 metadata.doc[] = nothing
                 continue
             end
-            fname = Meta.isexpr(arg.args[1], :call) ? arg.args[1].args[1] : arg.args[1]
-            error("Use short-form syntax for properties in @dynamicstruct: `$fname(...) = ...` instead of `function $fname(...) ... end`. If `$fname` is a helper that doesn't depend on the struct's state, move it outside the @dynamicstruct body.")
+            error("In @dynamicstruct $type, use short-form syntax for a property (`name = ...`) " *
+                  "or an indexed property (`name(args...) = ...`). " *
+                  "To define a member method, add a required positional `__self__` argument to `function $(arg.args[1])`.")
         end
         if Meta.isexpr(arg, :(=))
             arg, rhs = arg.args

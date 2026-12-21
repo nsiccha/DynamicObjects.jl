@@ -16,12 +16,9 @@ export with_cache_entry
 import SHA, Serialization, Mmap, Treebars, ScopedValues, Malt
 using FileWatching.Pidfile: mkpidlock
 
-# Treebars 0.1.1 is the floor for the three Treebars features checked below:
-# 0.1.1 (`14068fa`) is the first Treebars version number that carries all of them, so Pkg
-# refuses an older Treebars when it resolves. The worker mirror raises our compat floor to
-# 0.1.6. The commits that brought these earlier features still say 0.1.0.
-# The checks stay for an environment that loads DO without resolving against that floor, such
-# as a Manifest resolved before it and loaded as it is.
+# Project.toml requires Treebars 0.1.8 or later in the 0.1 series. The three
+# features checked below first shipped together under version 0.1.1 (`14068fa`).
+# Keep these checks for environments loading an older, already resolved Manifest.
 #
 # Every unmarked property body is wrapped in `Treebars.@progress_scope` (decision `0r44qxt`).
 # Treebars has it from `bdf76d5`.
@@ -828,9 +825,8 @@ end
 # ── Magic properties resolvable as BARE references inside a body ───────────
 # So a property body may write `__hash__` (not `__self__.__hash__`) and have it
 # resolved like a sibling property. The injected data-side auto-properties are
-# otherwise absent from a struct's `prop_names` (they live only in the slot-
-# inference topology), so `walk_rhs` would leave a bare `__hash__` as a free
-# variable. `__parent__` is here too: an external struct mounted with
+# otherwise absent from a struct's `prop_names`, so `walk_rhs` would leave a
+# bare `__hash__` as a free variable. An external struct mounted with
 # `@include` receives its parent as a constructor keyword without declaring it,
 # so a bare `__parent__` (e.g. `__hash_fields__ = (__parent__,)`) was an
 # `UndefVarError` (snag `include-child-em-c6b53d27`); inline children declare
@@ -1031,14 +1027,13 @@ _report_disk_load!(s::Treebars.ProgressNode, cache_path, size_bytes) =
 """
     PropertyCache{D}(cache)
 
-Per-DO-instance memoization cache for `@dynamicstruct` properties. `cache::D` is
-the underlying `Dict` (`:serial`) or `ThreadsafeDict` (`:parallel`) holding the
-memoized values for non-indexed properties. `seed` is the exact kwargs the
-instance (or, for a [`remount`](@ref) view, the view) was created with: instance
-inputs, not derived memos. [`clear_mem_caches!`](@ref) drops the memos and
-restores the seeds, so constructor wiring (`__parent__`, index params, property
-overrides, request context) survives a clear instead of recomputing from a
-fallback or throwing `MethodError` for an undeclared name.
+Per-instance cache for `@dynamicstruct` properties. The generated constructor uses
+a `ThreadsafeDict` to store bare property values and indexed property wrappers
+by name. Each wrapper has a separate cache keyed by the call arguments.
+`seed` holds the keyword arguments used to create the instance or [`remount`](@ref)
+view. [`clear_mem_caches!`](@ref) drops the memoized values and restores these
+inputs, preserving `__parent__`, index parameters, property overrides and
+request context.
 """
 struct PropertyCache{D<:AbstractDict{Symbol,Any}}
     cache::D
@@ -1224,12 +1219,10 @@ include("memo_retention.jl")
 """
     AbstractThreadsafeDict{K,V}
 
-Supertype for the lock-protected dicts that back `:parallel` indexed properties.
-The concrete subtype `ThreadsafeDict` shares the
-`(lock, cache, status, computing, errors)` shape so that `getstatus` / `fetchindex` /
-`entries` and the `IndexableProperty` `getindex` dispatch generically. In-flight computes
-are coordinated by the `computing` condition latch (no retained Task — the value lands in
-`cache`/the slot); a failure lands in `errors`.
+Supertype for the lock-protected caches used by bare and indexed properties.
+`ThreadsafeDict` and remount views share the same fields. Under `lock`, readers
+coordinate through a per-key latch in `computing`. The cache records values in
+`cache`, failures in `errors` and progress nodes in `status`.
 """
 abstract type AbstractThreadsafeDict{K,V} <: AbstractDict{K,V} end
 
@@ -2110,9 +2103,10 @@ value stays stored and is returned to the caller.
 `o` is the object whose read ran the computation: a `remount` view when one did. A view
 whose computation reads request context reports its own value.
 
-Notify from here, not from the property's body: inside the body the value is not stored
-yet, the computation can still fail, and reading the property waits for itself. Keep the
-hook short and start heavy work on another task. Unlike `BackgroundCache`'s `on_settle`
+Send notifications from this hook. While the property body runs, the cache has yet
+to store the value and the computation can still fail. A blocking read that would
+make the computing task wait for itself reports a cycle through `PropertyComputationError`.
+Keep the hook short and start heavy work on another task. Unlike `BackgroundCache`'s `on_settle`
 there is no `old` value, because a dropped value is gone before its replacement is computed:
 carry whatever a consumer compares in the value itself.
 """
@@ -2241,7 +2235,7 @@ end
 getstatus(::IndexableProperty, indices...; kwargs...) = nothing
 
 # `cancel!` / `cancel_all!` were removed (2026-07): interrupting a running compute required
-# the retained compute Task, which we no longer keep — the value lands in `cache`/the slot
+# the retained compute Task, which we no longer keep — the value lands in `cache`
 # and failures in `errors`, so the Task carries nothing. There is no cooperative-cancellation
 # replacement; cancellation is not a supported operation.
 
@@ -2703,8 +2697,8 @@ is a [`Pending`](@ref) handle (the compute is still in flight — `fetch` it to
 block for the value) or the already-computed result, and `status` is the
 substatus object or `nothing`.
 
-For `Dict`-backed caches (serial), falls through to `getproperty` (synchronous,
-no status). The two-phase dance only applies to `ThreadsafeDict`-backed caches.
+Fixed fields, indexed property wrappers and objects without an
+`AbstractThreadsafeDict` cache pass the value directly to `fetch` with no status.
 """
 fetchproperty(fetch, o, name::Symbol) = begin
     if !(hasfield(typeof(o), :cache) && getfield(o, :cache) isa PropertyCache)
