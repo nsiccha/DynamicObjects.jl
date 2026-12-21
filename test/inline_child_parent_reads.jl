@@ -253,6 +253,25 @@ GC.gc(true)
 @test p.content == "a"
 end
 
+@testitem "a parent clear refreshes live children while a dead reader awaits cleanup" setup=[ParentReadFixtures] begin
+using DynamicObjects
+
+Base.@noinline read_once(p) = ReadSub(; __parent__=p, __status__=nothing).seen
+source = Ref("a")
+p = ReadGroup(tuple, source; __status__=nothing)
+live = ReadSub(; __parent__=p, __status__=nothing)
+@test live.seen == "a/sub"
+# A lock defers finalizers on this thread. A weak key can disappear before
+# the dictionary's cleanup runs, just as it can during invalidation.
+lock(ReentrantLock()) do
+    @test read_once(p) == "a/sub"
+    source[] = "b"
+    GC.gc(true)
+    DynamicObjects.clear_cache!(p, :content)
+end
+@test live.seen == "b/sub"
+end
+
 @testitem "a child's cache path follows its parent's re-keyed version" setup=[ParentReadFixtures] begin
 using DynamicObjects
 
