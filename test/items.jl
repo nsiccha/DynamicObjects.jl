@@ -968,6 +968,14 @@ retain the original exception through unwrap_error.
     @test err3.property == :will_fail_indexed
     @test err3.indices == ("xyz",)
     @test DynamicObjects.unwrap_error(err3) isa ErrorException
+
+    # One that another process recorded carries no backtrace; nested, it prints too.
+    inner = DynamicObjects.PropertyComputationError("Inner", :a, (), (), (ErrorException("cause"), nothing))
+    outer = DynamicObjects.PropertyComputationError("Outer", :b, (), (), (inner, nothing))
+    @test sprint(showerror, outer) == """
+        PropertyComputationError: computing `b` on Outer
+          Caused by: PropertyComputationError: computing `a` on Inner
+          Caused by: cause"""
 end
 
 @testitem "entries / cached_entries" tags=[:core] setup=[DOImports, DOFixtures, DOSlotFixtures, DOStatusFixtures, DOIncludeFixtures, DOMmapFixtures, DOFreshFixtures] begin

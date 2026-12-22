@@ -1050,12 +1050,8 @@ end
 # attach work to it. PropertyCache caches only the one-shot per-name
 # IP-wrapper / first-compute result (no kwargs in the cache key);
 # kwargs-keyed caching is the IP wrapper's job (`memoize!`).
-# `getorcomputeproperty` routes around this layer when indices/kwargs are
-# present (see ~L1109), so this overload only needs to handle the
-# bare-name case.
 Base.get!(f::Function, c::PropertyCache, key; substatus=nothing, link=nothing, kwargs...) =
     get!(f, c.cache, key; substatus, link)
-Base.get!(f::Function, ::PropertyCache, key, indices...; kwargs...) = f(nothing)
 Base.setindex!(c::PropertyCache, args...) = setindex!(c.cache, args...)
 Base.show(io::IO, pc::PropertyCache) =
     print(io, "PropertyCache(", length(pc.cache), " properties)")
@@ -1644,15 +1640,8 @@ _indexed_substatus_f(o, ::Val{name}, key::_MemoKey) where {name} =
     end
 _indexed_compute(o, ::Val{name}, key::_MemoKey) where {name} =
     _Settling(o, name, key.args, key.kwargs) do s
-        # Call `_computeproperty` directly, NOT `getorcomputeproperty`:
-        # the latter, when `indices` and `kwargs` are both empty AND
-        # `is_indexed_property(o, name)` (we're already inside the IP wrapper,
-        # so this is always true), short-circuits to return the IP wrapper
-        # itself (see `getorcomputeproperty`'s IP-wrapper branch ~L1156).
-        # That would cache the IP wrapper at `((), (;))` instead of running
-        # the body — `@memo! o.foo()` on a 0-arg IP would never actually
-        # compute anything. `_computeproperty` skips the wrapper short-circuit
-        # and goes straight to the body.
+        # `_computeproperty` runs the body. `getorcomputeproperty` would return
+        # the property's IP wrapper.
         v = _computeproperty(o, name, key.args...; __status__=s, key.kwargs...)
         _adopt_source_child(o, name, key, v)
     end
@@ -1949,11 +1938,13 @@ Run a deferred compute on the calling task, publishing its value (or recording i
 exactly as an undeferred compute would. Returns `false` without running if `d` was already
 run or abandoned. Failures are recorded for waiters/pollers, not rethrown.
 """
-function run!(d::DeferredCompute)
+run!(d::DeferredCompute) = _run_claimed!(d, d.f)
+function _run_claimed!(d::DeferredCompute, @nospecialize(f))
     _claim!(d) || return false
+    work = Ref{Any}(f)   # untyped, so one closure is compiled for every computation
     try
         _as_requested(d.requester) do
-            _run_cache_compute!(d.cache, d.key, d.latch, d.f, d.status)
+            _run_cache_compute!(d.cache, d.key, d.latch, work[], d.status)
         end
     catch
         # recorded in `d.cache.errors` and the substatus by `_run_cache_compute!`
@@ -2405,6 +2396,15 @@ _backoff_ns(c::BackgroundCache, n::Int) = begin
     isfinite(delay) ? round(UInt64, delay * 1e9) : typemax(UInt64)
 end
 
+# End `key`'s refresh as failed and back off before the next. Returns the number of
+# failures in a row. The caller holds `c.lock`.
+function _note_swr_failure!(c::BackgroundCache, key)
+    delete!(c.refreshing, key)
+    n = c.failures[key] = get(c.failures, key, 0) + 1
+    c.not_before[key] = time_ns() + _backoff_ns(c, n)
+    n
+end
+
 # Drop every settled/gate record for `key`. The in-flight marker is owned by the
 # refresh task and is never cleared here. Call under `c.lock`.
 function _drop_swr_key!(c::BackgroundCache, key)
@@ -2477,13 +2477,7 @@ function _run_swr_refresh!(c::BackgroundCache{K,V}, key::K) where {K,V}
     try
         _settle_swr_key!(c, key, c.build(key)::V)
     catch e
-        n = lock(c.lock) do
-            delete!(c.refreshing, key)
-            n = get(c.failures, key, 0) + 1
-            c.failures[key] = n
-            c.not_before[key] = time_ns() + _backoff_ns(c, n)
-            n
-        end
+        n = lock(() -> _note_swr_failure!(c, key), c.lock)
         @error "BackgroundCache refresh failed; keeping the previous value" key = key attempt = n exception = (e, catch_backtrace())
     end
     nothing
@@ -2557,17 +2551,7 @@ function _run_swr_batch!(c::BackgroundCache{K,V}, batch_keys::Vector{K}) where {
         results = c.build(copy(batch_keys))::AbstractDict
     catch e
         bt = catch_backtrace()
-        attempts = lock(c.lock) do
-            ns = Dict{K,Int}()
-            for k in batch_keys
-                delete!(c.refreshing, k)
-                n = get(c.failures, k, 0) + 1
-                c.failures[k] = n
-                c.not_before[k] = time_ns() + _backoff_ns(c, n)
-                ns[k] = n
-            end
-            ns
-        end
+        attempts = lock(() -> Dict{K,Int}(k => _note_swr_failure!(c, k) for k in batch_keys), c.lock)
         # One record for the whole batch: a thrown call is a single failure
         # event, so every key shares one exception/backtrace. (Per-key records
         # stay for keys missing from, or mistyped in, a successful result.)
@@ -2579,13 +2563,7 @@ function _run_swr_batch!(c::BackgroundCache{K,V}, batch_keys::Vector{K}) where {
             _settle_swr_key!(c, k, results[k]::V)
         catch e
             bt = catch_backtrace()
-            n = lock(c.lock) do
-                delete!(c.refreshing, k)
-                nn = get(c.failures, k, 0) + 1
-                c.failures[k] = nn
-                c.not_before[k] = time_ns() + _backoff_ns(c, nn)
-                nn
-            end
+            n = lock(() -> _note_swr_failure!(c, k), c.lock)
             @error "BackgroundCache batch refresh failed; keeping the previous value" key = k attempt = n exception = (e, bt)
         end
     end
@@ -2811,12 +2789,9 @@ maybepop!(c::AbstractThreadsafeDict, key) = begin
 end
 
 # Subcache factory for indexed-property dicts — the cache is always a
-# `ThreadsafeDict`. The owner-aware form lets a mounted wrapper rebuild nested
-# child views with the CURRENT parent while ordinary caches retain the historic
-# `(ParentType, Val{name})` override seam.
-subcache(pc::PropertyCache, owner, v::Val) = subcache(pc, typeof(owner), v)
-subcache(pc::PropertyCache, ::Type, ::Val) = subcache(pc)
-subcache(::PropertyCache{<:AbstractThreadsafeDict}) = ThreadsafeDict()
+# `ThreadsafeDict`. The owner lets a mounted wrapper rebuild nested child views
+# with the CURRENT parent.
+subcache(::PropertyCache{<:AbstractThreadsafeDict}, owner, ::Val) = ThreadsafeDict()
 function subcache(pc::PropertyCache{<:MountedThreadsafeDict}, owner, ::Val{name}) where {name}
     mounted = pc.cache
     source_ip = getproperty(mounted.source, name)
@@ -3125,7 +3100,7 @@ struct NoKeyTracker <: KeyTracker end
 # module global (not a struct field — `SharedFileTracker`'s shape can't change
 # under Revise on 1.10) keyed by path: same file serializes, distinct files
 # don't contend beyond the brief registry lookup.
-_key_tracker_locks = DiskCacheLocks()
+const _key_tracker_locks = DiskCacheLocks()
 function _record_key_to_path(path, key)
     mkpath(dirname(path))
     lock(get_path_lock!(_key_tracker_locks, path)) do
@@ -3233,136 +3208,113 @@ _computeproperty_body(o, name, indices::Vararg{Any,N}; __status__=nothing, kwarg
     _status_kw = is_generated_property(o, name) ? (; __status__) : (;)
     try
         if iscached(o, vname, indices...; kwargs...) && !_remount_invalidated(o, name)
-            loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
-            cache_path = get_cache_path(o, name, indices...; kwargs...)
-            cache_path = _prepare_cache_path(o, cache_path)
-            __strict__ = getorcomputeproperty(o, :__strict__)
-            _cache_context = """Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))
-Cache dict: ThreadsafeDict (parallel)
-If multiple objects with the same hash are writing here concurrently, this may indicate a concurrency issue or a hashing collision."""
-            # A failed cache READ must not reuse `_cache_context`: its
-            # concurrency/hash-collision hypothesis is apt for the trylock warning it
-            # was written for, but a read failure is far more often a partial or
-            # stale file (the disk filled mid-write, a writer was interrupted, the
-            # format changed). Asserting the wrong cause sends an operator hunting
-            # for hash collisions during a disk-full. Name the file; let the
-            # exception state the cause.
-            _load_fail_context = """Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))
-Cache file: $cache_path ($(isfile(cache_path) ? string(filesize(cache_path), " bytes") : "missing"))
-A truncated/partial file usually means the disk filled or a writer was interrupted. The file is deleted and the value recomputed."""
-            disk_locks = _disk_cache(o, vname)
-            rv = if __strict__ && !isnothing(disk_locks)
-                path_lock = get_path_lock!(disk_locks, cache_path)
-                # Concurrent access to the same cache file means N distinct but
-                # content-equal instances of this type are racing the same disk
-                # file instead of being interned to one shared instance. In-memory
-                # memoization is per-instance and cannot dedup content-equal copies;
-                # it is also defeated when the memo key (call args) is finer-grained
-                # than the disk key (content hash) under an input-normalizing
-                # constructor. `trylock` atomically rejects the second-caller race
-                # (the prior `islocked` + `lock(...) do` pair was racy). On a race we
-                # now WARN and block-and-read: this was a hard error under decision
-                # 1hz5p6b, but the user reversed that 2026-07-01 (no longer wanted as
-                # an error — still logged). After the warning we `lock(path_lock)`, so
-                # the try/finally below always runs holding the lock: the racing caller
-                # waits for the writer, then reads the now-ready cache (or recomputes if
-                # the writer failed to save). The warning still surfaces the interning
-                # gap (N content-equal instances not interned to one).
-                if !trylock(path_lock)
-                    @warn("""Concurrent access to disk cache $cache_path — \
-                          N distinct but content-equal instances of \
-                          $(nameof(typeof(o))) are racing this cache file instead \
-                          of being interned to one. In-memory memoization is \
-                          per-instance and cannot dedup content-equal copies; \
-                          intern the object at its construction site so the value \
-                          is computed once. A common subtle cause: the memo key \
-                          (call args) is finer-grained than the disk key (content \
-                          hash) because the constructor normalizes its inputs, so \
-                          two arg-sets collapse to one cache file but stay two \
-                          un-shared instances.
-$_cache_context""")
-                    lock(path_lock)
-                end
-                try
-                    cache_status = get_cache_status(cache_path)
-                    rv = if cache_status == :ready
-                        _report_disk_load!(__status__, cache_path, filesize(cache_path))
-                        _trace_disk!(o, name, true)
-                        try
-                            load(_disk_format(o, vname), cache_path, _disk_eltype(o, vname))
-                        catch e
-                            # isa(e, ArgumentError) && rethrow()
-                            @warn "Cache read failed for $cache_path — deleting it and recomputing.\n$_load_fail_context" exception=e
-                            rm(cache_path; force=true)
-                            nothing
-                        finally
-                            loading == 0 || _observe_wait!(:disk_load, loading)
-                        end
-                    else
-                        cache_status == :started && @warn "Cache file $cache_path exists but has size 0 — assuming an interrupted write (e.g. the disk filled). Recomputing.\n$_load_fail_context"
-                        nothing
-                    end
-                    if isnothing(rv) || resumes(o, vname, indices...; kwargs...)
-                        @debug "Generating $cache_path...\n$_cache_context"
-                        _trace_disk!(o, name, false)
-                        rv = _compute_and_save(guard, o, vname, cache_path) do
-                            compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                        end
-                    end
-                    rv
-                finally
-                    unlock(path_lock)
-                end
-            else
-                # Non-strict or no disk locks: original flow
-                cache_status = get_cache_status(cache_path)
-                rv = if cache_status == :ready
-                    _report_disk_load!(__status__, cache_path, filesize(cache_path))
-                    _trace_disk!(o, name, true)
-                    try
-                        load(_disk_format(o, vname), cache_path, _disk_eltype(o, vname))
-                    catch e
-                        @warn "Cache read failed for $cache_path — deleting it and recomputing.\n$_load_fail_context" exception=e
-                        rm(cache_path; force=true)
-                        cache_status = :unstarted
-                        touch(cache_path)
-                        nothing
-                    finally
-                        loading == 0 || _observe_wait!(:disk_load, loading)
-                    end
-                else
-                    if cache_status == :started
-                        @warn "Cache file $cache_path exists but has size 0.\nAssuming a previous run failed.\n$_cache_context\nEnable __strict__=true for disk cache locking to prevent concurrent write issues."
-                    end
-                    touch(cache_path)
-                    nothing
-                end
-                if cache_status != :ready || resumes(o, vname, indices...; kwargs...)
-                    @debug "Generating $cache_path...\n$_cache_context"
-                    _trace_disk!(o, name, false)
-                    rv = _compute_and_save(guard, o, vname, cache_path) do
-                        compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                    end
-                end
-                rv
-            end
-            _memo_retention_enabled() && _record_memo_disk!(guard, o, name, indices, kwargs, cache_path)
-            rv
+            _disk_value(guard, o, vname, __status__, _status_kw, indices...; kwargs...)
         else
             compute_property(o, vname, indices...; _status_kw..., kwargs...)
         end
     catch e
-        kw_tuple = isempty(kwargs) ? () : Tuple(pairs(kwargs))
-        bt = catch_backtrace()
-        throw(PropertyComputationError(
-            string(typeof(o).name.name),
-            name,
-            indices,
-            kw_tuple,
-            (e, bt),
-        ))
+        throw(_property_error(o, name, indices, kwargs, e, catch_backtrace()))
     end
 end
+# The value of a property stored on disk: its entry, or the body's result, which then
+# becomes the entry.
+function _disk_value(guard, o, vname::Val{name}, status, status_kw, indices...; kwargs...) where {name}
+    loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
+    path = _prepare_cache_path(o, get_cache_path(o, name, indices...; kwargs...))
+    locks = getorcomputeproperty(o, :__strict__) ? _disk_cache(o, vname) : nothing
+    value = locks === nothing ?
+        _load_or_compute(guard, o, vname, path, status, status_kw, loading, false, indices...; kwargs...) :
+        _with_entry_lock(o, get_path_lock!(locks, path), path) do
+            _load_or_compute(guard, o, vname, path, status, status_kw, loading, true, indices...; kwargs...)
+        end
+    _memo_retention_enabled() && _record_memo_disk!(guard, o, name, indices, kwargs, path)
+    value
+end
+
+_object_context(o) = "Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))"
+
+# Concurrent access to the same cache file means N distinct but content-equal
+# instances of this type are racing the same disk file instead of being interned to
+# one shared instance. In-memory memoization is per-instance and cannot dedup
+# content-equal copies; it is also defeated when the memo key (call args) is
+# finer-grained than the disk key (content hash) under an input-normalizing
+# constructor. The racing caller warns (decision 1hz5p6b made it an error; the user
+# reversed that on 2026-07-01) and waits, then reads the entry the writer left, or
+# recomputes if the writer failed to save. `trylock` decides atomically who races.
+function _with_entry_lock(f, o, path_lock, path)
+    if !trylock(path_lock)
+        @warn("""Concurrent access to disk cache $path — \
+              N distinct but content-equal instances of \
+              $(nameof(typeof(o))) are racing this cache file instead \
+              of being interned to one. In-memory memoization is \
+              per-instance and cannot dedup content-equal copies; \
+              intern the object at its construction site so the value \
+              is computed once. A common subtle cause: the memo key \
+              (call args) is finer-grained than the disk key (content \
+              hash) because the constructor normalizes its inputs, so \
+              two arg-sets collapse to one cache file but stay two \
+              un-shared instances.
+$(_object_context(o))
+If multiple objects with the same hash are writing here concurrently, this may indicate a concurrency issue or a hashing collision.""")
+        lock(path_lock)
+    end
+    try
+        f()
+    finally
+        unlock(path_lock)
+    end
+end
+
+# `locked`: this process's writers of `path` take turns. Without that, the empty file
+# put there marks the entry as started for another reader.
+function _load_or_compute(guard, o, vname::Val{name}, path, status, status_kw, loading, locked::Bool,
+                          indices...; kwargs...) where {name}
+    value = _stored_value(o, vname, path, status, loading)
+    stored = value !== _missing_sentinel
+    stored && !resumes(o, vname, indices...; kwargs...) && return value
+    stored || locked || touch(path)
+    @debug "Generating $path...\n$(_object_context(o))"
+    _trace_disk!(o, name, false)
+    # A body that resumes continues from the stored value, `nothing` without one.
+    previous = stored ? value : nothing
+    _compute_and_save(guard, o, vname, path) do
+        compute_property(o, vname, indices...; status_kw..., _resume_kw(o, vname, previous)..., kwargs...)
+    end
+end
+
+# The entry at `path`, or `_missing_sentinel` without a usable one: a stored `nothing`
+# is a value. An unreadable entry is deleted.
+function _stored_value(o, vname::Val{name}, path, status, loading) where {name}
+    state = get_cache_status(path)
+    if state === :ready
+        _trace_disk!(o, name, true)
+        try
+            return _read_entry(o, vname, path, status, loading)
+        catch e
+            @warn "Cache read failed for $path — deleting it and recomputing.\n$(_entry_context(o, path))" exception=e
+            rm(path; force=true)
+        end
+    elseif state === :started
+        @warn "Cache file $path exists but has size 0 — assuming an interrupted write (e.g. the disk filled). Recomputing.\n$(_entry_context(o, path))"
+    end
+    _missing_sentinel
+end
+# A failed cache READ is far more often a partial or stale file (the disk filled
+# mid-write, a writer was interrupted, the format changed) than a race or a hash
+# collision. Name the file; the exception states the cause.
+_entry_context(o, path) = """$(_object_context(o))
+Cache file: $path ($(isfile(path) ? string(filesize(path), " bytes") : "missing"))
+A truncated/partial file usually means the disk filled or a writer was interrupted. The file is deleted and the value recomputed."""
+
+function _read_entry(o, vname::Val, path, status, loading)
+    _report_disk_load!(status, path, filesize(path))
+    try
+        load(_disk_format(o, vname), path, _disk_eltype(o, vname))
+    finally
+        loading == 0 || _observe_wait!(:disk_load, loading)
+    end
+end
+
 # Fast, closure-free cache peek for the bare-property hit path in
 # `getorcomputeproperty`. Returns the cached value, or `_missing_sentinel` on a
 # miss. Uses explicit lock/unlock (not `lock() do`) to keep the hot hit path
@@ -3384,22 +3336,9 @@ _peek_hit(c::AbstractDict, key) = get(c, key, _missing_sentinel)
 _peek_hit(c::MountedThreadsafeDict, name::Symbol) =
     (_revalidate_alias!(c, name); invoke(_peek_hit, Tuple{AbstractThreadsafeDict,Symbol}, c, name))
 
-Base.@constprop :aggressive getorcomputeproperty(o, name, indices...; kwargs...) = if hasfield(typeof(o), name)
-    @assert length(indices) == length(kwargs) == 0
-    getfield(o, name)
-elseif !isempty(indices) || !isempty(kwargs)
-    # Non-empty indices/kwargs path: bypass the PropertyCache layer entirely.
-    # PropertyCache keys only on `name` (it's meant to cache one-shot
-    # IP-wrapper construction per property — see the IP-wrapper return
-    # branch below). Forwarding `(indices, kwargs)` through `get!(::PropertyCache, …)`
-    # is unsound: the cache would collide across different (indices, kwargs)
-    # tuples, and the inner `Base.get!(::AbstractThreadsafeDict, …)` rejects
-    # arbitrary kwargs with MethodError. The IP-wrapper / `memoize!` machinery
-    # owns kwargs-keyed caching for indexed properties; we just hand off.
-    _computeproperty(o, name, indices...; __status__, kwargs...)
-else
-    _getorcompute_bare(o, name)
-end
+# The value of property `name`; for an indexed property, its `IndexableProperty`.
+Base.@constprop :aggressive getorcomputeproperty(o, name) =
+    hasfield(typeof(o), name) ? getfield(o, name) : _getorcompute_bare(o, name)
 @inline function _getorcompute_bare(o, name::Symbol; link=nothing)
     cache = getfield(o, :cache)
     # The field accepts mounted caches too. Narrow the ordinary constructor's
@@ -3451,9 +3390,7 @@ function _getorcompute_bare(cache::PropertyCache{<:MountedThreadsafeDict}, o, na
     invoke(_getorcompute_bare, Tuple{PropertyCache,Any,Symbol}, cache, o, name; link)
 end
 _bare_substatus_f(o, name) =
-    if name != :__substatus__ && name != :__status__ &&
-       !(startswith(string(name), "__") && endswith(string(name), "__")) &&
-       is_generated_property(o, name) && !is_indexed_property(o, name)
+    if !_is_dunder(name) && is_generated_property(o, name) && !is_indexed_property(o, name)
         () -> begin
             root = o.__status__
             compute_property(o, Val(:__substatus__), name; __status__=root, __pending__=true)
@@ -6853,6 +6790,8 @@ struct PropertyComputationError <: Exception
     kwargs::Tuple  # tuple of pairs
     cause::Any
 end
+_property_error(o, name::Symbol, args::Tuple, kwargs, err, bt=nothing) =
+    PropertyComputationError(string(nameof(typeof(o))), name, args, Tuple(pairs(kwargs)), (err, bt))
 
 """
     unwrap_error(e)
@@ -6908,9 +6847,8 @@ end
 # PropertyComputationError prints its own filtered backtrace via the 2-arg
 # showerror; nested ones must use that path. Otherwise prefer the 3-arg form
 # when a backtrace is available.
-_show_cause(io, err::PropertyComputationError, _bt) = showerror(io, err)
-_show_cause(io, err, ::Nothing) = showerror(io, err)
-_show_cause(io, err, bt) = showerror(io, err, bt)
+_show_cause(io, err, bt) =
+    err isa PropertyComputationError || bt === nothing ? showerror(io, err) : showerror(io, err, bt)
 
 include("structure.jl")
 

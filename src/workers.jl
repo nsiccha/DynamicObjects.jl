@@ -1052,7 +1052,7 @@ function _worker_control(verb::Val{:invalidate}, reply::Channel, address, op::Sy
     end
     put!(reply, result)
 end
-function _worker_control(::Val{:invalidate}, address, verb::Symbol, args...)
+function _worker_control(::Val{:invalidate}, address::_Address, verb::Symbol, args...)
     o = _resolve_existing(address, _W_OBJECTS)
     o === nothing && return
     _apply_invalidation(Val(verb), o, args...)
@@ -1163,13 +1163,16 @@ function _remote_fetch(conn::_WorkerConn, w, f, args...)
     try
         fetch(task)
     catch err
-        throw(err isa TaskFailedException ? err.task.exception : err)
+        throw(_task_error(err))
     end
 end
 function _remote_do(conn::_WorkerConn, w, f, args...)
     call = _WorkerCall(f, args)
     _on_actor(() -> Malt.remote_do(Base.invokelatest, w.handle, call), conn)
 end
+
+# What a task that `fetch` waited for threw.
+_task_error(err) = err isa TaskFailedException ? err.task.exception : err
 
 _worker_alive(w) = w !== nothing && Malt.isrunning(w.handle)
 
@@ -1198,7 +1201,7 @@ function _ensure_worker!(q, conn::_WorkerConn, status=nothing; eager=nothing)
             lock(conn.lock) do
                 conn.spawning === spawning && (conn.spawning = nothing)
             end
-            throw(err isa TaskFailedException ? err.task.exception : err)
+            throw(_task_error(err))
         end
     end
 end
@@ -1213,9 +1216,18 @@ end
 _preload_pkgid(x) = throw(ArgumentError("worker_preload entries must be package modules or Base.PkgIds, got $(repr(x))"))
 _worker_preload(q) = lock(() -> q.worker_preload, q.lock)
 
+# The share of this process's threads and heap size hint that worker `index` of `count` gets.
+function _worker_threads(count, index)
+    threads, extra = divrem(Threads.nthreads(:default), count)
+    max(1, threads + (index <= extra))
+end
+function _worker_heap_hint(count)
+    hint = Int(Base.JLOptions().heap_size_hint)
+    hint == 0 ? 0 : max(1, hint ÷ count)
+end
+
 function _worker_exeflags(q, index)
     count, custom = lock(() -> (max(q.workers, 1), q.worker_exeflags), q.lock)
-    threads, extra = divrem(Threads.nthreads(:default), count)
     flags = String[c for c in Base.julia_cmd().exec[2:end]]
     project = Base.active_project()
     project === nothing || push!(flags, "--project=" * project)
@@ -1228,14 +1240,14 @@ function _worker_exeflags(q, index)
     end
     if custom === nothing || (count > 1 && !any(f -> f == "--threads" ||
             startswith(f, "--threads=") || startswith(f, "-t"), custom))
-        push!(flags, "--threads=$(max(1, threads + (index <= extra))),1")
+        push!(flags, "--threads=$(_worker_threads(count, index)),1")
     end
     custom === nothing || append!(flags, custom)
     # julia_cmd() does not carry the heap hint on every supported Julia version.
     # A flag already supplied by Julia or the caller takes precedence.
-    hint = Base.JLOptions().heap_size_hint
+    hint = _worker_heap_hint(count)
     if hint != 0 && !any(f -> f == "--heap-size-hint" || startswith(f, "--heap-size-hint="), flags)
-        push!(flags, "--heap-size-hint=$(max(1, hint ÷ count))")
+        push!(flags, "--heap-size-hint=$(hint)")
     end
     flags
 end
@@ -1534,7 +1546,7 @@ function _start_queue_process!(q, conn, receipt)
             !current() && conn.worker !== w
         end
         cancelled && return nothing
-        (err isa TaskFailedException ? err.task.exception : err) isa Malt.TerminatedWorkerException ||
+        _task_error(err) isa Malt.TerminatedWorkerException ||
             rethrow()
         throw(_worker_death(w, "the worker process could not be started: the worker process (pid $(w.handle.proc_pid)) exited during its start-up"))
     end
@@ -1593,7 +1605,7 @@ function _event_pump(conn::_WorkerConn, w)
         batch = try
             fetch(Malt.remote_call(Base.invokelatest, w.handle, _WorkerCall(_worker_take_events, ())))
         catch err
-            err = err isa TaskFailedException ? err.task.exception : err
+            err = _task_error(err)
             failure = err isa Malt.TerminatedWorkerException ?
                 _inflight_worker_death(w) :
                 ComputeAbandoned("the connection to the worker process failed: " * sprint(showerror, err), true)
@@ -1854,15 +1866,14 @@ function _compute_in_worker(f::_WorkerCompute, o, name::Symbol, args::Tuple, kwa
         _address(o), _wire(args), _wire(kwargs)
     catch err
         err isa _NotAddressable || rethrow()
-        throw(PropertyComputationError(string(nameof(typeof(o))), name, args, Tuple(pairs(kwargs)),
-            (ArgumentError("DynamicObjects cannot send `$(name)` to the worker process: " * err.msg), nothing)))
+        throw(_property_error(o, name, args, kwargs, ArgumentError(
+            "DynamicObjects cannot send `$(name)` to the worker process: " * err.msg)))
     end
     packages = _packages!(_packages!(_packages!(Set{Base.PkgId}(), address), wired_args), wired_kwargs)
     scopes = try
         _capture_worker_scopes!(packages)
     catch err
-        throw(PropertyComputationError(string(nameof(typeof(o))), name, args, Tuple(pairs(kwargs)),
-            (err, catch_backtrace())))
+        throw(_property_error(o, name, args, kwargs, err, catch_backtrace()))
     end
     min_level = Int32(Base.CoreLogging.min_enabled_level(ScopedValues.current_logger()).level)
     root = first(_kept_keys(address))
@@ -1997,8 +2008,7 @@ function _requester_objects(o)
 end
 
 _throw_remote(o, name, args, kwargs, pid, failure) =
-    throw(PropertyComputationError(string(nameof(typeof(o))), name, args, Tuple(pairs(kwargs)),
-        (_remote_error(pid, failure), nothing)))
+    throw(_property_error(o, name, args, kwargs, _remote_error(pid, failure)))
 
 _remote_error(pid, text::AbstractString) = RemoteComputationError(pid, text)
 function _remote_error(pid, failure::_RemoteFailure)
@@ -2043,23 +2053,15 @@ function _forward_interrupts(conn, w, id, status)
     end
 end
 
-# The worker published `name`'s disk entry: load it here, as the disk branch of
-# `_computeproperty` would.
+# The worker published `name`'s disk entry: load it here, as `_computeproperty` would.
 function _load_published(o, name::Symbol, args, kwargs, status, worker_path::String)
     loading = _wait_clock()
-    vname = Val(name)
-    value = try
-        path = get_cache_path(o, name, args...; kwargs...)
-        path == worker_path || error("the worker published `$(name)` at $(worker_path), but this " *
-            "process reads it at $(path): the two processes do not agree on the cache location")
-        get_cache_status(path) === :ready || error("the worker published `$(name)` at $(path), " *
-            "but the entry is gone (invalidated meanwhile?)")
-        _report_disk_load!(status, path, filesize(path))
-        load(_disk_format(o, vname), path, _disk_eltype(o, vname))
-    finally
-        loading == 0 || _observe_wait!(:disk_load, loading)
-    end
-    value
+    path = get_cache_path(o, name, args...; kwargs...)
+    path == worker_path || error("the worker published `$(name)` at $(worker_path), but this " *
+        "process reads it at $(path): the two processes do not agree on the cache location")
+    get_cache_status(path) === :ready || error("the worker published `$(name)` at $(path), " *
+        "but the entry is gone (invalidated meanwhile?)")
+    _read_entry(o, Val(name), path, status, loading)
 end
 
 # Re-emit a forwarded log record through the requester's logger.
@@ -2455,32 +2457,17 @@ abandoned. An executor that computes elsewhere — DynamicObjects' worker proces
 through it.
 """
 function run!(produce, d::DeferredCompute)
-    _claim!(d) || return false
     f = d.f
-    producer = f isa _Settling ? _Settling(produce, f.o, f.name, f.args, f.kwargs, f.local_value) : produce
-    try
-        _as_requested(d.requester) do
-            _run_cache_compute!(d.cache, d.key, d.latch, producer, d.status)
-        end
-    catch
-        # recorded in `d.cache.errors` and the substatus by `_run_cache_compute!`
-    end
-    true
+    _run_claimed!(d, f isa _Settling ?
+        _Settling(produce, f.o, f.name, f.args, f.kwargs, f.local_value) : produce)
 end
 
 # `run!(produce, c)` for a queued fresh call: its caller receives `produce(status)`.
-function run!(produce, c::QueuedCall)
-    _claim!(c) || return false
-    _start_substatus!(c.status)
-    outcome = try
-        (true, _as_requested(() -> produce(c.status), c.requester))
-    catch err
-        (false, err)
-    end
-    _copy_compute_status!(c.f, produce)
-    put!(c.outcome, outcome)
-    true
-end
+run!(produce, c::QueuedCall) = _run_claimed!(c, () -> try
+    produce(c.status)
+finally
+    _copy_compute_status!(c.f, produce)   # before the caller gets the outcome
+end)
 
 # A fresh computation of property `name`, as `fresh` and a progress-threaded call queue it.
 mutable struct _FreshCompute{O,A<:Tuple,K<:NamedTuple}

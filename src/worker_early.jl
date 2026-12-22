@@ -460,8 +460,7 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     expected_threads = if parsed_custom.threads !== nothing
         _parse_threads_spec(parsed_custom.threads)
     elseif custom === nothing || count > 1
-        t, extra = divrem(Threads.nthreads(:default), count)
-        (max(1, t + (conn.index <= extra)), 1)
+        (_worker_threads(count, conn.index), 1)
     else
         # Single worker with explicit worker_exeflags omitting --threads inherits JULIA_NUM_THREADS or (1, 0).
         haskey(ENV, "JULIA_NUM_THREADS") ? _parse_threads_spec(ENV["JULIA_NUM_THREADS"]) : (1, 0)
@@ -473,14 +472,8 @@ function _early_worker_mismatches(q, conn, expected_preload::Vector{Base.PkgId},
     end
 
     # 6. Heap size hint
-    parent_hint = Int(Base.JLOptions().heap_size_hint)
-    expected_hint = if parsed_custom.heap_hint !== nothing
+    expected_hint = parsed_custom.heap_hint === nothing ? _worker_heap_hint(count) :
         _parse_heap_size_hint(parsed_custom.heap_hint)
-    elseif parent_hint != 0
-        max(1, parent_hint ÷ count)
-    else
-        0
-    end
     w_hint = ready.heap_size_hint
     if expected_hint === nothing || w_hint != expected_hint
         push!(diffs, "heap-size-hint (early worker has $(w_hint) bytes; queue asked for " *
