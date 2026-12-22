@@ -993,6 +993,17 @@ _finalize_substatus!(s::Treebars.ProgressNode) = Treebars.finalize_progress!(s)
 _fail_substatus!(s::Treebars.ProgressNode, e) = Treebars.fail_progress!(s, e)
 _note_substatus!(s::Treebars.ProgressNode, text) = Treebars.update_progress!(s, text)
 _start_substatus!(s::Treebars.ProgressNode) = (Treebars.start_progress!(s); nothing)
+_parent_node(_) = nothing
+_parent_node(s::Treebars.ProgressNode) = s.parent
+# A failed node stays in its tree until the computation is tried again there: the retry's
+# node `s` takes its place, so one key never holds more than one.
+_replace_failed!(_, s) = nothing
+_replace_failed!(previous::Treebars.ProgressNode, s::Treebars.ProgressNode) = begin
+    parent = s.parent
+    parent !== nothing && previous !== s && previous.parent === parent && Treebars.is_failed(previous) &&
+        pop!(parent.children, previous, nothing)
+    nothing
+end
 
 """
     DynamicObjects.progress_notes
@@ -1716,6 +1727,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
     # and compile with this method instead of on each property's first miss.
     work = Ref{Function}(f)
     executor = _selector_executor(fetch)
+    previous = Ref{Any}(nothing)
     action = lock(c.lock) do
         v = get(c.cache, key, _missing_sentinel)
         v !== _missing_sentinel && (_on_hit!(c, key); return (:value, v))
@@ -1741,6 +1753,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # Nobody computing — WE become the sole computer. Register the latch + (optional)
         # status so concurrent accessors dedup onto us and getstatus/pollers see progress.
         cnd = _MemoLatch(c.lock)
+        isnothing(s) || (previous[] = get(c.status, key, nothing))
         _scope_new_generation!(c, key, work[])
         c.computing[key] = cnd
         !isnothing(s) && (c.status[key] = s)
@@ -1750,6 +1763,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         return (:start, cnd)
     end
     kind = action[1]
+    _replace_failed!(previous[], s)
     if kind === :value
         _memo_retention_enabled() && _check_memo_pressure!()
         !isnothing(s) && _finalize_substatus!(s)
@@ -1766,7 +1780,10 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # Blocking waiter: block on the in-flight computer's latch, then read value/error.
         # We built `s` but aren't the computer; finalize it (the winner owns the status).
         !isnothing(s) && _finalize_substatus!(s)
-        return _linked(link, link === nothing ? nothing : _status_of(c, key)) do
+        # Views of one object share its work but not its progress tree, so a read written
+        # outside any body shows the computation where its own node would have been.
+        parent = link === nothing ? _parent_node(s) : link
+        return _linked(parent, parent === nothing ? nothing : _status_of(c, key)) do
             _await_cache_value!(c, key, action[2]::_MemoLatch, work[]; fetch)
         end
     end
@@ -6086,7 +6103,8 @@ function _validate_remount_keys(source, changed)
     intrinsic = sort!(collect(intersect(Set(changed), Set(_REMOUNT_INTRINSIC_KEYS))))
     isempty(intrinsic) || error(
         "remount: intrinsic cache/version property(s) $(join(intrinsic, ", ")) cannot be rebound while retaining cache identity; use remake")
-    unknown = sort!(Symbol[n for n in changed if !hasproperty(source, n)])
+    # Every object has a progress tree, also one whose declaration does not name it.
+    unknown = sort!(Symbol[n for n in changed if n !== :__status__ && !hasproperty(source, n)])
     isempty(unknown) || error(
         "remount: unknown context property/properties $(join(unknown, ", ")) on $(nameof(T))")
     versioned = Set{Symbol}()
@@ -6150,6 +6168,10 @@ function _remount_partition(source, shared::ThreadsafeDict{Symbol,Any}, nt::Name
         invalidated, opaque, aliases = _remount_context(T, changed, forced_local, parent_context, keys(kept))
     end
     union!(local_names, invalidated, keys(aliases))
+    # Progress is the view's own also when the declaration does not name it; the retained
+    # object would otherwise keep a node per request. One built with `__status__ = nothing`
+    # reports none, and neither do its views.
+    get(getfield(source, :cache).seed, :__status__, missing) === nothing || push!(local_names, :__status__)
     invalidated, local_names, opaque, aliases, kept
 end
 
@@ -6418,6 +6440,22 @@ end
 _fail_substatus!(s::Treebars.ProgressNode, e::_RemountContextDependent) =
     e.error === nothing ? _finalize_substatus!(s) : _fail_substatus!(s, e.error)
 
+# A child object that every view shares reports under the view that built it. Each other
+# view that reads the child shows the child's node in its own tree too.
+function _show_shared_child!(view, child)
+    _is_dynamic_object(child) || return nothing
+    seed = getfield(child, :cache).seed
+    _show_shared_child!(view, get(seed, :__status__, nothing), get(seed, :__parent__, nothing))
+end
+_show_shared_child!(view, node, builder) = nothing
+function _show_shared_child!(view, node::Treebars.ProgressNode, builder)
+    _is_dynamic_object(builder) && node.parent !== nothing || return nothing
+    tree = view.__status__
+    tree isa Treebars.ProgressNode && tree !== node.parent && builder.__status__ === node.parent || return nothing
+    node in tree.children || Treebars.add_child!(tree, node)
+    nothing
+end
+
 # Read opaque `key` through `oc`, on behalf of `reader` — the guard of an
 # enclosing opaque computation, or `nothing` for the view itself.
 function _opaque_get!(oc::_OpaqueSubcache, key, reader; fetch=Base.fetch, retry_failed=true,
@@ -6427,7 +6465,9 @@ function _opaque_get!(oc::_OpaqueSubcache, key, reader; fetch=Base.fetch, retry_
     reader === nothing || (fetch = _blocking_selector(fetch))
     if !_ns_tainted(oc.ns, _taint_key(oc, key))
         try
-            return _opaque_shared!(oc, key; fetch, retry_failed, trace_t0, link)
+            value = _opaque_shared!(oc, key; fetch, retry_failed, trace_t0, link)
+            reader === nothing && _show_shared_child!(oc.requester, value)
+            return value
         catch e
             e isa _RemountContextDependent || rethrow()
             if _own_failure(e, oc.requester)
@@ -6603,7 +6643,6 @@ function _adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, ::Va
     settled = _settled_source_child(c, name, key)
     settled === _missing_sentinel && return child
     _same_construction(child, settled, o, c.source) || return child
-    _discard_progress!(child, settled)
     _remount_child(settled, o, _child_context_seed(child))
 end
 
@@ -6620,21 +6659,11 @@ function _source_entry(c::MountedThreadsafeDict, name::Symbol, key::_MemoKey)
 end
 
 # Request-scoped creation kwargs, which are not part of a child's construction
-# identity. `_remount_child` routes `__req__` and `__prefix__` view-locally
-# together with everything derived from them, and an adopted child keeps the
-# view's own. Progress stays the source child's, as for any view reading it.
+# identity. `_remount_child` routes them view-locally together with everything
+# derived from them, and an adopted child keeps the view's own.
 const _CHILD_CONTEXT_SEEDS = (:__status__, :__req__, :__prefix__)
 _child_context_seed(child) = let seed = getfield(child, :cache).seed
-    (; (name => seed[name] for name in (:__req__, :__prefix__) if haskey(seed, name))...)
-end
-
-# Detach the progress node the view's constructor call made for the child it
-# adopts in place of `fresh`: a view whose progress tree is the retained root's
-# would otherwise leave one running node there per request.
-_discard_progress!(fresh, settled) = begin
-    node = get(getfield(fresh, :cache).seed, :__status__, nothing)
-    node === get(getfield(settled, :cache).seed, :__status__, nothing) || _finalize_substatus!(node)
-    nothing
+    (; (name => seed[name] for name in _CHILD_CONTEXT_SEEDS if haskey(seed, name))...)
 end
 
 # Whether `fresh`, built by a view's own constructor call, and the source's
@@ -6675,6 +6704,11 @@ per-argument cache is shared only when the property is context-independent.
 Context-dependent `@cached`/`@mmap` properties bypass their intrinsic disk entry
 because the rebound context is intentionally not part of the retained disk
 identity.
+
+Each view has its own progress tree, which its children and the shared work it
+waits for show in. `remount(obj; __status__=node)` makes the view report into
+`node`, and the views of an object built with `__status__ = nothing` report no
+progress.
 
 A keyword `obj` was constructed with is an input, not a computed value, and a
 view keeps it: `remount(T(; a=0.4); ctx=1).a` is `0.4`, also when the declared
