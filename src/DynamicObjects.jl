@@ -4586,38 +4586,77 @@ _push_if_symbol!(_, _) = nothing
 
 # A local method definition is an ordinary Julia binding: `name(args) = …` and
 # `function name(args) … end` make `name` local in the ENCLOSING scope, and the
-# parameters (plus `where` type parameters) local in the body. Returns
-# `(; name, params)` — `name === nothing` for an anonymous `function (x) … end`
-# or a qualified / callable-object name, which binds nothing — or `nothing` when
-# `sig` is not a method signature (a plain, typed or destructuring assignment
-# LHS). Only `function` admits the `:tuple` (anonymous) signature: in an
-# assignment a tuple LHS destructures.
-_method_signature(sig; anonymous=false) = nothing
-function _method_signature(sig::Expr; anonymous=false)
-    if Meta.isexpr(sig, :where)
-        inner = _method_signature(sig.args[1]; anonymous)
-        isnothing(inner) && return nothing
-        return (; inner.name, params=union(inner.params, _where_names(sig.args[2:end])))
-    elseif Meta.isexpr(sig, :(::)) && length(sig.args) == 2
-        return _method_signature(sig.args[1]; anonymous)   # return-type annotation
-    elseif Meta.isexpr(sig, :call)
-        return (; name=_local_method_name(sig.args[1]), params=extractnames(sig.args[2:end]))
-    elseif anonymous && Meta.isexpr(sig, :tuple)
-        return (; name=nothing, params=extractnames(sig.args))
-    end
-    nothing
+# parameters (plus `where` type parameters) local in the body. `_method_call`
+# returns the `name(args)` inside a signature's `where` clauses and return
+# annotation, or `nothing` when `sig` is not a method signature (a plain, typed or
+# destructuring assignment LHS). Only `function` admits the `:tuple` (anonymous)
+# signature: in an assignment a tuple LHS destructures.
+_method_call(sig; anonymous=false) = nothing
+function _method_call(sig::Expr; anonymous=false)
+    Meta.isexpr(sig, :call) && return sig
+    anonymous && Meta.isexpr(sig, :tuple) && return sig
+    Meta.isexpr(sig, :where) || Meta.isexpr(sig, :(::), 2) || return nothing
+    _method_call(sig.args[1]; anonymous)
 end
-_local_method_name(name::Symbol) = name
-_local_method_name(_) = nothing
-_where_names(args) = mapreduce(_where_name, union, args; init=Set{Symbol}())
-_where_name(T::Symbol) = Set((T,))
-_where_name(T::Expr) = Meta.isexpr(T, (:<:, :>:)) && T.args[1] isa Symbol ? Set((T.args[1],)) : Set{Symbol}()
-_where_name(_) = Set{Symbol}()
-# Bind a local method's name in the enclosing scope (mutating `locals`, as
-# `local name` does) and return its body's scope.
-function _bind_local_method!(locals, sig)
-    _push_if_symbol!(locals, sig.name)
-    union(locals, sig.params)
+
+# The name a `where` clause or a type-parameter list declares: `T`, `T<:S`, `T>:S`
+# or `L<:T<:U`; `nothing` for a parameter that declares none.
+_type_param_name(p) = nothing
+_type_param_name(p::Symbol) = p
+_type_param_name(p::Expr) =
+    Meta.isexpr(p, (:<:, :>:), 2) ? _type_param_name(p.args[1]) :
+    Meta.isexpr(p, :comparison, 5) ? _type_param_name(p.args[3]) : nothing
+
+# A method or lambda signature with each default value replaced by `f(default)`.
+# Everything else in a signature declares a name or a type and stays as written.
+# `bind!(name)` is called for each name in the order Julia brings it into scope, so
+# when `f` sees a default, exactly the type parameters and the arguments before it
+# are bound (keywords come last, though they are written first in the `Expr`).
+_map_signature(f, bind!, sig) = sig
+_map_signature(f, bind!, sig::Symbol) = (bind!(sig); sig)
+function _map_signature(f, bind!, sig::Expr)
+    if Meta.isexpr(sig, :where)
+        foreach(bind!, Iterators.filter(!isnothing, Iterators.map(_type_param_name, sig.args[2:end])))
+        Expr(:where, _map_signature(f, bind!, sig.args[1]), sig.args[2:end]...)
+    elseif Meta.isexpr(sig, :call)
+        Expr(:call, sig.args[1], _map_signature_args(f, bind!, sig.args[2:end])...)
+    elseif Meta.isexpr(sig, (:tuple, :block, :parameters))
+        Expr(sig.head, _map_signature_args(f, bind!, sig.args)...)
+    elseif Meta.isexpr(sig, (:kw, :(=)), 2)
+        default = f(sig.args[2])
+        Expr(sig.head, _map_signature(f, bind!, sig.args[1]), default)
+    elseif Meta.isexpr(sig, (:(::), :...))
+        length(sig.args) == 2 || Meta.isexpr(sig, :...) || return sig    # anonymous `::T`
+        Expr(sig.head, _map_signature(f, bind!, sig.args[1]), sig.args[2:end]...)
+    elseif Meta.isexpr(sig, :macrocall)    # `@nospecialize(x)`
+        Expr(:macrocall, sig.args[1:end-1]..., _map_signature(f, bind!, sig.args[end]))
+    else
+        error("unsupported argument `$sig` in a method or lambda signature")
+    end
+end
+function _map_signature_args(f, bind!, args)
+    mapped = Vector{Any}(undef, length(args))
+    for keywords in (false, true), i in eachindex(args)
+        Meta.isexpr(args[i], :parameters) == keywords || continue
+        mapped[i] = _map_signature(f, bind!, args[i])
+    end
+    mapped
+end
+
+# Walk a signature's defaults and return it with the scope of its body: `locals` plus
+# every name the signature binds. `locals` itself is left alone.
+function _walk_signature(sig; locals, properties, lnn)
+    scope = Set{Symbol}(locals)
+    walked = _map_signature(d -> walk_rhs(d; locals=scope, properties, lnn), n -> push!(scope, n), sig)
+    walked, scope
+end
+# Walk a local method definition `head(sig, body…)`: the method's name is bound in the
+# enclosing scope (mutating `locals`, as `local name` does) before anything else.
+function _walk_local_method(head, sig, body...; locals, properties, lnn)
+    call = _method_call(sig; anonymous=head === :function)
+    Meta.isexpr(call, :call) && _push_if_symbol!(locals, call.args[1])
+    walked, scope = _walk_signature(sig; locals, properties, lnn)
+    Expr(head, walked, Any[walk_rhs(b; locals=scope, properties, lnn) for b in body]...)
 end
 
 # Per-element handler for the trailing-else branch of `walk_rhs(::Expr)`.
@@ -4638,13 +4677,10 @@ walk_rhs(e::Expr; locals, properties, lnn=nothing) = if e.head == :let
         arg = _normalize_let_binding(arg)
         @assert Meta.isexpr(arg, :(=))
         name = arg.args[1]
-        sig = _method_signature(name)
-        rhs = if isnothing(sig)
-            walk_rhs(arg.args[2]; locals=inner, properties, lnn)
-        else
-            walk_rhs(arg.args[2]; locals=_bind_local_method!(inner, sig), properties, lnn)
-        end
-        isnothing(sig) && union!(inner, extractnames([name]))   # `x`, `x::T`, `(a, b)`
+        isnothing(_method_call(name)) ||
+            return _walk_local_method(:(=), name, arg.args[2]; locals=inner, properties, lnn)
+        rhs = walk_rhs(arg.args[2]; locals=inner, properties, lnn)
+        union!(inner, extractnames([name]))   # `x`, `x::T`, `(a, b)`
         Expr(:(=), name, rhs)
     end
     e.args[2] = walk_rhs(e.args[2]; locals=inner, properties, lnn)
@@ -4654,12 +4690,9 @@ elseif e.head == :while
     Expr(:while, walk_rhs(e.args[1]; locals, properties, lnn),
         walk_rhs(e.args[2]; locals=copy(locals), properties, lnn))
 elseif e.head == :(->)
-    # Lambda: first arg is parameter(s), second is body.
-    # Add lambda params to locals so they are not rewritten.
-    params = e.args[1]
-    ls = extractnames(Meta.isexpr(params, :tuple) ? params.args : [params])
-    new_locals = union(locals, ls)
-    Expr(e.head, e.args[1], walk_rhs(e.args[2]; locals=new_locals, properties, lnn))
+    # Lambda: first arg is parameter(s), second is body, where they are local.
+    sig, scope = _walk_signature(e.args[1]; locals, properties, lnn)
+    Expr(e.head, sig, walk_rhs(e.args[2]; locals=scope, properties, lnn))
 elseif e.head == :for
     # Each range sees the enclosing scope and earlier iterators, but not its
     # own binding or later ones. Keep those names local to this loop.
@@ -4711,14 +4744,11 @@ elseif e.head == :function
     # `function g(x) … end` (any signature shape): `g` is local in the enclosing
     # scope, `g` and the params in the body. `function g end` declares a local
     # generic function; an anonymous `function (x) … end` binds only `x`.
-    sig = _method_signature(e.args[1]; anonymous=true)
     if length(e.args) == 1
         _push_if_symbol!(locals, e.args[1])
         e
-    elseif isnothing(sig)
-        Expr(:function, e.args[1], walk_rhs(e.args[2]; locals, properties, lnn))
     else
-        Expr(:function, e.args[1], walk_rhs(e.args[2]; locals=_bind_local_method!(locals, sig), properties, lnn))
+        _walk_local_method(:function, e.args...; locals, properties, lnn)
     end
 elseif e.head == :try
     # try; body; catch e; catch_body; [finally; finally_body;] [else; else_body;] end
@@ -4733,11 +4763,10 @@ elseif e.head == :try
     end
     Expr(:try, walked...)
 elseif e.head in (:kw, :(=))
-    sig = _method_signature(e.args[1])
-    if !isnothing(sig)
+    if !isnothing(_method_call(e.args[1]))
         # Local method definition `f(x) = …` (also `f(x)::T = …`, `f(x) where T = …`):
         # `f` is local in the enclosing scope, `f` and the params in the body.
-        Expr(e.head, e.args[1], walk_rhs.(e.args[2:end]; locals=_bind_local_method!(locals, sig), properties, lnn)...)
+        _walk_local_method(e.head, e.args...; locals, properties, lnn)
     else
         # Warn if assigning to a property name inside a block — likely intended as local
         lhs = e.args[1]
@@ -5954,7 +5983,6 @@ elseif Meta.isexpr(x, :kw)
 elseif Meta.isexpr(x, (:tuple, :parameters, :(...)))
     extractnames(x.args)
 else
-    dump(x)
     error("Don't know how to handle $x")
 end
 # Make a built call valid: its keyword block goes first, wherever arguments were spliced.
@@ -6003,12 +6031,6 @@ _doc_to_string(doc) = sprint(Base.show_unquoted, doc)
 # Symbol source → `extract_from.source`; integer index → `extract_from[i]`.
 _extract_member(extract_from, source::Symbol) = Expr(:., extract_from, QuoteNode(source))
 _extract_member(extract_from, source) = :($extract_from[$source])
-
-# Replace `LineNumberNode` markers in a block with `lnn` (used by
-# `setlnn` to rewrite line tags onto user-supplied locations); leave
-# everything else untouched.
-_replace_lnn(::LineNumberNode, lnn) = lnn
-_replace_lnn(x, _) = x
 
 # Property-macro accumulator: doc / cache_version / macros are the
 # pieces of state the body-args parser threads through the
@@ -6343,54 +6365,20 @@ function _process_include_externals!(body)
     externals
 end
 
-# Find the call node inside a standard method signature. Julia wraps calls in
-# `:where` and/or `:(::)` for type parameters and return annotations; preserving
-# those wrappers is what lets inline methods support the same signature forms as
-# ordinary methods.
-_inline_method_call(_) = nothing
-function _inline_method_call(sig::Expr)
-    Meta.isexpr(sig, :call) && return sig
-    Meta.isexpr(sig, (:where, :(::))) || return nothing
-    _inline_method_call(sig.args[1])
-end
-
-function _collect_inline_where_params!(params, sig)
-    sig isa Expr || return params
-    if Meta.isexpr(sig, :where)
-        append!(params, sig.args[2:end])
-        _collect_inline_where_params!(params, sig.args[1])
-    elseif Meta.isexpr(sig, :(::))
-        _collect_inline_where_params!(params, sig.args[1])
-        length(sig.args) >= 2 && _collect_inline_where_params!(params, sig.args[2])
-    end
-    params
-end
-
 # Detect an inline-method signature carrying `__self__` (short or long form,
 # with `where` clauses, return annotations, qualified function names such as
 # `Base.show`, and `__self__` at any positional index). Returns the original
-# signature plus the argument metadata needed for body walking, or `nothing`
-# when this isn't a method-shaped definition with a positional `__self__`.
+# signature and where its `__self__` is, or `nothing` when this isn't a
+# method-shaped definition with a positional `__self__`.
 _detect_inline_method_lhs(_) = nothing
 function _detect_inline_method_lhs(lhs::Expr)
-    call = _inline_method_call(lhs)
+    call = _method_call(lhs)
     isnothing(call) && return nothing
-    where_params = Any[]
-    _collect_inline_where_params!(where_params, lhs)
-    length(call.args) >= 2 || return nothing
-    sig_args = collect(call.args[2:end])
-    self_idx = nothing
-    for (i, a) in enumerate(sig_args)
-        Meta.isexpr(a, :parameters) && continue
-        a_sym = a
-        Meta.isexpr(a_sym, :(::)) && (a_sym = a_sym.args[1])
-        if a_sym === :__self__
-            self_idx = i
-            break
-        end
+    self_idx = findfirst(call.args) do a
+        Meta.isexpr(a, :(::), 2) ? a.args[1] === :__self__ : a === :__self__
     end
-    isnothing(self_idx) && return nothing
-    (; signature=lhs, sig_args, where_params, self_idx)
+    # `args[1]` is the callee: `__self__(…)` is no `__self__` argument.
+    isnothing(self_idx) || self_idx == 1 ? nothing : (; signature=lhs, self_idx)
 end
 
 include("struct_macro.jl")

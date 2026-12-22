@@ -51,10 +51,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `:struct` keeps both — only the derived pieces below need the split.
     type_params = Meta.isexpr(type, :curly) ? collect(type.args[2:end]) : Any[]
     Meta.isexpr(type, :(curly)) && (type = type.args[1])
-    param_names = map(type_params) do p
-        Meta.isexpr(p, (:(<:), :(>:))) ? p.args[1] :
-        Meta.isexpr(p, :comparison) ? p.args[3] : p
-    end
+    param_names = map(p -> something(_type_param_name(p), p), type_params)
     parametric = !isempty(type_params)
     # `Foo` alone is the UnionAll, so `::Type{Foo}` matches neither `Foo{:a}` nor
     # anything else a user holds. Every per-type method below dispatches on the
@@ -809,15 +806,23 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     ]
     # ── Static dependency graph ──────────────────────────────────────────────
     # Lower each declaration once, keeping its authored RHS in metadata.
-    # Analysis and method emission use the same lowered body. Index by
+    # Analysis and method emission use the same lowered code. Index by
     # declaration, not name: overloaded properties have distinct bodies.
+    # An argument default runs whenever a call leaves the argument out, so what it
+    # reads is a dependency like any read in the body. Defaults resolve as in any
+    # Julia signature: `seed=seed` reads the property, and a default sees the
+    # arguments before it.
     opaque_props = Set{Symbol}()
     child_reads = Dict{Symbol,Set{Tuple{Vararg{Symbol}}}}()
-    lowered_rhs = Vector{Any}(undef, length(properties))
+    lowered = Vector{@NamedTuple{indices::Vector{Any}, rhs::Any}}(undef, length(properties))
     for (declaration_index, (name, info)) in enumerate(properties)
         (info.rhs === nothing) && continue        # fixed fields have no RHS
-        walked = walk_rhs(deepcopy(info.rhs); locals=copy(info.locals), properties=walk_props, lnn=info.lnn)
-        lowered_rhs[declaration_index] = walked
+        indices, _ = _walk_signature(deepcopy(Expr(:tuple, info.indices...));
+            locals=setdiff(info.locals, extractnames(collect(info.indices))),
+            properties=walk_props, info.lnn)
+        rhs = walk_rhs(deepcopy(info.rhs); locals=copy(info.locals), properties=walk_props, info.lnn)
+        lowered[declaration_index] = (; indices=indices.args, rhs)
+        walked = Expr(:block, indices, rhs)
         _collect_self_deps!(info.dependson, walked) && push!(opaque_props, name)
         isempty(source_shared_children) && continue
         _collect_child_reads!(get!(() -> Set{Tuple{Vararg{Symbol}}}(), child_reads, name),
@@ -1189,30 +1194,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # the method body — Julia uses the body's first LNN for
                 # Method.file/line, which must point at user code.
                 _lnn = something(info.lnn, LineNumberNode(0, :unknown))
-                # Walk kwarg defaults with kwarg names excluded from locals,
-                # so that `seed=seed` correctly transforms the default `seed`
-                # into `__self__.seed` rather than leaving it as a bare symbol.
-                kwarg_names = Set{Symbol}()
-                for idx in info.indices
-                    Meta.isexpr(idx, :parameters) || continue
-                    for a in idx.args
-                        Meta.isexpr(a, :kw) && push!(kwarg_names, a.args[1] isa Expr ? a.args[1].args[1] : a.args[1])
-                    end
-                end
-                defaults_locals = setdiff(info.locals, kwarg_names)
-                walked_indices = map(info.indices) do idx
-                    if Meta.isexpr(idx, :parameters)
-                        Expr(:parameters, map(idx.args) do a
-                            if Meta.isexpr(a, :kw)
-                                Expr(:kw, a.args[1], walk_rhs(a.args[2]; locals=defaults_locals, properties=walk_props, lnn=info.lnn))
-                            else
-                                a
-                            end
-                        end...)
-                    else
-                        idx
-                    end
-                end
+                walked_indices, walked_rhs = lowered[declaration_index]
                 # `__self__::Foo{Kind} … where {Kind}` rather than `__self__::Foo`
                 # — dispatch-equivalent, but it BINDS the type parameters, so a
                 # property body may read them the way it reads a sibling
@@ -1264,7 +1246,6 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 else
                     nothing
                 end
-                walked_rhs = lowered_rhs[declaration_index]
                 # `@dynamic_progress`-marked: emit the 2-arg form
                 # `@dynamic_progress __status__ <body>`. The macro (defined
                 # above) handles both the call-site rewrite AND the Tb
@@ -1429,47 +1410,23 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # plain methods on `::type` (so standard multiple dispatch on the remaining
     # args works) — no property entry, no compute_property, not reachable via
     # getproperty. Preserve the user's complete signature, changing only a bare
-    # positional `__self__` to `__self__::<type>`. The body is walked with the
-    # `prop_names` set so bare references to registered property names are
-    # rewritten to `__self__.<name>`, matching the property-RHS rewrite.
+    # positional `__self__` to `__self__::<type>`. The body and the defaults are
+    # walked with the `prop_names` set so bare references to registered property
+    # names are rewritten to `__self__.<name>`, matching the property-RHS rewrite.
     for m in inline_methods
         sig = deepcopy(m.signature)
-        call = something(_inline_method_call(sig))
-        sig_args = call.args[2:end]
+        call = something(_method_call(sig))
         # Type the bare `__self__` arg to `__self__::<type>`. If the user
         # already wrote `__self__::T`, leave the user's annotation alone.
-        if sig_args[m.self_idx] === :__self__
-            call.args[m.self_idx + 1] = :(__self__::$type)
-            sig_args = call.args[2:end]
-        end
-        # Locals shielded from bare-name rewriting: `__self__`, every name
-        # introduced by the signature args (incl. typed/destructured/kw),
-        # and all `where`-clause type parameters.
-        method_locals = Set{Symbol}([:__self__])
-        for a in sig_args
-            union!(method_locals, extractnames([a]))
-        end
-        for wp in m.where_params
-            wp isa Symbol && push!(method_locals, wp)
-            Meta.isexpr(wp, :(<:)) && wp.args[1] isa Symbol && push!(method_locals, wp.args[1])
-            Meta.isexpr(wp, :comparison) && wp.args[1] isa Symbol && push!(method_locals, wp.args[1])
-        end
-        walked_body = walk_rhs(m.body; locals=method_locals, properties=walk_props, lnn=m.lnn)
+        call.args[m.self_idx] === :__self__ && (call.args[m.self_idx] = :(__self__::$type))
+        # Every name the signature introduces (typed, destructured, keyword, `where`)
+        # shields the body from bare-name rewriting.
+        sig, method_locals = _walk_signature(sig; locals=(:__self__,), properties=walk_props, m.lnn)
+        walked_body = walk_rhs(m.body; locals=method_locals, properties=walk_props, m.lnn)
         method_lnn = something(m.lnn, LineNumberNode(0, :unknown))
         push!(result.args, Expr(:(=), sig, Expr(:block, method_lnn, walked_body)))
     end
     esc(result)
-end
-
-# Replace only the top-level LineNumberNodes in a block, leaving nested ones intact.
-# This gives Revise the source-location metadata it needs to track method changes,
-# while preserving internal LineNumberNodes for useful stacktraces.
-function setlnn(lnn::Union{LineNumberNode,Nothing})
-    function(expr::Expr)
-        isnothing(lnn) && return expr
-        @assert expr.head == :block
-        Expr(:block, map(x -> _replace_lnn(x, lnn), expr.args)...)
-    end
 end
 
 # The `cache_type` MACRO option (a bare `:parallel`/`:serial`, or `cache_type=…`)
