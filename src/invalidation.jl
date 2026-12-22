@@ -561,28 +561,29 @@ function _parent_read_table(T::Type)
     end
     table = Tuple{Symbol,Set{Symbol},Union{Symbol,Nothing}}[]
     for (name, info) in declarations
-        names = _parent_reads!(Set{Symbol}(), _declared_code(info), handles)
-        isempty(names) || push!(table, (name, names, _parent_read(get(info, :rhs, nothing), handles)))
+        names = _member_reads!(Set{Symbol}(), _declared_code(info), handles)
+        isempty(names) || push!(table, (name, names, _member_read(get(info, :rhs, nothing), handles)))
     end
     table
 end
 
 const _PARENT_REFS = (:__parent__, :(__self__.__parent__))
 
-_parent_read(ex, handles) = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
+# The name `ex` reads off one of `handles` (`handle.name`), and all that code reads off them.
+_member_read(ex, handles) = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
     ex.args[2].value isa Symbol && ex.args[1] in handles ? ex.args[2].value : nothing
 
-_parent_reads!(names, _, handles) = names
-function _parent_reads!(names, ex::Expr, handles)
-    target = _parent_read(ex, handles)
+_member_reads!(names, _, handles) = names
+function _member_reads!(names, ex::Expr, handles)
+    target = _member_read(ex, handles)
     target === nothing || push!(names, target)
-    foreach(arg -> _parent_reads!(names, arg, handles), _evaluated_args(ex))
+    foreach(arg -> _member_reads!(names, arg, handles), _evaluated_args(ex))
     names
 end
 
 # An inline child's cache path extends its parent's (`joinpath(__parent__.__cache_path__, …)`).
 _derives_parent_path(T::Type) = any(((n, info),) -> n === :__cache_path__ &&
-    :__cache_path__ in _parent_reads!(Set{Symbol}(), get(info, :rhs, nothing), _PARENT_REFS), meta(T))
+    :__cache_path__ in _member_reads!(Set{Symbol}(), get(info, :rhs, nothing), _PARENT_REFS), meta(T))
 
 # What `child` (cache `c`) must drop when its parent's (`pc`) names in `reach`
 # moved: its properties reading one of them, and what derives from those. An alias

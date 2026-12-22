@@ -93,7 +93,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # `begin … end` declaring the child's properties — without this
         # check, the downstream args-parsing loop crashes on the bare call
         # with `union!(::Nothing, ::Set{Any})`.
-        rhs_stmts = [a for a in rhs.args if !(a isa LineNumberNode)]
+        rhs_stmts = _statements(rhs)
         if length(rhs_stmts) == 1 && !Meta.isexpr(rhs_stmts[1], (:(=), :macrocall, :struct, :tuple))
             error("@struct $prop_sym: body must be an explicit `begin ... end` declaring the child's properties. Got a single bare expression `$(rhs_stmts[1])` — likely a short-form misuse like `@struct $lhs = ExternalCtor(...)`. Rewrite as `@struct $lhs = begin ... end` with the child's properties inline.")
         end
@@ -153,7 +153,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         if Meta.isexpr(form_arg, :(=)) && Meta.isexpr(form_arg.args[1], :call)
             rhs_expr = form_arg.args[2]
             if Meta.isexpr(rhs_expr, :block)
-                inner = [a for a in rhs_expr.args if !(a isa LineNumberNode)]
+                inner = _statements(rhs_expr)
                 length(inner) == 1 && Meta.isexpr(inner[1], :struct) && (rhs_expr = inner[1])
             end
             if Meta.isexpr(rhs_expr, :struct)

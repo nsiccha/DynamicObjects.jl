@@ -4227,6 +4227,15 @@ _implied_progress_callee(pv::Symbol, x::Expr, self::Bool=true) =
 
 # A syntactic property access `obj.name`, as opposed to broadcast `f.(xs)`.
 _is_property_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 && x.args[2] isa QuoteNode
+# `root.a.b` as `(root, [:a, :b])`; an expression that is no property access is its own root.
+function _dot_chain(x)
+    names = Symbol[]
+    while _is_property_access(x) && x.args[2].value isa Symbol
+        pushfirst!(names, x.args[2].value)
+        x = x.args[1]
+    end
+    x, names
+end
 
 _is_assignment_head(head) = head isa Symbol && head !== :kw && endswith(String(head), "=")
 
@@ -4865,15 +4874,7 @@ const _OK_SHORT_NAMES = Set{Symbol}([
 # Forwarded inline-child props have `rhs == __parent__.x`, courtesy of the
 # `(;a, b) = __parent__` destructure inserted by the inline-include desugar.
 # Filter them out of struct-level lints — they're scoped views, not owned.
-_is_forwarded(rhs::Expr) = rhs.head === :. && length(rhs.args) == 2 &&
-                            rhs.args[1] === :__parent__
-_is_forwarded(::Any) = false
-
-# Dunders auto-injected by DO machinery — never user-state. Only `__parent__`
-# is DO's (children get a `__parent__ = nothing` prepend); `__prefix__`,
-# `__req__`, and `__route__` were HTMXObjects' and had leaked in here — removed
-# 2026-07-07 (user directive). HTMXObjects owns those on its own side now.
-const _AUTO_DUNDERS = Set([:__parent__])
+_is_forwarded(rhs) = _parent_alias(rhs) !== nothing
 
 # --- Per-property checks ---------------------------------------------------
 
@@ -4883,18 +4884,9 @@ const _AUTO_DUNDERS = Set([:__parent__])
 # either `__self__.<name>` (the common rewrite) or the bare `<name>` (when
 # inside a non-shadowed scope; rare since walk_rhs rewrites those too).
 # Returns the list of (callee_name, original_ref_callee_expr) hits.
-_bracket_ip_callee(::Any) = nothing
-function _bracket_ip_callee(e::Symbol)
-    # bare sibling name in a `[...]`; resolved by caller against prop_names
-    e
-end
-function _bracket_ip_callee(e::Expr)
-    if e.head === :. && length(e.args) == 2 &&
-            e.args[1] === :__self__ && e.args[2] isa QuoteNode &&
-            e.args[2].value isa Symbol
-        return e.args[2].value::Symbol
-    end
-    nothing
+function _bracket_ip_callee(e)
+    root, names = _dot_chain(e)
+    isempty(names) ? root : root === :__self__ && length(names) == 1 ? only(names) : nothing
 end
 
 _scan_bracket_ip!(_, _, _) = nothing
@@ -4909,10 +4901,8 @@ function _scan_bracket_ip!(hits::Vector{Symbol}, e::Expr, prop_names)
 end
 
 function _check_bracket_ip_access!(msgs, type, name::Symbol, info, prop_names, indexed_names)
-    info.rhs === nothing && return
-    info.rhs isa Expr || return
     hits = Symbol[]
-    _scan_bracket_ip!(hits, info.rhs, prop_names)
+    _scan_bracket_ip!(hits, _declared_code(info), prop_names)
     isempty(hits) && return
     seen = Set{Symbol}()
     for callee in hits
@@ -4926,20 +4916,8 @@ function _check_bracket_ip_access!(msgs, type, name::Symbol, info, prop_names, i
 end
 
 function _check_cryptic_arg_names!(msgs, type, name::Symbol, info)
-    isempty(info.indices) && return
-    bad = String[]
-    for idx in info.indices
-        Meta.isexpr(idx, :parameters) && continue
-        a = idx
-        Meta.isexpr(a, :kw) && (a = a.args[1])
-        Meta.isexpr(a, :(::)) && (a = a.args[1])
-        a isa Symbol || continue
-        s = String(a)
-        startswith(s, "_") && continue
-        length(s) >= 4 && continue
-        a in _OK_SHORT_NAMES && continue
-        push!(bad, s)
-    end
+    bad = String[string(a) for a in _positional_names(info.indices)
+        if !startswith(String(a), "_") && length(String(a)) < 4 && a ∉ _OK_SHORT_NAMES]
     isempty(bad) && return
     short = "cryptic arg name(s): " * join(map(s -> "`$s`", bad), ", ")
     long  = "Property `$type.$name(…)` has cryptic parameter name(s) $(join(map(s -> "`$s`", bad), ", ")). Indexed-property args are public API (URLs, IP cache keys, call sites) and must communicate intent. Rename to meaningful English names — `posterior_name` not `pn`, `dataframe` not `df`, `value` not `x`. Single-letter names belong in tight algorithmic locals, not declared signatures."
@@ -4950,11 +4928,11 @@ function _check_no_self_access!(msgs, type, name::Symbol, info, prop_names,
                                 bound_siblings, bound)
     isempty(info.indices) && return
     isempty(info.macros) || return
-    info.rhs === nothing && return
-    _contains_call(info.rhs) || return
-    _contains_self_ref(info.rhs) && return
-    _contains_bare_prop_ref(info.rhs, prop_names) && return
-    args = _ip_positional_args(info.indices)
+    code = _declared_code(info)
+    _contains_call(code) || return
+    _contains_self_ref(code) && return
+    _contains_bare_prop_ref(code, prop_names) && return
+    args = _positional_names(info.indices)
     argstr = join(string.(args), ", ")
     if !isempty(bound_siblings)
         slist   = join(map(s -> "`$s`", bound_siblings), ", ")
@@ -4969,15 +4947,10 @@ end
 
 function _check_trivial_cached_wrapper!(msgs, type, name::Symbol, info)
     Symbol("@cached") in info.macros || return
-    rhs = info.rhs
-    Meta.isexpr(rhs, :call) || return
-    prop_arg_names = Symbol[]
-    for idx in info.indices
-        Meta.isexpr(idx, :parameters) && continue
-        a = idx
-        Meta.isexpr(a, :(::)) && (a = a.args[1])
-        a isa Symbol && push!(prop_arg_names, a)
-    end
+    # The body of `f(x) = g(x)` is a block around the call.
+    body = _statements(info.rhs)
+    length(body) == 1 && Meta.isexpr(body[1], :call) || return
+    rhs = body[1]
     call_args = Symbol[]
     for a in rhs.args[2:end]
         Meta.isexpr(a, :parameters) && continue
@@ -4986,7 +4959,7 @@ function _check_trivial_cached_wrapper!(msgs, type, name::Symbol, info)
         sym isa Symbol || return
         push!(call_args, sym)
     end
-    prop_arg_names == call_args || return
+    _positional_names(info.indices) == call_args || return
     callee = rhs.args[1]
     short = "thin @cached wrapper around `$callee(…)`"
     long  = "`@cached $type.$name(…)` is a thin wrapper around `$callee(…)` — body is one call passing the same args. Inline `$callee`'s body into the @cached property, or drop the wrapper and have callers `@cached`-call `$callee` directly. The current shape is doing both."
@@ -5006,14 +4979,7 @@ end
 # --- Per-struct checks ----------------------------------------------------
 
 function _check_singleton_struct!(msgs, type, oproperties)
-    user = []
-    for (n, info) in oproperties
-        n in _AUTO_DUNDERS && continue
-        s = String(n)
-        startswith(s, "_tuple_") && continue
-        n === :__hash_fields__ && continue
-        push!(user, (n, info))
-    end
+    user = [declaration for declaration in oproperties if !_print_struct_skip(type, first(declaration))]
     length(user) == 1 || return
     (only_name, only_info) = first(user)
     advice = only_info.indexed ?
@@ -5024,24 +4990,21 @@ function _check_singleton_struct!(msgs, type, oproperties)
     push!(msgs, LintMessage(type, nothing, :warn, short, long, only_info.lnn))
 end
 
-function _check_repeated_prefix!(msgs, type, oproperties)
-    own_names = Symbol[n for (n, info) in oproperties if !_is_forwarded(info.rhs)]
-    name_set = Set(own_names)
-    by_prefix = Dict{String, Vector{Symbol}}()
-    for n in own_names
-        s = String(n)
-        startswith(s, "__") && endswith(s, "__") && continue
-        startswith(s, "_tuple_") && continue
-        underscore = findfirst(==('_'), s)
-        isnothing(underscore) && continue
-        underscore == 1       && continue
-        prefix = s[1:underscore-1]
-        push!(get!(by_prefix, prefix, Symbol[]), n)
+# The names sharing what stands before their first underscore, for two or more.
+function _prefix_groups(names)
+    groups = OrderedDict{String,Vector{Symbol}}()
+    for name in names
+        prefix = first(split(String(name), '_'; limit=2))
+        isempty(prefix) || prefix == String(name) || push!(get!(() -> Symbol[], groups, prefix), name)
     end
-    for (prefix, group) in by_prefix
-        length(group) >= 2 || continue
+    filter!(((_, group),) -> length(group) >= 2, groups)
+end
+
+function _check_repeated_prefix!(msgs, type, oproperties)
+    names = Symbol[n for (n, _) in oproperties]
+    for (prefix, group) in _prefix_groups(names)
         members = join(map(g -> "`$g`", group), ", ")
-        if Symbol(prefix) in name_set
+        if Symbol(prefix) in names
             short = "$(length(group)) `$(prefix)_*` siblings ($members) + bare `$prefix` — fold into it (`@struct`/`@include` body)"
             long  = "`$type` has $(length(group)) properties named `$(prefix)_*` ($(join(group, ", "))) AND a bare `$prefix` property. Move the `$(prefix)_*` members INTO `$prefix` as bare suffixes (`$type.$prefix.<suffix>`). Use `@struct $prefix = begin …end` for data, `@include $prefix = begin …end` for routes."
             push!(msgs, LintMessage(type, nothing, :error, short, long, nothing))
@@ -5053,19 +5016,11 @@ function _check_repeated_prefix!(msgs, type, oproperties)
     end
 end
 
-function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, parent_map, wc_cache)
-    by_sig = Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
+function _check_shared_arg_signature!(msgs, type, oproperties, tree)
+    by_sig = OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
     info_of = Dict{Symbol, Any}()
     for (name, info) in oproperties
-        _is_forwarded(info.rhs) && continue
-        isempty(info.indices) && continue
-        sig = Symbol[]
-        for idx in info.indices
-            Meta.isexpr(idx, :parameters) && continue
-            a = idx
-            Meta.isexpr(a, :(::)) && (a = a.args[1])
-            a isa Symbol && push!(sig, a)
-        end
+        sig = _positional_names(info.indices)
         isempty(sig) && continue
         push!(get!(by_sig, Tuple(sig), Symbol[]), name)
         info_of[name] = info
@@ -5080,8 +5035,7 @@ function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, pa
         # name the actual upstream keys.
         upstream = Set{Symbol}()
         for member in group
-            wc = _print_struct_worst_case(types_in_tree, parent_map, type,
-                                          member, info_of[member], wc_cache)
+            wc = _worst_case(tree, type, member, info_of[member])
             wc !== nothing && wc[1] === :bound && union!(upstream, wc[2])
         end
         # Args themselves aren't in the bound (only caller scope is), so
@@ -5100,15 +5054,7 @@ function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, pa
             "`$type` has $(length(group)) indexed properties sharing the `($argstr)` signature: $(join(group, ", ")). Their worst-case bound includes $upstr, meaning every call site computes `($argstr)` from those upstream identities. Folding into `@struct shared($argstr)` just shifts the redundancy. Refactor the IPs to key on the upstream identities ($upstr) directly so callers don't have to thread the derived values through." :
             "`$type` has $(length(group)) indexed properties sharing the `($argstr)` signature: $(join(group, ", ")). Worst-case bound is empty — callers pass `($argstr)` without additional scope contributions, so they're independent identities. `@struct shared($argstr) = begin …end` is the right fold; the IP bodies become bare members."
         push!(msgs, LintMessage(type, nothing, severity, short, long, nothing))
-        by_prefix = Dict{String, Vector{Symbol}}()
-        for n in group
-            s = String(n)
-            underscore = findfirst(==('_'), s)
-            (isnothing(underscore) || underscore == 1) && continue
-            push!(get!(by_prefix, s[1:underscore-1], Symbol[]), n)
-        end
-        for (prefix, sub) in by_prefix
-            length(sub) >= 2 || continue
+        for (prefix, sub) in _prefix_groups(group)
             sub_members = join(map(g -> "`$g`", sub), ", ")
             short_e = derived ?
                 "$(length(sub)) IPs share `($argstr)` AND `$(prefix)_*` ($sub_members) — args derived from $upstr; refactor to key on those upstream identities, possibly via `@struct $prefix($(join(upnames, ", "))) = begin … end`" :
@@ -5127,15 +5073,11 @@ end
 # `@param`s, IP positional args along the parent chain). Anything outside
 # that scope means the IP is reaching across the tree.
 
-function _check_hierarchical_placement!(msgs, types_in_tree, parent_map, type, name, info, wc_cache)
-    isempty(_ip_positional_args(info.indices)) && return
-    wc = _print_struct_worst_case(types_in_tree, parent_map, type, name, info, wc_cache)
+function _check_hierarchical_placement!(msgs, tree, type, name, info)
+    wc = _worst_case(tree, type, name, info)
     (wc === nothing || wc[1] !== :bound) && return
     bound = wc[2]
-    scope = _enclosing_scope(type, parent_map)
-    for a in _ip_positional_args(info.indices)
-        push!(scope, a)
-    end
+    scope = union!(_enclosing_scope(tree, type), _positional_names(info.indices))
     misplaced = filter(n -> n ∉ scope, bound)
     isempty(misplaced) && return
     nlist = join(map(n -> "`$n`", misplaced), ", ")
@@ -5151,125 +5093,18 @@ end
 # arg `i` is constant across callers — drop it and have the IP body read
 # the value directly.
 
-# Membership test for the `meta(T)` introspection vector — replaces the
-# `haskey(cprops, name)` dict lookups that were correct when `meta(T)` was a
-# `Dict`. With the per-declaration vector, duplicates are preserved but a
-# membership check still only cares whether the name appears at all.
-_cprops_has(cprops, name::Symbol) = any(p -> first(p) === name, cprops)
-
-# Collect all `target(args…)` call sites in `expr` matching `_has_call_to`'s
-# rules; return Vector of positional-arg expression lists (one per call).
-function _collect_call_args!(out::Vector{Vector{Any}}, expr, target::Symbol, cprops)
-    expr isa Expr || return
-    if Meta.isexpr(expr, :call) && length(expr.args) >= 1
-        callee = expr.args[1]
-        match = false
-        if callee === target
-            match = cprops !== nothing && _cprops_has(cprops, target)
-        elseif Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode &&
-               callee.args[2].value === target
-            root = _dot_chain_root(callee.args[1])
-            match = root !== nothing &&
-                    (root === :__self__ || root === :__parent__ || root === :__appdata__ ||
-                     (cprops !== nothing && _cprops_has(cprops, root)))
-        end
-        if match
-            args = Any[]
-            for a in expr.args[2:end]
-                Meta.isexpr(a, :parameters) && continue   # drop kwargs
-                push!(args, a)
-            end
-            push!(out, args)
-        end
-    end
-    for a in expr.args
-        _collect_call_args!(out, a, target, cprops)
-    end
-end
-
-_collect_call_args(expr, target, cprops) =
-    (out = Vector{Vector{Any}}(); _collect_call_args!(out, expr, target, cprops); out)
-
-# Inverted call index: walk every property body in the tree once and bucket
-# call sites by callee target. Replaces N×P walks (one per IP target) with
-# a single pass; lookups for `_check_redundant_args!` are O(1).
-function _build_call_index(types_in_tree)
-    out = Dict{Symbol, Vector{Tuple{Type,Symbol,Vector{Any}}}}()
-    for U in types_in_tree
-        uprops = try meta(U) catch; nothing end
-        uprops === nothing && continue
-        for (uname, uinfo) in uprops
-            uinfo.rhs === nothing && continue
-            _index_calls!(out, uinfo.rhs, uprops, U, uname)
-        end
-    end
-    out
-end
-
-function _index_calls!(out, expr, cprops, caller_T::Type, caller_prop::Symbol)
-    expr isa Expr || return
-    if Meta.isexpr(expr, :call) && length(expr.args) >= 1
-        callee = expr.args[1]
-        target = nothing
-        if callee isa Symbol
-            cprops !== nothing && _cprops_has(cprops, callee) && (target = callee)
-        elseif Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode
-            potential = callee.args[2].value
-            root = _dot_chain_root(callee.args[1])
-            if root !== nothing &&
-               (root === :__self__ || root === :__parent__ || root === :__appdata__ ||
-                (cprops !== nothing && _cprops_has(cprops, root)))
-                target = potential
-            end
-        end
-        if target isa Symbol
-            args = Any[]
-            for a in expr.args[2:end]
-                Meta.isexpr(a, :parameters) && continue
-                push!(args, a)
-            end
-            push!(get!(out, target,
-                       Vector{Tuple{Type,Symbol,Vector{Any}}}()),
-                  (caller_T, caller_prop, args))
-        end
-    end
-    for a in expr.args
-        _index_calls!(out, a, cprops, caller_T, caller_prop)
-    end
-end
-
 # Normalize a `__self__.X…` / `__parent__[.__parent__]*.X…` dot chain to
-# `(BaseType, :a, :b, ...)` where BaseType is reached by walking parent_map
-# off `caller_T` once per leading `__parent__`. Returns `nothing` for any
-# other shape so callers fall back to comparing the raw `Expr`.
-function _normalize_dot_chain(expr, caller_T::Type, parent_map)
-    accessors = Symbol[]
-    cur = expr
-    while Meta.isexpr(cur, :., 2) && cur.args[2] isa QuoteNode &&
-          cur.args[2].value isa Symbol
-        pushfirst!(accessors, cur.args[2].value)
-        cur = cur.args[1]
+# `(BaseType, :a, :b, ...)`, where BaseType is reached by climbing the tree from
+# `T` once per leading `__parent__`. Any other expression stays as it is.
+function _normalize_arg(expr, T::Type, tree)
+    root, names = _dot_chain(expr)
+    root === :__parent__ && pushfirst!(names, :__parent__)
+    root in (:__self__, :__parent__) || return expr
+    while !isempty(names) && first(names) === :__parent__
+        popfirst!(names)
+        T = first(get(tree.parents, (T,), (T,)))
     end
-    cur isa Symbol || return nothing
-    root = cur
-    base_T = caller_T
-    if root === :__parent__
-        base_T = haskey(parent_map, caller_T) ? parent_map[caller_T][1] : caller_T
-        while !isempty(accessors) && accessors[1] === :__parent__
-            popfirst!(accessors)
-            base_T = haskey(parent_map, base_T) ? parent_map[base_T][1] : base_T
-        end
-    elseif root === :__self__
-        base_T = caller_T
-    else
-        return nothing
-    end
-    (base_T, accessors...)
-end
-
-function _normalize_arg(expr, caller_T::Type, parent_map)
-    r = _normalize_dot_chain(expr, caller_T, parent_map)
-    r === nothing ? expr : r
+    (T, names...)
 end
 
 _show_normalized(v::Tuple) = isempty(v[2:end]) ? string(nameof(v[1])) :
@@ -5282,80 +5117,40 @@ _show_normalized(v) = string(v)
 # `__appdata__.X` comes from a single non-root subtree, X is misplaced —
 # move it under that subtree's data domain.
 
-function _appdata_top_field(expr)
-    expr isa Expr || return nothing
-    cur = expr
-    accessors = Symbol[]
-    while Meta.isexpr(cur, :., 2) && cur.args[2] isa QuoteNode &&
-          cur.args[2].value isa Symbol
-        pushfirst!(accessors, cur.args[2].value)
-        cur = cur.args[1]
-    end
-    cur === :__appdata__ || return nothing
-    isempty(accessors) ? nothing : accessors[1]
-end
-
-function _collect_appdata_refs!(out::Set{Symbol}, expr)
-    expr isa Expr || return
-    field = _appdata_top_field(expr)
-    field !== nothing && push!(out, field)
-    for a in expr.args
-        _collect_appdata_refs!(out, a)
-    end
-end
-
-function _ancestor_chain(T, parent_map)
+function _ancestor_chain(T::Type, tree)
     chain = Type[T]
-    cur = T
-    while haskey(parent_map, cur)
-        cur = parent_map[cur][1]
-        push!(chain, cur)
+    while haskey(tree.parents, (last(chain),))
+        push!(chain, first(tree.parents[(last(chain),)]))
     end
     chain
 end
 
-function _lca_of(types, parent_map)
-    isempty(types) && return nothing
-    types_arr = collect(types)
-    chains = [_ancestor_chain(T, parent_map) for T in types_arr]
-    common = reduce(intersect, [Set(c) for c in chains])
-    isempty(common) && return nothing
-    for T in chains[1]
-        T in common && return T
-    end
-    nothing
-end
+# The innermost type whose subtree holds all of `types`; `intersect` keeps the order
+# of the first chain.
+_lca_of(types, tree) = first(mapreduce(T -> _ancestor_chain(T, tree), intersect, types))
 
-function _check_appdata_placement!(msgs, root::Type, types_in_tree, parent_map)
+function _check_appdata_placement!(msgs, tree)
+    root = first(tree.types)
     appdata_T = _walk_nested_type(root, :__appdata__)
     appdata_T === nothing && return
-    appdata_props = try meta(appdata_T) catch; nothing end
-    appdata_props === nothing && return
     # For each AppData property name, collect set of types whose property
     # bodies reference `__appdata__.<name>` (directly or via destructure).
     callers_of = Dict{Symbol, Set{Type}}()
-    for U in types_in_tree
+    for U in tree.types
         U === appdata_T && continue
-        uprops = try meta(U) catch; nothing end
-        uprops === nothing && continue
-        for (_, uinfo) in uprops
-            uinfo.rhs === nothing && continue
-            refs = Set{Symbol}()
-            _collect_appdata_refs!(refs, uinfo.rhs)
-            for r in refs
-                push!(get!(callers_of, r, Set{Type}()), U)
-            end
+        for (_, info) in _declaration_properties(U), read in _member_reads!(Set{Symbol}(), _declared_code(info), (:__appdata__,))
+            push!(get!(callers_of, read, Set{Type}()), U)
         end
     end
-    for (name, info) in appdata_props
+    for (name, info) in _declaration_properties(appdata_T)
         # Only flag structural sub-trees (registered nested types) — primitive
         # config like `server_id::Int = …` doesn't have a "data domain" to move
         # under.
         _walk_nested_type(appdata_T, name) === nothing && continue
         callers = get(callers_of, name, Set{Type}())
         isempty(callers) && continue
-        lca = _lca_of(callers, parent_map)
-        (lca === nothing || lca === root) && continue
+        lca = _lca_of(callers, tree)
+        lca === root && continue
         ncallers = length(callers)
         short = "only referenced from `$(nameof(lca))`'s subtree ($(ncallers) caller$(ncallers == 1 ? "" : "s")) — move under that domain instead of `__appdata__` top"
         long  = "Property `$(nameof(appdata_T)).$name` is at the `__appdata__` top level but every reference goes through types under `$(nameof(lca))`'s subtree. Move it into `$(nameof(lca))`'s data domain (e.g. as a property of a paired data type) so placement matches actual usage."
@@ -5363,27 +5158,22 @@ function _check_appdata_placement!(msgs, root::Type, types_in_tree, parent_map)
     end
 end
 
-function _check_redundant_args!(msgs, call_index, parent_map, type, name::Symbol, info)
-    pos = _ip_positional_args(info.indices)
-    isempty(pos) && return
-    sites = get(call_index, name, Vector{Tuple{Type,Symbol,Vector{Any}}}())
-    all_caller_args = Vector{Vector{Any}}()
-    for (cT, cp, argset) in sites
-        (cT === type && cp === name) && continue
-        push!(all_caller_args,
-              Any[_normalize_arg(a, cT, parent_map) for a in argset])
-    end
+function _check_redundant_args!(msgs, tree, type, name::Symbol, info)
+    positional = map(_signature_argument, first(_split_signature(info.indices)))
+    all_caller_args = [Any[_normalize_arg(a, cT, tree) for a in argset]
+        for (cT, cp, argset) in get(tree.calls, name, ()) if !(cT === type && cp === name)]
     isempty(all_caller_args) && return
     redundant = Tuple{Symbol,Any}[]
-    for i in eachindex(pos)
+    for (i, argument) in enumerate(positional)
+        (argument.name === nothing || argument.vararg) && continue
         all(length(a) >= i for a in all_caller_args) || continue
         vals = [a[i] for a in all_caller_args]
         all(v -> v == vals[1], vals) || continue
         # Only flag if the value is addressable from the IP's own scope
-        # (i.e. `_normalize_dot_chain` resolved it to (BaseType, accessors...)).
+        # (i.e. `_normalize_arg` resolved it to (BaseType, accessors...)).
         # Raw Symbols / Exprs are caller-locals — IP body can't read them.
         vals[1] isa Tuple || continue
-        push!(redundant, (pos[i], vals[1]))
+        push!(redundant, (argument.name, vals[1]))
     end
     isempty(redundant) && return
     parts = ["`$n` always passed `$(_show_normalized(v))`" for (n, v) in redundant]
@@ -5402,12 +5192,10 @@ end
 # Group IPs at the SAME scope by bound; if 2+ share a bound, they likely
 # belong in one inline child keyed on that shared identity.
 
-function _check_identical_bound_siblings!(msgs, bound_groups, types_in_tree, parent_map)
-    for (T, by_bound) in bound_groups
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        scope = _enclosing_scope(T, parent_map)
-        for (bound, group) in by_bound
+function _check_identical_bound_siblings!(msgs, bound_groups, tree)
+    for T in tree.types
+        scope = _enclosing_scope(tree, T)
+        for (bound, group) in bound_groups[T]
             length(group) >= 2 || continue
             # Fire only when the shared bound represents a real upstream
             # identity — i.e. extend BEYOND the type's local scope. Empty
@@ -5441,64 +5229,52 @@ no side effects, no logging. `print_structure(T)` calls this internally and
 weaves the messages inline. Callers wanting CI-style output can iterate the
 returned vector themselves.
 """
-function analyze_structure(T::Type)
+analyze_structure(T::Type) = _analyze_structure(_TypeTree(T))
+function _analyze_structure(tree)
     msgs = LintMessage[]
-    types_in_tree = _all_types_in_tree(T)
-    parent_map    = _build_parent_map(T)
-    wc_cache      = _WCCache()
-    bound_groups  = _bound_groups(types_in_tree, parent_map, wc_cache)
-    call_index    = _build_call_index(types_in_tree)
+    bound_groups = _bound_groups(tree)
 
-    for U in types_in_tree
-        props = try meta(U) catch; nothing end
-        props === nothing && continue
-        oproperties = collect(props)
-        prop_names  = Set(first(p) for p in props)
+    for U in tree.types
+        oproperties = _declaration_properties(U)
+        prop_names  = Set{Symbol}(n for (n, _) in oproperties)
         indexed_names = Set{Symbol}(n for (n, info) in oproperties if info.indexed)
-        type_bound  = get(bound_groups, U, Dict{Tuple{Vararg{Symbol}},Vector{Symbol}}())
 
         # Per-property
         for (n, info) in oproperties
-            siblings, bound = _siblings_in_bound(type_bound, n)
+            siblings, bound = _siblings_in_bound(bound_groups[U], n)
             _check_cryptic_arg_names!(msgs, U, n, info)
             _check_no_self_access!(msgs, U, n, info, prop_names, siblings, bound)
             _check_trivial_cached_wrapper!(msgs, U, n, info)
             _check_mmap_cached_conflict!(msgs, U, n, info)
-            _check_hierarchical_placement!(msgs, types_in_tree, parent_map, U, n, info, wc_cache)
-            _check_redundant_args!(msgs, call_index, parent_map, U, n, info)
+            _check_hierarchical_placement!(msgs, tree, U, n, info)
+            _check_redundant_args!(msgs, tree, U, n, info)
             _check_bracket_ip_access!(msgs, U, n, info, prop_names, indexed_names)
         end
 
         # Struct-level (skip forwarded entries from singleton/prefix views)
-        own = [n => info for (n, info) in oproperties
-               if info.rhs === nothing || !_is_forwarded(info.rhs)]
+        own = [n => info for (n, info) in oproperties if !_is_forwarded(info.rhs)]
         _check_singleton_struct!(msgs, U, own)
         _check_repeated_prefix!(msgs, U, own)
-        _check_shared_arg_signature!(msgs, U, own, types_in_tree, parent_map, wc_cache)
+        _check_shared_arg_signature!(msgs, U, own, tree)
     end
 
-    _check_identical_bound_siblings!(msgs, bound_groups, types_in_tree, parent_map)
-    _check_appdata_placement!(msgs, T, types_in_tree, parent_map)
+    _check_identical_bound_siblings!(msgs, bound_groups, tree)
+    _check_appdata_placement!(msgs, tree)
     msgs
 end
 
-# bond_groups: Type → Dict{bound::Tuple → group::Vector{Symbol}}.
-# Computed once per analyze pass; reused by both `_check_no_self_access!`
-# (to name same-bound siblings in its message) and
+# Type → bound → the IPs sharing it. Computed once per analyze pass; reused by
+# both `_check_no_self_access!` (to name same-bound siblings in its message) and
 # `_check_identical_bound_siblings!` (for cluster emission).
-function _bound_groups(types_in_tree, parent_map, wc_cache=_WCCache())
-    out = Dict{Type, Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}}()
-    for T in types_in_tree
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        by_bound = Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
-        for (name, info) in props
-            isempty(_ip_positional_args(info.indices)) && continue
-            wc = _print_struct_worst_case(types_in_tree, parent_map, T, name, info, wc_cache)
+function _bound_groups(tree)
+    out = Dict{Type, OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}}()
+    for T in tree.types
+        by_bound = out[T] = OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
+        for (name, info) in _declaration_properties(T)
+            wc = _worst_case(tree, T, name, info)
             (wc === nothing || wc[1] !== :bound) && continue
-            push!(get!(by_bound, Tuple(wc[2]), Symbol[]), name)
+            push!(get!(() -> Symbol[], by_bound, Tuple(wc[2])), name)
         end
-        out[T] = by_bound
     end
     out
 end
@@ -6116,6 +5892,9 @@ function _destructured_names(e::Expr)
     members === nothing ? reduce(vcat, map(_destructured_names, e.args); init=Symbol[]) : first.(members)
 end
 
+# The statements of a block; any other expression is one statement.
+_statements(x) = Meta.isexpr(x, :block) ? Any[a for a in x.args if !(a isa LineNumberNode)] : Any[x]
+
 # The code a declaration in `meta(T)` runs, as written: the defaults of its arguments
 # and its body, in one block; `nothing` for a declaration without a body.
 function _declared_code(info)
@@ -6161,11 +5940,14 @@ _declaration(lhs, rhs, lnn; macros=Set{Symbol}(), dependson=Set{Symbol}(), local
              indices=(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing) =
     (; lhs, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type, doc)
 
+# The group property's name, `_tuple_a_b` for `(a, b)`.
+const _DESTRUCTURE_GROUP = "_tuple_"
+_is_destructure_group(name::Symbol) = startswith(String(name), _DESTRUCTURE_GROUP)
 # Emit the group property of `lhs = rhs` and return its name. `kwargs` are what the
 # declaration's markers set.
 function _emit_destructure_group!(oproperties, docs, lhs, rhs, lnn; doc=nothing, kwargs...)
     names = _destructured_names(lhs)
-    group = Symbol("_tuple_", join(names, "_"))
+    group = Symbol(_DESTRUCTURE_GROUP, join(names, "_"))
     push!(oproperties, group => _declaration(group, rhs, lnn; locals=Set{Symbol}((names..., group)), doc, kwargs...))
     push!(docs, group => (doc, true))
     group
@@ -6379,10 +6161,7 @@ end
 # A property whose RHS is exactly `__parent__.<name>` — every name an inline
 # child forwards from its parent, and any authored equivalent — is an alias of
 # that parent property.
-_parent_alias(rhs::Expr) =
-    Meta.isexpr(rhs, :., 2) && rhs.args[1] === :__parent__ && rhs.args[2] isa QuoteNode ?
-        rhs.args[2].value : nothing
-_parent_alias(_) = nothing
+_parent_alias(rhs) = _member_read(rhs, (:__parent__,))
 
 # Aliases that stay context-independent when `__parent__` is rebound to
 # `parent_view`, a view of this object's OWN retained parent (`_remount_child`):
