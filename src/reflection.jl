@@ -1546,8 +1546,10 @@ function _unread_view_snapshot(mounted::MountedThreadsafeDict, descriptor::Named
         ns = mounted.namespace
         ns === nothing && return _empty_cache_snapshot()
         key = _memo_key(Tuple(args), kwargs)
+        _ns_tainted(ns, (name, key)) && return _empty_cache_snapshot()
+        mounted.refusing && return _memory_observation(mounted.source, descriptor, name, args, kwargs)
         shared = lock(() -> get(ns.subcaches, name, nothing), ns.lock)
-        (shared === nothing || _ns_tainted(ns, (name, key))) && return _empty_cache_snapshot()
+        shared === nothing && return _empty_cache_snapshot()
         return _cache_snapshot(shared, key)
     end
     name in mounted.invalidated && return _empty_cache_snapshot()

@@ -803,7 +803,7 @@ end
 
 # The child views `view` holds in its own (view-local) entries, deduplicated.
 function _view_children(view, c::MountedThreadsafeDict)
-    entries = lock(() -> collect(values(c.cache.overlay)), c.lock)
+    entries = lock(() -> collect(Any, Iterators.flatten((values(c.cache.overlay), values(c.children)))), c.lock)
     children = IdDict{Any,Nothing}()
     for value in entries
         values_held = value isa IndexableProperty ? last.(_settled_snapshot(value.cache)) : (value,)

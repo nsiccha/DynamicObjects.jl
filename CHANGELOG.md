@@ -14,6 +14,25 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.81
+
+- **Breaking:** every `remount` view has its own progress tree. Before, the views of an
+  object whose type does not declare `__status__` all reported into the retained object's
+  tree, which kept entries for every request. Render the view's `__status__` instead of
+  the retained object's. An object built with `__status__ = nothing` has silent views.
+- A view that waits for work another view started shows that work in its own tree.
+- `remount(obj; __status__ = node)` works for every type, not only for one that declares
+  `__status__`.
+- Trying a failed property again replaces its failed progress node. Before, every attempt
+  left one more in the tree.
+- An `@include` child in a plain `@dynamicstruct` can read request data from its parent in
+  a view. Before, this threw `RemountSharedContextError` when the child's constructor call
+  read no request data. Views still share the child's other work.
+- A child of a type that does not declare `__parent__` belongs to the view that reads it.
+  Before, a view could read the retained object's value of a parent property through such
+  a child instead of its own, if the retained object had built the child first and the
+  child was registered as nested, as `@htmx` does.
+
 ## 0.5.80
 
 - **Breaking:** polling a failed bare property with `fetchproperty` throws the recorded

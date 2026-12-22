@@ -993,6 +993,17 @@ _finalize_substatus!(s::Treebars.ProgressNode) = Treebars.finalize_progress!(s)
 _fail_substatus!(s::Treebars.ProgressNode, e) = Treebars.fail_progress!(s, e)
 _note_substatus!(s::Treebars.ProgressNode, text) = Treebars.update_progress!(s, text)
 _start_substatus!(s::Treebars.ProgressNode) = (Treebars.start_progress!(s); nothing)
+_parent_node(_) = nothing
+_parent_node(s::Treebars.ProgressNode) = s.parent
+# A failed node stays in its tree until the computation is tried again there: the retry's
+# node `s` takes its place, so one key never holds more than one.
+_replace_failed!(_, s) = nothing
+_replace_failed!(previous::Treebars.ProgressNode, s::Treebars.ProgressNode) = begin
+    parent = s.parent
+    parent !== nothing && previous !== s && previous.parent === parent && Treebars.is_failed(previous) &&
+        pop!(parent.children, previous, nothing)
+    nothing
+end
 
 """
     DynamicObjects.progress_notes
@@ -1438,7 +1449,8 @@ deliberately match the abstract cache contract (`lock`, `cache`, `status`,
 unchanged. Each field is a `MountedDict` over the retained and request-local
 dictionaries. `opaque` names the view-local opaque properties that first try
 the shared `namespace`; `probe` is set only on the guarded `__self__` of one
-such computation.
+such computation. `refusing` marks a view of a child that all views share
+(`_own_child`), and `children` holds this view's own views of such children.
 """
 struct MountedThreadsafeDict{S<:ThreadsafeDict{Symbol,Any},O} <: AbstractThreadsafeDict{Symbol,Any}
     lock::ReentrantLock
@@ -1458,6 +1470,11 @@ struct MountedThreadsafeDict{S<:ThreadsafeDict{Symbol,Any},O} <: AbstractThreads
     # The retained object's construction inputs this view keeps (`_kept_inputs`):
     # part of the view's seed, but not of the context it was created with.
     inputs::Tuple{Vararg{Symbol}}
+    # The retained object refuses request context (`RemountSharedContextError`): what it
+    # computes itself is shared by all views, and a view computes only what it refuses.
+    refusing::Bool
+    # The shared child => this view's own view of it (`_own_child`).
+    children::IdDict{Any,Any}
 end
 
 function Serialization.deserialize(s::Serialization.AbstractSerializer, T::Type{<:MountedThreadsafeDict})
@@ -1479,7 +1496,7 @@ const _REMOUNT_TOKEN = _RemountToken()
 function MountedThreadsafeDict(shared::ThreadsafeDict{Symbol,Any}, source,
                                local_names, invalidated, seed::NamedTuple,
                                opaque=(), namespace=nothing, aliases=Dict{Symbol,Symbol}(),
-                               inputs=())
+                               inputs=(), refusing::Bool=false)
     names = Set{Symbol}(local_names)
     union!(names, keys(seed))
     local_cache = _MemoValues(Dict{Symbol,Any}(pairs(seed)))
@@ -1501,8 +1518,13 @@ function MountedThreadsafeDict(shared::ThreadsafeDict{Symbol,Any}, source,
         nothing,
         Dict{Symbol,Symbol}(aliases),
         Tuple(inputs),
+        refusing,
+        IdDict{Any,Any}(),
     )
 end
+# Where the opaque work of a view is shared: with the other views in their namespace, or
+# in the retained object itself when that refuses request context.
+_opaque_store(c::MountedThreadsafeDict) = c.refusing ? c.shared : c.namespace.cache
 
 # The guarded `__self__` of one opaque computation shares the requester's
 # dictionaries. Reads go through `_probe_read`, which serves context from the
@@ -1511,7 +1533,8 @@ end
 _probe_dict(c::MountedThreadsafeDict, probe::_OpaqueProbe) = MountedThreadsafeDict(
     c.lock, _tainting(c.cache, probe), _tainting(c.status, probe),
     _tainting(c.computing, probe), _tainting(c.errors, probe), c.shared, c.source,
-    c.invalidated, c.local_names, c.opaque, c.namespace, probe, c.aliases, c.inputs)
+    c.invalidated, c.local_names, c.opaque, c.namespace, probe, c.aliases, c.inputs,
+    c.refusing, IdDict{Any,Any}())
 _tainting(d::MountedDict, probe::_OpaqueProbe) =
     MountedDict(d.shared, _TaintingDict(d.overlay, probe), d.local_names)
 
@@ -1716,6 +1739,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
     # and compile with this method instead of on each property's first miss.
     work = Ref{Function}(f)
     executor = _selector_executor(fetch)
+    previous = Ref{Any}(nothing)
     action = lock(c.lock) do
         v = get(c.cache, key, _missing_sentinel)
         v !== _missing_sentinel && (_on_hit!(c, key); return (:value, v))
@@ -1741,6 +1765,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # Nobody computing — WE become the sole computer. Register the latch + (optional)
         # status so concurrent accessors dedup onto us and getstatus/pollers see progress.
         cnd = _MemoLatch(c.lock)
+        isnothing(s) || (previous[] = get(c.status, key, nothing))
         _scope_new_generation!(c, key, work[])
         c.computing[key] = cnd
         !isnothing(s) && (c.status[key] = s)
@@ -1750,6 +1775,7 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         return (:start, cnd)
     end
     kind = action[1]
+    _replace_failed!(previous[], s)
     if kind === :value
         _memo_retention_enabled() && _check_memo_pressure!()
         !isnothing(s) && _finalize_substatus!(s)
@@ -1766,7 +1792,10 @@ function _get_or_start_once!(@nospecialize(f::Function), c, key, fetch, substatu
         # Blocking waiter: block on the in-flight computer's latch, then read value/error.
         # We built `s` but aren't the computer; finalize it (the winner owns the status).
         !isnothing(s) && _finalize_substatus!(s)
-        return _linked(link, link === nothing ? nothing : _status_of(c, key)) do
+        # Views of one object share its work but not its progress tree, so a read written
+        # outside any body shows the computation where its own node would have been.
+        parent = link === nothing ? _parent_node(s) : link
+        return _linked(parent, parent === nothing ? nothing : _status_of(c, key)) do
             _await_cache_value!(c, key, action[2]::_MemoLatch, work[]; fetch)
         end
     end
@@ -2801,8 +2830,8 @@ function subcache(pc::PropertyCache{<:MountedThreadsafeDict}, owner, ::Val{name}
     source_ip = getproperty(mounted.source, name)
     source_ip isa IndexableProperty || error(
         "remount: intrinsic indexed property `$name` did not resolve to an IndexableProperty on the retained source")
-    name in mounted.opaque &&
-        return _OpaqueSubcache(mounted.namespace, name, owner, _ns_subcache(mounted.namespace, name), ThreadsafeDict())
+    name in mounted.opaque && return _OpaqueSubcache(mounted.namespace, name, owner,
+        mounted.refusing ? source_ip.cache : _ns_subcache(mounted.namespace, name), ThreadsafeDict())
     # A nested child's key is resolved on first access: by `_inline_child` on the
     # source, or by the view's own constructor call (`_adopt_source_child`).
     name in mounted.invalidated && return ThreadsafeDict()
@@ -3390,7 +3419,7 @@ function _getorcompute_bare(cache::PropertyCache{<:MountedThreadsafeDict}, o, na
     c = cache.cache
     c.probe === nothing || return _probe_read(c, c.probe, o, name; link)
     name in c.opaque && !is_indexed_property(o, name) &&
-        return _opaque_bare!(o, name, nothing; link)
+        return _opaque_bare!(o, o, name, nothing; link)
     invoke(_getorcompute_bare, Tuple{PropertyCache,Any,Symbol}, cache, o, name; link)
 end
 _bare_substatus_f(o, name) =
@@ -6086,7 +6115,8 @@ function _validate_remount_keys(source, changed)
     intrinsic = sort!(collect(intersect(Set(changed), Set(_REMOUNT_INTRINSIC_KEYS))))
     isempty(intrinsic) || error(
         "remount: intrinsic cache/version property(s) $(join(intrinsic, ", ")) cannot be rebound while retaining cache identity; use remake")
-    unknown = sort!(Symbol[n for n in changed if !hasproperty(source, n)])
+    # Every object has a progress tree, also one whose declaration does not name it.
+    unknown = sort!(Symbol[n for n in changed if n !== :__status__ && !_takes_input(source, n)])
     isempty(unknown) || error(
         "remount: unknown context property/properties $(join(unknown, ", ")) on $(nameof(T))")
     versioned = Set{Symbol}()
@@ -6131,11 +6161,11 @@ end
 # method above). Shared parent aliases (`_shared_parent_aliases`) are likewise
 # local keys — re-read through the current parent — that join neither closure.
 function _remount_partition(source, shared::ThreadsafeDict{Symbol,Any}, nt::NamedTuple,
-                            forced_local=(), parent_view=nothing)
+                            forced_local=(), parent_view=nothing, refusing::Bool=false)
     T = typeof(source)
     changed = keys(nt)
     parent_context = parent_view === nothing ? nothing : _remount_context_names(parent_view)
-    invalidated, opaque, aliases = _remount_context(T, changed, forced_local, parent_context, ())
+    invalidated, opaque, aliases = _remount_context(T, changed, forced_local, parent_context, (), refusing)
     local_names = Set{Symbol}()
     for (name, info) in meta(T)
         get(info, :indexed, false) || continue
@@ -6147,9 +6177,13 @@ function _remount_partition(source, shared::ThreadsafeDict{Symbol,Any}, nt::Name
     kept = _kept_inputs(getfield(source, :cache).seed, invalidated, aliases, local_names,
                         nt, forced_local)
     if kept !== nothing
-        invalidated, opaque, aliases = _remount_context(T, changed, forced_local, parent_context, keys(kept))
+        invalidated, opaque, aliases = _remount_context(T, changed, forced_local, parent_context, keys(kept), refusing)
     end
     union!(local_names, invalidated, keys(aliases))
+    # Progress is the view's own also when the declaration does not name it; the retained
+    # object would otherwise keep a node per request. One built with `__status__ = nothing`
+    # reports none, and neither do its views.
+    get(getfield(source, :cache).seed, :__status__, missing) === nothing || push!(local_names, :__status__)
     invalidated, local_names, opaque, aliases, kept
 end
 
@@ -6167,25 +6201,27 @@ end
 # per `meta(T)` object, which a re-expanded struct replaces.
 const _REMOUNT_CONTEXTS = IdDict{Any,Dict{Any,Any}}()
 const _REMOUNT_CONTEXTS_LOCK = ReentrantLock()
-function _remount_context(::Type{T}, changed, forced_local, parent_context, kept) where {T}
+function _remount_context(::Type{T}, changed, forced_local, parent_context, kept, refusing::Bool=false) where {T}
     declaration = meta(T)
     kept_key = isempty(kept) ? () : sort!(collect(Symbol, kept))
-    key = (sort!(collect(Symbol, changed)), sort!(collect(Symbol, forced_local)), kept_key, parent_context)
+    key = (sort!(collect(Symbol, changed)), sort!(collect(Symbol, forced_local)), kept_key, parent_context, refusing)
     known = lock(_REMOUNT_CONTEXTS_LOCK) do
         contexts = get(_REMOUNT_CONTEXTS, declaration, nothing)
         contexts === nothing ? nothing : get(contexts, key, nothing)
     end
     known === nothing || return known
     # Outside the lock: computing recurses into child types. A race computes twice.
-    context = _compute_remount_context(T, changed, forced_local, parent_context, kept)
-    stored = (key[1], key[2], kept_key, parent_context === nothing ? nothing : copy(parent_context))
+    context = _compute_remount_context(T, changed, forced_local, parent_context, kept, refusing)
+    stored = (key[1], key[2], kept_key, parent_context === nothing ? nothing : copy(parent_context), refusing)
     lock(_REMOUNT_CONTEXTS_LOCK) do
         get!(() -> Dict{Any,Any}(), _REMOUNT_CONTEXTS, declaration)[stored] = context
     end
     context
 end
 
-function _compute_remount_context(::Type{T}, changed, forced_local, parent_context, kept) where {T}
+# With `refusing`, the retained object refuses request context by itself, so what
+# reads its parent or a nested child is opaque: shared unless it is refused.
+function _compute_remount_context(::Type{T}, changed, forced_local, parent_context, kept, refusing) where {T}
     dependencies = Dict{Symbol,Set{Symbol}}()
     computed = Set{Symbol}()
     names = Set{Symbol}()
@@ -6205,8 +6241,12 @@ function _compute_remount_context(::Type{T}, changed, forced_local, parent_conte
     end
     # Every nested child retains `__parent__`; never share a child instance whose
     # parent is the retained source object with a mounted view.
-    for name in names
-        _nested_struct_type(T, Val(name)) === nothing || push!(invalidated, name)
+    instances = Set{Symbol}(name for name in names if _nested_struct_type(T, Val(name)) !== nothing)
+    if refusing
+        :__parent__ in invalidated && push!(instances, pop!(invalidated, :__parent__))
+    else
+        union!(invalidated, instances)
+        empty!(instances)
     end
     declared_opaque = _remount_opaque_properties(T)
     # An older expansion carries no opacity data: every computed property is context.
@@ -6215,12 +6255,13 @@ function _compute_remount_context(::Type{T}, changed, forced_local, parent_conte
     # alias, or opaque. No dependency of that unevaluated default reaches it.
     kept_names = Set{Symbol}(kept)
     setdiff!(invalidated, kept_names)
+    setdiff!(instances, kept_names)
     aliases = filter!(p -> !(first(p) in invalidated || first(p) in kept_names),
                       _shared_parent_aliases(T, parent_context))
     shared_inputs = union(kept_names, keys(aliases))
     # A property whose reads of a child are recorded is decided by those reads, so
     # the child's name is no dependency of it here. `sync!` keeps the full graph.
-    child_reads = _remount_child_reads(T)
+    child_reads = refusing ? () : _remount_child_reads(T)
     for (name, paths) in child_reads
         deps = get(dependencies, name, nothing)
         deps === nothing && continue
@@ -6244,8 +6285,10 @@ function _compute_remount_context(::Type{T}, changed, forced_local, parent_conte
     end
     opaque = declared_opaque === nothing ? Set{Symbol}() :
         setdiff!(Set{Symbol}(declared_opaque), invalidated, shared_inputs)
+    union!(opaque, instances)
     _close_dependents!(opaque, graph, union(invalidated, shared_inputs))
-    union!(invalidated, opaque)
+    setdiff!(opaque, instances)
+    union!(invalidated, opaque, instances)
     invalidated, opaque, aliases
 end
 
@@ -6396,6 +6439,13 @@ function _opaque_shared!(oc::_OpaqueSubcache, key; fetch=Base.fetch, retry_faile
         probe = _OpaqueProbe(oc.requester, oc.name)
         context_dependent(error) = (_ns_taint!(oc.ns, _taint_key(oc, key));
             _RemountContextDependent(oc.name, WeakRef(_requester_token(oc.requester)), error))
+        source = _refusing_source(oc)
+        source === nothing || return try
+            _opaque_compute(oc, source, key, s)
+        catch e
+            _context_refused(e) || rethrow()
+            throw(context_dependent(nothing))
+        end
         value = try
             _opaque_compute(oc, _probe_view(oc.requester, probe), key, s)
         catch e
@@ -6418,6 +6468,51 @@ end
 _fail_substatus!(s::Treebars.ProgressNode, e::_RemountContextDependent) =
     e.error === nothing ? _finalize_substatus!(s) : _fail_substatus!(s, e.error)
 
+# The retained object of a view whose opaque work it computes itself, else `nothing`.
+_refusing_source(oc::_OpaqueSubcache) = (c = getfield(oc.requester, :cache).cache; c.refusing ? c.source : nothing)
+# Whether `e` is a computation of such an object that needed request context.
+_context_refused(e) = unwrap_error(e) isa Union{RemountSharedContextError,_RemountContextDependent}
+# Whether the shared computation of `key` failed because each view computes it for itself.
+_needs_own_value(oc::_OpaqueSubcache, key, e) = e isa _RemountContextDependent ||
+    (_refusing_source(oc) !== nothing && _context_refused(e) && (_ns_taint!(oc.ns, _taint_key(oc, key)); true))
+
+# What `o` — a view, or the guarded `__self__` of one of its opaque computations — reads
+# where the shared `value` of property `name` is a child built with `__parent__ = __self__`.
+# That child's parent is the guard of the finished computation that built it, which refuses
+# request context. `o` gets its own view of the child instead, with `o` as the parent: the
+# child's work stays shared, and only what is refused is computed for `o` (`refusing`).
+function _own_child(o, name::Symbol, value)
+    _is_dynamic_object(value) || return value
+    c = getfield(o, :cache).cache::MountedThreadsafeDict
+    held = @lock c.lock get(c.children, value, nothing)
+    held === nothing || return held
+    child = _retained_object(value)
+    builder = get(getfield(child, :cache).seed, :__parent__, nothing)
+    shared = c.refusing ? builder === c.source :
+        _is_dynamic_object(builder) && _remount_probe(builder) !== nothing && _retained_object(builder) === c.source
+    shared || return value
+    held = @lock c.lock get(c.children, child, nothing)
+    held === nothing || return held
+    seed = _own_child_seed(o, name, child, builder)
+    view = _remount_child(child, o, seed; refusing=true)
+    held = @lock c.lock get!(c.children, child, view)
+    # Another task built it first: drop the node made for this one.
+    node = get(seed, :__status__, nothing)
+    node === get(getfield(held, :cache).seed, :__status__, nothing) || _finalize_substatus!(node)
+    held
+end
+# The child's progress node in the tree of `o`, one per view. What its constructor call was
+# given instead (`Child(; __status__ = node)`, or `nothing`) is kept.
+function _own_child_seed(o, name::Symbol, child, builder)
+    built = getfield(child, :cache).seed
+    haskey(built, :__status__) || return (;)
+    node = built.__status__
+    _parent_node(node) === builder.__status__ || return (; __status__=node)
+    probe = _remount_probe(o)
+    probe === nothing || return (; __status__=getfield(_own_child(probe.requester, name, child), :cache).seed.__status__)
+    (; __status__=_parent_node(node) === o.__status__ ? node : compute_property(o, Val(:__substatus__), name))
+end
+
 # Read opaque `key` through `oc`, on behalf of `reader` — the guard of an
 # enclosing opaque computation, or `nothing` for the view itself.
 function _opaque_get!(oc::_OpaqueSubcache, key, reader; fetch=Base.fetch, retry_failed=true,
@@ -6429,8 +6524,8 @@ function _opaque_get!(oc::_OpaqueSubcache, key, reader; fetch=Base.fetch, retry_
         try
             return _opaque_shared!(oc, key; fetch, retry_failed, trace_t0, link)
         catch e
-            e isa _RemountContextDependent || rethrow()
-            if _own_failure(e, oc.requester)
+            _needs_own_value(oc, key, e) || rethrow()
+            if e isa _RemountContextDependent && _own_failure(e, oc.requester)
                 reader === nothing || _taint!(reader, oc.name)
                 throw(e.error)
             end
@@ -6441,9 +6536,10 @@ function _opaque_get!(oc::_OpaqueSubcache, key, reader; fetch=Base.fetch, retry_
     _opaque_local!(oc, key; fetch, retry_failed, link)
 end
 
-_opaque_bare!(requester, name::Symbol, reader; fetch=Base.fetch, link=nothing) = begin
+# `o` is what the property was read on: the view `requester`, or a guard of it (`reader`).
+_opaque_bare!(o, requester, name::Symbol, reader; fetch=Base.fetch, link=nothing) = begin
     c = getfield(requester, :cache).cache
-    _opaque_get!(_OpaqueSubcache(c.namespace, name, requester, c.namespace.cache, c), name, reader; fetch, link)
+    _own_child(o, name, _opaque_get!(_OpaqueSubcache(c.namespace, name, requester, _opaque_store(c), c), name, reader; fetch, link))
 end
 
 function _opaque_status(oc::_OpaqueSubcache, key)
@@ -6460,7 +6556,7 @@ function _probe_read(c::MountedThreadsafeDict, probe::_OpaqueProbe, o, name::Sym
     if name in c.opaque
         is_indexed_property(o, name) &&
             return IndexableProperty(name, o, getproperty(requester, name).cache)
-        return _opaque_bare!(requester, name, probe; link)
+        return _opaque_bare!(o, requester, name, probe; link)
     end
     name in c.invalidated && !(name in _REMOUNT_STATUS_NAMES) && _taint!(probe, name)
     link === nothing ? getproperty(requester, name) : _getorcompute_linked(requester, name, link)
@@ -6469,12 +6565,12 @@ end
 function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol; retry_failed)
     probe = c.probe
     if probe !== nothing
-        name in c.opaque && return fetch(_opaque_bare!(probe.requester, name, probe), nothing)
+        name in c.opaque && return fetch(_opaque_bare!(o, probe.requester, name, probe), nothing)
         name in c.invalidated && !(name in _REMOUNT_STATUS_NAMES) && _taint!(probe, name)
         return fetchproperty(fetch, probe.requester, name; retry_failed)
     end
-    oc = _OpaqueSubcache(c.namespace, name, o, c.namespace.cache, c)
-    rv = _opaque_get!(oc, name, nothing; fetch=identity, retry_failed)
+    oc = _OpaqueSubcache(c.namespace, name, o, _opaque_store(c), c)
+    rv = _own_child(o, name, _opaque_get!(oc, name, nothing; fetch=identity, retry_failed))
     fetch(rv, _opaque_status(oc, name))
 end
 
@@ -6484,20 +6580,22 @@ memoize!(ip::IndexableProperty{name,<:Any,<:_OpaqueSubcache}, indices...;
 _memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:_OpaqueSubcache}, indices...;
                  fetch=Base.fetch, retry_failed=true, kwargs...) where {name} = begin
     t0 = _trace_clock()   # before the key, so a traced hit's time includes hashing it
-    _opaque_get!(ip.cache, _memo_key(indices, (;kwargs...)), _remount_probe(ip.o);
-                 fetch=_declared_fetch(fetch, ip.o, Val(name)), retry_failed, trace_t0=t0, link)
+    value = _opaque_get!(ip.cache, _memo_key(indices, (;kwargs...)), _remount_probe(ip.o);
+                         fetch=_declared_fetch(fetch, ip.o, Val(name)), retry_failed, trace_t0=t0, link)
+    _own_child(ip.o, name, value)
 end
 
 getstatus(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache}, indices...; kwargs...) =
     _opaque_status(ip.cache, _memo_key(indices, (;kwargs...)))
 
 function Base.fetch(p::Pending{<:_OpaqueSubcache})
+    oc = p.cache
     try
-        invoke(Base.fetch, Tuple{Pending}, p)
+        _own_child(oc.requester, oc.name, invoke(Base.fetch, Tuple{Pending}, p))
     catch e
-        e isa _RemountContextDependent || rethrow()
-        _own_failure(e, p.cache.requester) && throw(e.error)
-        _opaque_local!(p.cache, p.key; fetch=_blocking_selector(p))
+        _needs_own_value(oc, p.key, e) || rethrow()
+        e isa _RemountContextDependent && _own_failure(e, oc.requester) && throw(e.error)
+        _opaque_local!(oc, p.key; fetch=_blocking_selector(p))
     end
 end
 Base.isready(p::Pending{<:_OpaqueSubcache}) = invoke(isready, Tuple{Pending}, p) ||
@@ -6508,6 +6606,9 @@ function _raw_entries(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache})
     oc = ip.cache
     shared = invoke(_raw_entries, Tuple{IndexableProperty{<:Any,<:Any,<:AbstractThreadsafeDict}}, ip)
     filter!(e -> !_ns_tainted(oc.ns, _taint_key(oc, e.key)), shared)
+    map!(shared, shared) do e
+        e.state === :done ? merge(e, (; value=_own_child(ip.o, oc.name, e.value))) : e
+    end
     vcat(shared, _raw_entries(IndexableProperty(oc.name, oc.requester, oc.local_dict)))
 end
 cached_entries(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache}) =
@@ -6529,19 +6630,29 @@ _retained_object(obj) = _is_dynamic_object(obj) ? first(_remount_source(obj)) : 
 # property recompute it from its new `__parent__`. `seed` adds view-local
 # construction context (an inline child's request progress node). When `parent`
 # is a view of the child's own retained parent, aliases of parent properties
-# that view shares stay shared (`_shared_parent_aliases`).
-function _remount_child(child, parent, seed::NamedTuple=(;))
+# that view shares stay shared (`_shared_parent_aliases`). `refusing`: the retained
+# child refuses request context, as every child of such an object does.
+function _remount_child(child, parent, seed::NamedTuple=(;); refusing::Bool=_refuses_context(parent, child))
     bindings = Pair{Symbol,Any}[]
-    hasproperty(child, :__parent__) && push!(bindings, :__parent__ => parent)
+    retained = _retained_object(child)
+    _takes_input(retained, :__parent__) && push!(bindings, :__parent__ => parent)
     if hasproperty(child, :__req__) && hasproperty(parent, :__req__)
         push!(bindings, :__req__ => getproperty(parent, :__req__))
     end
     context = (; bindings...)
     forced = hasproperty(child, :__prefix__) ? (:__prefix__,) : ()
-    retained = _retained_object(child)
-    parent_view = hasproperty(retained, :__parent__) &&
+    parent_view = !refusing && _takes_input(retained, :__parent__) &&
         getproperty(retained, :__parent__) === _retained_object(parent) ? parent : nothing
-    _remount_impl(child, context, forced, parent_view, seed)
+    _remount_impl(child, context, forced, parent_view, seed, refusing)
+end
+# Whether `o` has property `name`: declared by its type, or given to its constructor. A child
+# type need not declare `__parent__` to read the one its parent passes.
+_takes_input(o, name::Symbol) = hasproperty(o, name) || haskey(getfield(o, :cache).seed, name)
+function _refuses_context(parent, child)
+    _is_dynamic_object(parent) || return false
+    c = getfield(parent, :cache).cache
+    c isa MountedThreadsafeDict && c.refusing &&
+        get(getfield(_retained_object(child), :cache).seed, :__parent__, nothing) === c.source
 end
 
 """    _inline_child(owner, ::Val{name}, ::Val{indexed}, args, kwargs, C, ctor)
@@ -6603,7 +6714,6 @@ function _adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, ::Va
     settled = _settled_source_child(c, name, key)
     settled === _missing_sentinel && return child
     _same_construction(child, settled, o, c.source) || return child
-    _discard_progress!(child, settled)
     _remount_child(settled, o, _child_context_seed(child))
 end
 
@@ -6620,21 +6730,11 @@ function _source_entry(c::MountedThreadsafeDict, name::Symbol, key::_MemoKey)
 end
 
 # Request-scoped creation kwargs, which are not part of a child's construction
-# identity. `_remount_child` routes `__req__` and `__prefix__` view-locally
-# together with everything derived from them, and an adopted child keeps the
-# view's own. Progress stays the source child's, as for any view reading it.
+# identity. `_remount_child` routes them view-locally together with everything
+# derived from them, and an adopted child keeps the view's own.
 const _CHILD_CONTEXT_SEEDS = (:__status__, :__req__, :__prefix__)
 _child_context_seed(child) = let seed = getfield(child, :cache).seed
-    (; (name => seed[name] for name in (:__req__, :__prefix__) if haskey(seed, name))...)
-end
-
-# Detach the progress node the view's constructor call made for the child it
-# adopts in place of `fresh`: a view whose progress tree is the retained root's
-# would otherwise leave one running node there per request.
-_discard_progress!(fresh, settled) = begin
-    node = get(getfield(fresh, :cache).seed, :__status__, nothing)
-    node === get(getfield(settled, :cache).seed, :__status__, nothing) || _finalize_substatus!(node)
-    nothing
+    (; (name => seed[name] for name in _CHILD_CONTEXT_SEEDS if haskey(seed, name))...)
 end
 
 # Whether `fresh`, built by a view's own constructor call, and the source's
@@ -6676,6 +6776,11 @@ Context-dependent `@cached`/`@mmap` properties bypass their intrinsic disk entry
 because the rebound context is intentionally not part of the retained disk
 identity.
 
+Each view has its own progress tree, which its children and the shared work it
+waits for show in. `remount(obj; __status__=node)` makes the view report into
+`node`, and the views of an object built with `__status__ = nothing` report no
+progress.
+
 A keyword `obj` was constructed with is an input, not a computed value, and a
 view keeps it: `remount(T(; a=0.4); ctx=1).a` is `0.4`, also when the declared
 default of `a` reads `ctx`, hands `__self__` to other code, copies a parent
@@ -6708,8 +6813,13 @@ A nested child instance is view-local because it holds its parent, but its own
 cache is shared: the view's child is the retained source's child remounted onto
 the view. A memoized inline `@struct` child read first through a view is
 realized on the retained source, so later views reuse it and its settled and
-in-flight work; a `@fresh` child stays a fresh view-local child per call. An
-external `@include` child is what its constructor call builds under the view:
+in-flight work; a `@fresh` child stays a fresh view-local child per call. A
+child that an opaque property builds with `__parent__ = __self__`, as an
+`@include` in a plain `@dynamicstruct` does, is built once for all views. Each
+view reads its own view of that child: work that reads rebound context through
+the parent is computed for the view, and all other work is shared. An external
+`@include` child that is registered as nested, as `@htmx` does, is what its
+constructor call builds under the view:
 the view runs that call on first access and reuses the retained source's
 settled child only when both calls passed the same arguments (the parent and
 request-scoped `__status__`, `__req__` and `__prefix__` aside), so a constructor
@@ -6723,7 +6833,7 @@ changing any of those means the object identity changed, so use `remake`.
 
 """
 function _remount_impl(obj, nt::NamedTuple, forced_local=(), parent_view=nothing,
-                      local_seed::NamedTuple=(;))
+                      local_seed::NamedTuple=(;), refusing::Bool=false)
     source, shared = _remount_source(obj)
     changed = keys(nt)
     _validate_remount_keys(source, changed)
@@ -6731,14 +6841,14 @@ function _remount_impl(obj, nt::NamedTuple, forced_local=(), parent_view=nothing
     # progress node). It is not a declared property, so it skips validation, but
     # like forced keys it is view-specific: local and invalidated.
     invalidated, local_names, opaque, aliases, kept = _remount_partition(source, shared,
-        nt, (forced_local..., keys(local_seed)...), parent_view)
+        nt, (forced_local..., keys(local_seed)...), parent_view, refusing)
     # Views rebinding the same context share one namespace for their opaque work.
     namespace = isempty(opaque) ? nothing :
         _opaque_namespace(shared, setdiff(invalidated, opaque))
     seed = kept === nothing ? merge(nt, local_seed) : merge(kept, nt, local_seed)
     mounted = MountedThreadsafeDict(shared, source, local_names, invalidated, seed,
                                     opaque, namespace, aliases,
-                                    kept === nothing ? () : keys(kept))
+                                    kept === nothing ? () : keys(kept), refusing)
     # The request context and the kept inputs are this view's creation inputs:
     # record them as the seed so `clear_mem_caches!` on the view restores them
     # into the overlay, and no invalidation drops them.
@@ -7293,7 +7403,7 @@ _holds_value(cache::AbstractThreadsafeDict, key, value) =
 # retained object's cache (a context-dependent one, held by the view alone, is not shared).
 _holds_value(cache::MountedThreadsafeDict, key::Symbol, value) =
     key in cache.opaque && cache.namespace !== nothing ?
-        get(cache.namespace.cache, key, _missing_sentinel) === value :
+        get(_opaque_store(cache), key, _missing_sentinel) === value :
         get(cache.cache, key, _missing_sentinel) === value
 
 function _clear_automatic_materialization_cache!(target, name, descriptor,

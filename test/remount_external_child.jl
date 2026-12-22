@@ -87,8 +87,9 @@ other = remount(source; __prefix__="/p/A")
 @test same.through_property !== retained
 @test same.through_property.__parent__ === same
 @test same.through_property.work === retained_work
-# Its progress node is the source child's, as for any shared work.
-@test same.through_property.__status__ === retained.__status__
+# Its progress shows in the view's own tree, not in the source's.
+@test same.through_property.__status__.parent === same.__status__
+@test retained.__status__.parent === source.__status__
 # Different arguments: a child of the view's own.
 @test other.through_property.__parent__ === other
 @test other.through_property.work !== retained_work
@@ -108,7 +109,6 @@ source = ExtRoot(; __prefix__="/first")
 source.constant.work
 source.through_property.work
 source.keyed(1).work
-# A view of a struct that declares no `__status__` reports into the source's tree.
 nodes() = length(source.__status__.children)
 before = nodes()
 for _ in 1:20
