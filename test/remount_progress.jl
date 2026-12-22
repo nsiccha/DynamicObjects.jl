@@ -72,8 +72,6 @@ for (n, read) in enumerate(reads), i in 1:10
     try read(view) catch e; @test DynamicObjects.unwrap_error(e) isa ErrorException end
 end
 @test F.nodes(root) == before
-# The child all views share holds one failure, not one per request.
-@test F.nodes(remount(root; __prefix__="/last").same) == 1
 end
 
 @testitem "trying a failed property again replaces its progress node" tags=[:core] setup=[RemountProgressFixtures] begin
@@ -106,13 +104,9 @@ view, other = remount(root; __prefix__="/a"), remount(root; __prefix__="/b")
 @test view.__status__ !== root.__status__
 @test view.__status__ !== other.__status__
 # Its children hang under it, also one that shares the retained child's work.
-for v in (view, other), child in (v.single, v.keyed(1), v.own, v.registered)
+for v in (view, other), child in (v.single, v.keyed(1), v.own, v.same, v.registered)
     @test child.__status__.parent === v.__status__
 end
-# A child that all views share shows in each view's tree.
-@test view.same === other.same
-@test view.same.__status__ in view.__status__.children
-@test other.same.__status__ in other.__status__.children
 # A caller can say where a view reports.
 node = Treebars.initialize_progress!(:state; description="job")
 @test remount(root; __prefix__="/a", __status__=node).__status__ === node

@@ -25,6 +25,13 @@ failing or silently behaving differently at run time.
   `__status__`.
 - Trying a failed property again replaces its failed progress node. Before, every attempt
   left one more in the tree.
+- An `@include` child in a plain `@dynamicstruct` can read request data from its parent in
+  a view. Before, this threw `RemountSharedContextError` when the child's constructor call
+  read no request data. Views still share the child's other work.
+- A child of a type that does not declare `__parent__` belongs to the view that reads it.
+  Before, a view could read the retained object's value of a parent property through such
+  a child instead of its own, if the retained object had built the child first and the
+  child was registered as nested, as `@htmx` does.
 
 ## 0.5.80
 
