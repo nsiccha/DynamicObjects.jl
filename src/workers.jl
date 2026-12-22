@@ -1742,9 +1742,6 @@ function _report_send!(clock::_SendClock)
     _observe_wait!(:worker_send, clock.resumed)
 end
 
-# Whether this process sends `item`'s work to the worker of `q`.
-_worker_bound(q, item) = q.workers > 0 && _worker_compute(item.work) !== nothing
-
 # The `(o, name, args, kwargs)` a queued work item computes, or `nothing` when it is not a
 # property computation the worker can run.
 _worker_compute(work) = nothing
@@ -2062,7 +2059,6 @@ function _load_published(o, name::Symbol, args, kwargs, status, worker_path::Str
     finally
         loading == 0 || _observe_wait!(:disk_load, loading)
     end
-    isempty(args) || _record_accessed_key(o, name, args, kwargs)
     value
 end
 

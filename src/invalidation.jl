@@ -950,8 +950,7 @@ end
 # Disk entries exist only for an explicit `@cached`/`@mmap` property, or for an
 # object whose cache path is already computed (governed automatic storage).
 _stored_on_disk(o, shared::ThreadsafeDict, name::Symbol) =
-    any(((n, info),) -> n === name &&
-        !isdisjoint(get(info, :macros, ()), (Symbol("@cached"), Symbol("@mmap"))), meta(typeof(o))) ||
+    any(((n, info),) -> n === name && _is_disk_cached(get(info, :macros, ())), meta(typeof(o))) ||
     haskey(shared, :__cache_path__)
 
 function _drop_disk_entries!(o, shared::ThreadsafeDict, name::Symbol, entry_keys)

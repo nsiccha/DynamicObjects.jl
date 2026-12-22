@@ -3187,14 +3187,6 @@ function record_access!(ip::IndexableProperty{name}, key) where {name}
     record!(key_tracker(ip.o, Val(name)), key)
 end
 
-# Internal: record accessed key from getorcomputeproperty context
-# Disabled: key tracking files are not concurrency-safe: concurrent processes drop each
-# other's keys (before 0.5.58, a reader could also hit EOFError on a half-written file)
-function _record_accessed_key(o, name::Symbol, indices, kwargs)
-    # record!(key_tracker(o, Val(name)), (indices, (;kwargs...)))
-    nothing
-end
-
 # Skip serialization if the computation has already been retracted. The final check
 # inside _atomic_save also covers invalidation during serialization.
 _save_if_publishable!(guard, fmt::Val, path::AbstractString, value) =
@@ -3355,10 +3347,6 @@ $_cache_context""")
                 rv
             end
             _memo_retention_enabled() && _record_memo_disk!(guard, o, name, indices, kwargs, cache_path)
-            # Record accessed key for indexed @cached properties
-            if !isempty(indices)
-                _record_accessed_key(o, name, indices, kwargs)
-            end
             rv
         else
             compute_property(o, vname, indices...; _status_kw..., kwargs...)
@@ -4246,6 +4234,16 @@ _is_assignment_head(head) = head isa Symbol && head !== :kw && endswith(String(h
 const _PROGRESS_MARKERS =
     (Symbol("@progress"), Symbol("@PROGRESS"), Symbol("@fetch!"), Symbol("@dynamic_progress"))
 _is_progress_marked(macros) = any(m -> m in macros, _PROGRESS_MARKERS)
+
+# `Mod.@name __status__ body`, the form in which a progress marker wraps a declaration.
+_status_macrocall(mod, name, lnn, body) = Expr(:macrocall, GlobalRef(mod, Symbol(name)),
+    something(lnn, LineNumberNode(0, :unknown)), :__status__, body)
+# Treebars takes a phase marker only as a direct statement of the block it wraps, so a
+# body that already is one is not wrapped again.
+_as_block(x) = Meta.isexpr(x, :block) ? x : Expr(:block, x)
+
+# `@cached` and `@mmap` both persist a property to disk.
+_is_disk_cached(macros) = Symbol("@cached") in macros || Symbol("@mmap") in macros
 
 # DO's own declaration markers that act on a right-hand side: each changes how a
 # property's BODY is computed, cached, queued or stored, so on a declaration
@@ -6127,6 +6125,35 @@ function _declared_code(info)
     _map_defaults(default -> (push!(code.args, default); default), Expr(:tuple, get(info, :indices, ())...))
     push!(code.args, rhs)
     code
+end
+
+# Peel `Core.@doc "text"` and then `@fresh` off an inline-struct declaration:
+# `(wrappers, inner)`, outermost first. `_rewrap` puts them back around a rewrite.
+function _peel_struct_wrappers(x)
+    wrappers = Expr[]
+    for (name, minargs) in ("@doc" => 4, "@fresh" => 2)
+        Meta.isexpr(x, :macrocall) && length(x.args) >= minargs &&
+            _resolve_macro_name(x.args[1]) === Symbol(name) || continue
+        push!(wrappers, x)
+        x = x.args[end]
+    end
+    wrappers, x
+end
+_rewrap(wrappers, x) = foldr((w, inner) -> Expr(:macrocall, w.args[1:end-1]..., inner), wrappers; init=x)
+
+# The first property matching `found` that `name` reads, directly or through others;
+# `nothing` if there is none.
+function _first_dependency(found, dependencies, name)
+    seen = Set{Symbol}()
+    stack = collect(get(dependencies, name, ()))
+    while !isempty(stack)
+        dependency = pop!(stack)
+        dependency in seen && continue
+        push!(seen, dependency)
+        found(dependency) && return dependency
+        append!(stack, get(dependencies, dependency, ()))
+    end
+    nothing
 end
 
 # A property's declaration record, as `meta(T)` holds it.
@@ -8374,7 +8401,13 @@ function _indexed_role(roles, name::Symbol)
     :derived
 end
 
-_is_dunder(name::Symbol) = (s = String(name); ncodeunits(s) > 4 && startswith(s, "__") && endswith(s, "__"))
+# Reads the Symbol's bytes in place (no `String` allocation); a Symbol is never freed.
+function _is_dunder(name::Symbol)
+    n = sizeof(name)
+    p = Base.unsafe_convert(Ptr{UInt8}, name)
+    n > 4 && unsafe_load(p, 1) == UInt8('_') && unsafe_load(p, 2) == UInt8('_') &&
+        unsafe_load(p, n - 1) == UInt8('_') && unsafe_load(p, n) == UInt8('_')
+end
 
 # The objects a cached value holds, by the rule `sync!` reaches nested objects with: the value
 # itself, the memoized values of a `TrackedDirectory`, or either as an element of an array,
