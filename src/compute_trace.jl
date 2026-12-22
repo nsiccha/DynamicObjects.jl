@@ -174,14 +174,7 @@ end
 _trace_at(t::ComputeTrace) = (time_ns() - t.first_ns) / 1e9
 
 # DynamicObjects' own `__name__` properties are not recorded.
-_traced_name(name::Symbol) = !_is_dunder_name(name)
-# Read the Symbol's bytes in place (no `String` allocation); a Symbol is never freed.
-function _is_dunder_name(name::Symbol)
-    n = sizeof(name)
-    p = Base.unsafe_convert(Ptr{UInt8}, name)
-    n > 4 && unsafe_load(p, 1) == UInt8('_') && unsafe_load(p, 2) == UInt8('_') &&
-        unsafe_load(p, n - 1) == UInt8('_') && unsafe_load(p, n) == UInt8('_')
-end
+_traced_name(name::Symbol) = !_is_dunder(name)
 
 # The arguments a read is recorded with: `nothing` for a bare read.
 _trace_args(indices::Tuple, kwargs::NamedTuple) =

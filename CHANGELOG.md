@@ -14,6 +14,36 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.80
+
+- **Breaking:** polling a failed bare property with `fetchproperty` throws the recorded
+  failure, as `fetchindex` does. Before, every poll started the failing computation over
+  and returned a new `Pending`. To compute it afresh, pass the new keyword
+  `retry_failed=true` or read `o.name`.
+- A `@cached` value that is `nothing` is loaded from disk. Before, every new object
+  computed it again unless `__strict__ = false`.
+- Properties read in the argument defaults of an indexed property, a local function or a
+  lambda now count as its dependencies, so `remake`, `remount` and `clear_cache!` no
+  longer keep a value built from an old default. Likewise for the defaults of an inline
+  child's indexed properties that read `__parent__`.
+- Argument defaults follow Julia's scoping: a later default sees the earlier arguments,
+  so with a property `x`, `f(; x=1, b=x)` uses the argument for `b`. A type parameter
+  with bounds, such as `where {Int<:T<:Real}`, shadows a property of the same name.
+- Bodies under `@fetch!`, `@progress`, `@PROGRESS`, `@dynamic_progress`, `@memo!` and
+  `@fresh` may contain local methods, assignments to fields and qualified macro calls.
+  These failed to compile.
+- An inline child that declares a parent's name as `fit(k)::T = …`, `(a, b) = …`,
+  `(; a) = …` or a nested `struct` replaces the forwarded one. Before, the name was
+  declared twice.
+- `(; a::T, b) = cfg` in a declaration declares `a` too; it was dropped without a
+  message. A slurp there (`(; a, rest...) = cfg`) is refused with an explanation.
+- `structure`, `print_structure` and the lints handle properties typed as a `Union`, a
+  `Tuple` or an abstract type, and calls with optional, variadic or unnamed arguments.
+  The lints for a thin `@cached` property and for a child used once also cover indexed
+  properties and inline children. `lint_index` warns when it cannot analyze a type,
+  instead of reporting no lints. Results are listed in declaration order.
+- A `PropertyComputationError` nested in another one prints when it has no backtrace.
+
 ## 0.5.79
 
 - Clearing or invalidating a property that returns another object's indexed

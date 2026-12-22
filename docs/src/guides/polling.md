@@ -47,6 +47,10 @@ show(stdout, MIME"text/plain"(), __docs_output__) # hide
 println() # hide
 ```
 
+Once a computation has failed, later polls throw its error again instead of
+starting it over. An ordinary read `work.value`, or `retry_failed=true`, computes
+it afresh. This holds for `fetchindex` too.
+
 ## Indexed polling
 
 `fetchindex` is the corresponding operation for an argument-taking property.

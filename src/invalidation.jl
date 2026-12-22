@@ -547,42 +547,43 @@ _type_facts(facts::IdDict{Type,Any}, T::Type) = get!(facts, T) do
                _derives_parent_path(T))
 end::_TypeFacts
 
-# `(name, parent reads, alias target)` for each property of `T` whose body reads
+# `(name, parent reads, alias target)` for each property of `T` whose code reads
 # its parent's properties as `__parent__.name` or `__self__.__parent__.name`:
 # every name an inline child forwards, any authored read, and a destructure
 # `(; a, b) = __self__.__parent__`, which binds the parent to a temporary first.
 # The alias target is the name a body that is exactly such a read copies. A
 # parent handed to other code is opaque here, as `__self__` is to `dependents`.
 function _parent_read_table(T::Type)
-    bodies = [(name, get(info, :rhs, nothing)) for (name, info) in meta(T)]
+    declarations = meta(T)
     handles = Set{Any}(_PARENT_REFS)
-    for (name, rhs) in bodies
-        rhs in _PARENT_REFS && push!(handles, name, :(__self__.$name))
+    for (name, info) in declarations
+        get(info, :rhs, nothing) in _PARENT_REFS && push!(handles, name, :(__self__.$name))
     end
     table = Tuple{Symbol,Set{Symbol},Union{Symbol,Nothing}}[]
-    for (name, rhs) in bodies
-        names = _parent_reads!(Set{Symbol}(), rhs, handles)
-        isempty(names) || push!(table, (name, names, _parent_read(rhs, handles)))
+    for (name, info) in declarations
+        names = _member_reads!(Set{Symbol}(), _declared_code(info), handles)
+        isempty(names) || push!(table, (name, names, _member_read(get(info, :rhs, nothing), handles)))
     end
     table
 end
 
 const _PARENT_REFS = (:__parent__, :(__self__.__parent__))
 
-_parent_read(ex, handles) = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
+# The name `ex` reads off one of `handles` (`handle.name`), and all that code reads off them.
+_member_read(ex, handles) = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
     ex.args[2].value isa Symbol && ex.args[1] in handles ? ex.args[2].value : nothing
 
-_parent_reads!(names, _, handles) = names
-function _parent_reads!(names, ex::Expr, handles)
-    target = _parent_read(ex, handles)
+_member_reads!(names, _, handles) = names
+function _member_reads!(names, ex::Expr, handles)
+    target = _member_read(ex, handles)
     target === nothing || push!(names, target)
-    foreach(arg -> _parent_reads!(names, arg, handles), _evaluated_args(ex))
+    foreach(arg -> _member_reads!(names, arg, handles), _evaluated_args(ex))
     names
 end
 
 # An inline child's cache path extends its parent's (`joinpath(__parent__.__cache_path__, …)`).
 _derives_parent_path(T::Type) = any(((n, info),) -> n === :__cache_path__ &&
-    :__cache_path__ in _parent_reads!(Set{Symbol}(), get(info, :rhs, nothing), _PARENT_REFS), meta(T))
+    :__cache_path__ in _member_reads!(Set{Symbol}(), get(info, :rhs, nothing), _PARENT_REFS), meta(T))
 
 # What `child` (cache `c`) must drop when its parent's (`pc`) names in `reach`
 # moved: its properties reading one of them, and what derives from those. An alias
@@ -950,8 +951,7 @@ end
 # Disk entries exist only for an explicit `@cached`/`@mmap` property, or for an
 # object whose cache path is already computed (governed automatic storage).
 _stored_on_disk(o, shared::ThreadsafeDict, name::Symbol) =
-    any(((n, info),) -> n === name &&
-        !isdisjoint(get(info, :macros, ()), (Symbol("@cached"), Symbol("@mmap"))), meta(typeof(o))) ||
+    any(((n, info),) -> n === name && _is_disk_cached(get(info, :macros, ())), meta(typeof(o))) ||
     haskey(shared, :__cache_path__)
 
 function _drop_disk_entries!(o, shared::ThreadsafeDict, name::Symbol, entry_keys)

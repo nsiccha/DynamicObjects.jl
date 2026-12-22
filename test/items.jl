@@ -968,6 +968,14 @@ retain the original exception through unwrap_error.
     @test err3.property == :will_fail_indexed
     @test err3.indices == ("xyz",)
     @test DynamicObjects.unwrap_error(err3) isa ErrorException
+
+    # One that another process recorded carries no backtrace; nested, it prints too.
+    inner = DynamicObjects.PropertyComputationError("Inner", :a, (), (), (ErrorException("cause"), nothing))
+    outer = DynamicObjects.PropertyComputationError("Outer", :b, (), (), (inner, nothing))
+    @test sprint(showerror, outer) == """
+        PropertyComputationError: computing `b` on Outer
+          Caused by: PropertyComputationError: computing `a` on Inner
+          Caused by: cause"""
 end
 
 @testitem "entries / cached_entries" tags=[:core] setup=[DOImports, DOFixtures, DOSlotFixtures, DOStatusFixtures, DOIncludeFixtures, DOMmapFixtures, DOFreshFixtures] begin
@@ -1368,6 +1376,14 @@ in-flight slot computation.
         try fetch(rv) catch e; perr[] = e end
     end
     @test perr[] isa PropertyComputationError
+    # Later polls throw the recorded failure; they do not restart the failing work.
+    poll(; kwargs...) = fetchproperty((rv, status) -> rv, o2, :boom; kwargs...)
+    @test _slot_fail_calls[] == 3
+    @test_throws PropertyComputationError poll()
+    @test_throws PropertyComputationError poll()
+    @test _slot_fail_calls[] == 3
+    @test_throws PropertyComputationError fetch(poll(; retry_failed=true))
+    @test _slot_fail_calls[] == 4
 end
 
 # ── `__status__` defaults IN (decision 2f84ap; commits 96c63be → 15357f1) ──

@@ -51,10 +51,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `:struct` keeps both — only the derived pieces below need the split.
     type_params = Meta.isexpr(type, :curly) ? collect(type.args[2:end]) : Any[]
     Meta.isexpr(type, :(curly)) && (type = type.args[1])
-    param_names = map(type_params) do p
-        Meta.isexpr(p, (:(<:), :(>:))) ? p.args[1] :
-        Meta.isexpr(p, :comparison) ? p.args[3] : p
-    end
+    param_names = map(p -> something(_type_param_name(p), p), type_params)
     parametric = !isempty(type_params)
     # `Foo` alone is the UnionAll, so `::Type{Foo}` matches neither `Foo{:a}` nor
     # anything else a user holds. Every per-type method below dispatches on the
@@ -73,32 +70,10 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `"str"\n<def>` inside any `:struct` body, including @dynamicstruct's).
     for (i, arg) in enumerate(body.args)
         arg isa Expr || continue
-        # Peel a `Core.@doc "str" <inner>` wrapper if present.
-        doc_wrapper = nothing
-        macro_arg = arg
-        if Meta.isexpr(macro_arg, :macrocall)
-            mname = macro_arg.args[1]
-            mname = _resolve_macro_name(mname)
-            if mname === Symbol("@doc") && length(macro_arg.args) >= 4
-                doc_wrapper = macro_arg
-                macro_arg = macro_arg.args[end]
-            end
-        end
-        # Peel a leading `@fresh` wrapper. `@fresh @struct …` parses as
-        # `@fresh(@struct(…))`, so without this the `@struct` marker below is
-        # never seen and the inline-child rewrite is skipped. We rewrite the
-        # inner `@struct` and re-attach `@fresh` (at the `rewritten` re-wrap
-        # below) to the emitted `prop = struct …` form, so `@fresh` lands on the
-        # constructor property and marks it never-cache — the call form then
-        # builds a FRESH child on every call. Only `@fresh` is peeled here; a
-        # disk-cache marker (`@cached`/`@mmap`) on `@struct` stays unsupported
-        # and is rejected at the `@struct in info.macros` guard downstream.
-        fresh_wrapper = nothing
-        if Meta.isexpr(macro_arg, :macrocall) &&
-           _resolve_macro_name(macro_arg.args[1]) === Symbol("@fresh")
-            fresh_wrapper = macro_arg
-            macro_arg = macro_arg.args[end]
-        end
+        # `@fresh` on the constructor property makes the call form build a fresh child
+        # per call. No other marker is peeled: a disk-cache marker on `@struct` is
+        # rejected at the `@struct in info.macros` guard below.
+        wrappers, macro_arg = _peel_struct_wrappers(arg)
         Meta.isexpr(macro_arg, :macrocall) || continue
         macro_arg.args[1] == Symbol("@struct") || continue
         inner = macro_arg.args[end]
@@ -118,18 +93,13 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # `begin … end` declaring the child's properties — without this
         # check, the downstream args-parsing loop crashes on the bare call
         # with `union!(::Nothing, ::Set{Any})`.
-        rhs_stmts = [a for a in rhs.args if !(a isa LineNumberNode)]
+        rhs_stmts = _statements(rhs)
         if length(rhs_stmts) == 1 && !Meta.isexpr(rhs_stmts[1], (:(=), :macrocall, :struct, :tuple))
             error("@struct $prop_sym: body must be an explicit `begin ... end` declaring the child's properties. Got a single bare expression `$(rhs_stmts[1])` — likely a short-form misuse like `@struct $lhs = ExternalCtor(...)`. Rewrite as `@struct $lhs = begin ... end` with the child's properties inline.")
         end
         gen_child_name = Symbol(prop_sym, "_inline")
         rewritten = Expr(:(=), lhs, Expr(:struct, false, gen_child_name, rhs))
-        # Re-attach `@fresh` (peeled above) so it rides the rewritten form into
-        # the extraction loop and, ultimately, onto the constructor property.
-        isnothing(fresh_wrapper) ||
-            (rewritten = Expr(:macrocall, fresh_wrapper.args[1:end-1]..., rewritten))
-        body.args[i] = isnothing(doc_wrapper) ? rewritten :
-            Expr(:macrocall, doc_wrapper.args[1:end-1]..., rewritten)
+        body.args[i] = _rewrap(wrappers, rewritten)
     end
     # --- Process @include external structs ---
     # Returned (prop, type) pairs feed `_analysis_nested_type` so the
@@ -138,50 +108,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `_nested_struct_type` for these unless we add it here).
     include_externals_pairs = _process_include_externals!(body)
     # --- Extract inline struct definitions ---
-    # Collect parent property names (excluding inline structs themselves)
-    parent_props = Symbol[]
-    for arg in body.args
-        arg isa LineNumberNode && continue
-        a = arg
-        while Meta.isexpr(a, :macrocall); a = a.args[end]; end
-        # Inline structs become regular parent properties after the
-        # extraction loop below (the `prop[(idx)]` forms → an
-        # IndexableProperty, the bare form → a plain property). Their
-        # parent-property names MUST be collected here so a sibling inline
-        # `@struct` can reference them by bare name — those names are
-        # forwarded into each child scope via `(; …) = __parent__`. The
-        # `prop = struct …` / `prop(idx) = struct …` forms carry the name
-        # on the LHS and fall through to the generic collector below; the
-        # bare `struct Name … end` form carries it as the struct name. Each
-        # child also forwards its OWN name, like every other parent property.
-        if Meta.isexpr(a, :struct)
-            _push_if_symbol!(parent_props, a.args[2])
-            continue
-        end
-        # A `__self__` member method is an ordinary Julia method, not a
-        # property: forwarding its name would give each inline child a
-        # `name = __parent__.name` property that has no `compute_property`
-        # behind it, and would rewrite the child's bare `name(__parent__, …)`
-        # call onto that dead property. Unforwarded, the bare call resolves
-        # to the module-level method exactly as it does in the parent's own
-        # bodies (snag member-method-ca-f20fb4ef).
-        Meta.isexpr(a, (:(=), :function)) &&
-            !isnothing(_detect_inline_method_lhs(a.args[1])) && continue
-        lhs = if Meta.isexpr(a, :(=))
-            a.args[1]
-        else
-            a  # fixed field: bare symbol or typed symbol
-        end
-        # The return annotation wraps the call (`name(args)::T`), so peel it
-        # before the index; peeling the call first left `name(args)` and
-        # dropped every typed indexed property from the forward.
-        Meta.isexpr(lhs, :(::)) && (lhs = lhs.args[1])
-        Meta.isexpr(lhs, (:call, :ref)) && (lhs = lhs.args[1])
-        # `_collect_lhs_names` dispatches: bare Symbol → (sym,), tuple
-        # destructure → recursive name collection, anything else → ().
-        # Each new shape is a method, not another `if` arm.
-        append!(parent_props, _collect_lhs_names(lhs))
-    end
+    # The names every inline child forwards from its parent, inline structs included:
+    # a sibling reads them by bare name, and each child forwards its own name too.
+    parent_props = reduce(vcat, map(_declared_names, body.args); init=Symbol[])
     extracted_structs = Expr[]
     # Parallel record of (parent-property-name => generated-child-type-name) for
     # each inline `@struct` child, used to emit `_nested_struct_type` methods so
@@ -201,34 +130,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     append!(analysis_child_pairs, include_externals_pairs)
     for (i, arg) in enumerate(body.args)
         arg isa Expr || continue
-        # Peel a `Core.@doc "str" <inner>` wrapper if present, so that
-        # `"docstring"\n@struct prop(args) = …` (which pass 1 has already
-        # rewritten to `Core.@doc "str" (prop(args) = struct gen … end)`)
-        # is recognised as Form 1a here. The wrapper is reattached to the
-        # constructor assignment at the end so the third pass picks the
-        # docstring up via its `@doc` unwrap and routes it into
-        # `_property_description`.
-        doc_wrapper = nothing
-        form_arg = arg
-        if Meta.isexpr(form_arg, :macrocall)
-            mname = form_arg.args[1]
-            mname = _resolve_macro_name(mname)
-            if mname === Symbol("@doc") && length(form_arg.args) >= 4
-                doc_wrapper = form_arg
-                form_arg = form_arg.args[end]
-            end
-        end
-        # Peel a `@fresh` wrapper (pass-1 re-attached it around the rewritten
-        # `prop = struct …` form). Peeling it lets Form 1/2 detection below match
-        # the inline child; it is re-attached to `constructor_assignment` at the
-        # end so `@fresh` reaches the property-info collector and emits
-        # `_never_cache` for the constructor property (→ fresh child per call).
-        fresh_wrapper = nothing
-        if Meta.isexpr(form_arg, :macrocall) &&
-           _resolve_macro_name(form_arg.args[1]) === Symbol("@fresh")
-            fresh_wrapper = form_arg
-            form_arg = form_arg.args[end]
-        end
+        # The wrappers go back around the constructor assignment, where the property
+        # pass reads the docstring and the never-cache marker.
+        wrappers, form_arg = _peel_struct_wrappers(arg)
         prop_name = nothing
         child_struct = nothing
         index_params = Symbol[]
@@ -249,7 +153,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         if Meta.isexpr(form_arg, :(=)) && Meta.isexpr(form_arg.args[1], :call)
             rhs_expr = form_arg.args[2]
             if Meta.isexpr(rhs_expr, :block)
-                inner = [a for a in rhs_expr.args if !(a isa LineNumberNode)]
+                inner = _statements(rhs_expr)
                 length(inner) == 1 && Meta.isexpr(inner[1], :struct) && (rhs_expr = inner[1])
             end
             if Meta.isexpr(rhs_expr, :struct)
@@ -292,18 +196,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # Rename child struct to Parent_Child to avoid kwarg shadowing
         gen_name = Symbol(type, "_", child_name)
         child_struct.args[2] = gen_name
-        # Collect child's own property names to avoid collision
-        child_props = Set{Symbol}()
-        for ca in child_struct.args[3].args
-            ca isa Expr || continue
-            ca2 = ca
-            while Meta.isexpr(ca2, :macrocall); ca2 = ca2.args[end]; end
-            Meta.isexpr(ca2, :(=)) || continue
-            clhs = ca2.args[1]
-            Meta.isexpr(clhs, (:call, :ref)) && (clhs = clhs.args[1])
-            Meta.isexpr(clhs, :(::)) && (clhs = clhs.args[1])
-            _push_if_symbol!(child_props, clhs)
-        end
+        # What the child calls its own, a member method included, is not forwarded.
+        child_props = Set{Symbol}(name for a in child_struct.args[3].args
+                                       for name in _declared_names(a; methods=true))
         # Prepend __parent__, index params, __hash_fields__ override, and
         # forwarded parent properties to the child body.
         child_body = child_struct.args[3]
@@ -440,7 +335,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # retained source for a `remount` view, so every view shares one child
         # cache. A `@fresh` child is a new child per call by contract, so it
         # keeps the bare constructor and stays view-local.
-        if isnothing(fresh_wrapper)
+        if !any(w -> _resolve_macro_name(w.args[1]) === Symbol("@fresh"), wrappers)
             indexed_child = !(isempty(index_params) && isempty(index_kwargs))
             constructor = Expr(:call, _inline_child, :__self__,
                 Expr(:call, :Val, QuoteNode(prop_name)), Val(indexed_child),
@@ -466,12 +361,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             Expr(:call, prop_name, Expr(:parameters, kw_nodes...), index_param_exprs...)
         end
         constructor_assignment = Expr(:(=), lhs_expr, constructor)
-        # Re-attach `@fresh` (peeled above) so the constructor property is marked
-        # never-cache → the call form builds a fresh child on every call.
-        isnothing(fresh_wrapper) ||
-            (constructor_assignment = Expr(:macrocall, fresh_wrapper.args[1:end-1]..., constructor_assignment))
-        body.args[i] = isnothing(doc_wrapper) ? constructor_assignment :
-            Expr(:macrocall, doc_wrapper.args[1:end-1]..., constructor_assignment)
+        body.args[i] = _rewrap(wrappers, constructor_assignment)
     end
     # `lnn` / `doc` flow across iterations via the metadata context.
     # `_absorb_body_metadata!` dispatch fills it from LineNumberNode /
@@ -591,59 +481,12 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         end
         # Multi-lhs: a, b = expr or (;a, b) = expr → hidden group property + individual extractors
         if Meta.isexpr(arg, :tuple)
-            # Detect named destructuring: (;a, b) parses as Expr(:tuple, Expr(:parameters, :a, :b))
-            named = length(arg.args) == 1 && Meta.isexpr(arg.args[1], :parameters)
-            raw_args = named ? arg.args[1].args : arg.args
-            # Nested positional destructuring: ((a, b), (c, d)) = expr
-            # Handled recursively: outer group + inner group per nested tuple.
-            if !named && any(a -> Meta.isexpr(a, :tuple), raw_args)
-                all_leaves = _collect_leaves(arg)
-                group_name = Symbol("_tuple_", join(all_leaves, "_"))
-                group_locals = Set{Symbol}(all_leaves); push!(group_locals, group_name)
-                push!(oproperties, group_name => (;lhs=group_name, macros, rhs, lnn, dependson=Set{Symbol}(), locals=group_locals, indices=tuple(), indexed=false, cache_version, result_type=nothing, doc))
-                push!(docs, (group_name => (doc, true)))
-                _emit_positional_destructure!(oproperties, docs, raw_args, group_name, lnn)
-                metadata.doc[] = nothing
-                continue
-            end
-            # Build list of (property_name, extract_expr_builder) pairs
-            # extract_expr_builder takes the group_name and returns the RHS expression
-            members = Pair{Symbol, Any}[]  # name => source_field_or_index
-            if named
-                # Per-shape dispatch via `_emit_named_member!`:
-                #   bare symbol     → `a => a`
-                #   `target <= src` → `target => src` (Symbol src)
-                #                     or `Symbol(prefix, s) => s` for each
-                #                     `s` in a `:tuple` src (prefix mode).
-                for a in raw_args
-                    _emit_named_member!(members, a)
-                end
-            else
-                for (i, a) in enumerate(raw_args)
-                    n = Meta.isexpr(a, :(::)) ? a.args[1] : a
-                    push!(members, n => i)
-                end
-            end
-            prop_names = first.(members)
-            # When RHS is a bare symbol in named destructuring, skip the hidden
-            # group property and extract directly: (;a, b) = config → a = config.a
-            # Otherwise, use a group property to evaluate the RHS once.
-            extract_from = if named && rhs isa Symbol
-                rhs
-            else
-                group_name = Symbol("_tuple_", join(prop_names, "_"))
-                group_locals = Set{Symbol}(prop_names)
-                push!(group_locals, group_name)
-                push!(oproperties, group_name=>(;lhs=group_name, macros, rhs, lnn, dependson=Set{Symbol}(), locals=group_locals, indices=tuple(), indexed=false, cache_version, result_type=nothing, doc))
-                push!(docs, (group_name=>(doc, true)))
-                group_name
-            end
+            # A named destructure of a sibling reads the fields off it directly:
+            # `(; a, b) = config` declares `a = config.a`.
+            source = _named_destructure(arg) !== nothing && rhs isa Symbol ? rhs :
+                _emit_destructure_group!(oproperties, docs, arg, rhs, lnn; macros, cache_version, doc)
+            _emit_destructured!(oproperties, docs, arg, source, lnn)
             metadata.doc[] = nothing
-            for (prop_name, source) in members
-                extract_rhs = _extract_member(extract_from, source)
-                push!(oproperties, prop_name=>(;lhs=prop_name, macros=Set{Symbol}(), rhs=extract_rhs, lnn, dependson=Set{Symbol}(), locals=Set{Symbol}([prop_name]), indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-                push!(docs, (prop_name=>(nothing, true)))
-            end
             continue
         end
         if Meta.isexpr(arg, :ref)
@@ -734,7 +577,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             inert = intersect(macros, _RHS_ACTING_MARKERS)
             isempty(inert) || error("@dynamicstruct $type: `$name` has no right-hand side, so $(join(sort!(string.(collect(inert))), ", ")) has nothing to act on and would be silently ignored. Give `$name` a body, or drop the marker.")
         end
-        push!(oproperties, name=>(;lhs=arg, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
+        push!(oproperties, name => _declaration(arg, rhs, lnn; macros, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
     end
     # `properties` holds the per-declaration list (preserves order AND duplicate
     # names — e.g. a future `@get foo()` + `@include foo(x::String)` pair).
@@ -766,7 +609,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # DiskCacheLocks-bearing properties: `@cached` AND `@mmap` (both persist to
     # disk and want the strict-mode per-path lock). `@mmap` implies disk
     # persistence with the mmap format (D4).
-    cached_names = [(name, Symbol("_", type, "_", name, "_disk_cache")) for (name, info) in oproperties if !isfixed(info) && (Symbol("@cached") in info.macros || Symbol("@mmap") in info.macros)]
+    cached_names = [(name, Symbol("_", type, "_", name, "_disk_cache")) for (name, info) in oproperties if !isfixed(info) && _is_disk_cached(info.macros)]
     # `@mmap` properties → (name, eltype-annotation-expr-or-nothing) for the
     # `_disk_format`/`_disk_eltype` per-property override emission.
     mmap_names = sort!(collect(keys(mmap_eltypes)))
@@ -793,8 +636,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # A computed `@versioned` prop cannot ALSO be disk-cached: computing its own
     # value would need `__cache_path__` → `__version_tag__` → itself (a cycle).
     for (name, info) in oproperties
-        (Symbol("@versioned") in info.macros && !isfixed(info) &&
-         (Symbol("@cached") in info.macros || Symbol("@mmap") in info.macros)) &&
+        Symbol("@versioned") in info.macros && !isfixed(info) && _is_disk_cached(info.macros) &&
             error("@versioned computed property `$name` may not also be @cached/@mmap: computing its value needs the cache path, which needs the version — a cycle. Make the version dimension a plain computed property.")
     end
     identity_fixed_names = [n for n in fixed_names if !(n in versioned_fixed)]
@@ -809,15 +651,23 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     ]
     # ── Static dependency graph ──────────────────────────────────────────────
     # Lower each declaration once, keeping its authored RHS in metadata.
-    # Analysis and method emission use the same lowered body. Index by
+    # Analysis and method emission use the same lowered code. Index by
     # declaration, not name: overloaded properties have distinct bodies.
+    # An argument default runs whenever a call leaves the argument out, so what it
+    # reads is a dependency like any read in the body. Defaults resolve as in any
+    # Julia signature: `seed=seed` reads the property, and a default sees the
+    # arguments before it.
     opaque_props = Set{Symbol}()
     child_reads = Dict{Symbol,Set{Tuple{Vararg{Symbol}}}}()
-    lowered_rhs = Vector{Any}(undef, length(properties))
+    lowered = Vector{@NamedTuple{indices::Vector{Any}, rhs::Any}}(undef, length(properties))
     for (declaration_index, (name, info)) in enumerate(properties)
         (info.rhs === nothing) && continue        # fixed fields have no RHS
-        walked = walk_rhs(deepcopy(info.rhs); locals=copy(info.locals), properties=walk_props, lnn=info.lnn)
-        lowered_rhs[declaration_index] = walked
+        indices, _ = _walk_signature(deepcopy(Expr(:tuple, info.indices...));
+            locals=setdiff(info.locals, extractnames(collect(info.indices))),
+            properties=walk_props, info.lnn)
+        rhs = walk_rhs(deepcopy(info.rhs); locals=copy(info.locals), properties=walk_props, info.lnn)
+        lowered[declaration_index] = (; indices=indices.args, rhs)
+        walked = Expr(:block, indices, rhs)
         _collect_self_deps!(info.dependson, walked) && push!(opaque_props, name)
         isempty(source_shared_children) && continue
         _collect_child_reads!(get!(() -> Set{Tuple{Vararg{Symbol}}}(), child_reads, name),
@@ -855,27 +705,17 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # needs `__cache_path__` → `__version_tag__` → the prop again (a cycle). The
     # `dependson` graph is populated just above, so reject it at macro time with a
     # precise message instead of a runtime stack overflow.
+    # Fixed fields are leaves: they have no `dependson`.
+    declared_deps = Dict{Symbol,Set{Symbol}}(name => info.dependson
+        for (name, info) in properties if info.dependson !== nothing)
     if any(n -> !(n in versioned_fixed), versioned_names)
         _forbidden_ver_deps = union(
-            Set{Symbol}(name for (name, info) in oproperties
-                        if Symbol("@cached") in info.macros || Symbol("@mmap") in info.macros),
-            Set{Symbol}([:__cache_path__, :__version_tag__, :__identity_hash__]))
-        # Fixed fields carry `dependson === nothing` (only computed props get a
-        # populated Set above), so skip them — they're leaves in the dep walk and
-        # `get(…, Set())` below already treats a missing key as no-deps.
-        _ver_depmap = Dict{Symbol,Set{Symbol}}(name => info.dependson
-            for (name, info) in properties if info.dependson !== nothing)
+            Set{Symbol}(name for (name, info) in oproperties if _is_disk_cached(info.macros)),
+            (:__cache_path__, :__version_tag__, :__identity_hash__))
         for _vname in versioned_names
             _vname in versioned_fixed && continue
-            _seen = Set{Symbol}()
-            _stack = collect(get(_ver_depmap, _vname, Set{Symbol}()))
-            while !isempty(_stack)
-                _d = pop!(_stack)
-                _d in _seen && continue
-                push!(_seen, _d)
-                _d in _forbidden_ver_deps && error("@versioned computed property `$_vname` (transitively) depends on `$_d`, whose value needs the cache path — computing the version would then need the version itself (a cycle). Derive the version dimension without reading any @cached/@mmap property or cache-path machinery.")
-                append!(_stack, get(_ver_depmap, _d, Set{Symbol}()))
-            end
+            _d = _first_dependency(in(_forbidden_ver_deps), declared_deps, _vname)
+            _d === nothing || error("@versioned computed property `$_vname` (transitively) depends on `$_d`, whose value needs the cache path — computing the version would then need the version itself (a cycle). Derive the version dimension without reading any @cached/@mmap property or cache-path machinery.")
         end
     end
     # ── @versioned + identity override: the version stays out of identity ─────
@@ -885,19 +725,10 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # fixed field's `@versioned` (excluded from identity) contradicts it. Follows
     # the reads the body shows; an undeclared `__hash_fields__` is every fixed field.
     if !isempty(versioned_names) && !isempty(identity_overrides)
-        _id_depmap = Dict{Symbol,Set{Symbol}}(name => info.dependson
-            for (name, info) in properties if info.dependson !== nothing)
-        :__hash_fields__ in prop_names || (_id_depmap[:__hash_fields__] = Set{Symbol}(fixed_names))
+        :__hash_fields__ in prop_names || (declared_deps[:__hash_fields__] = Set{Symbol}(fixed_names))
         for _oname in identity_overrides
-            _seen = Set{Symbol}()
-            _stack = collect(get(_id_depmap, _oname, Set{Symbol}()))
-            while !isempty(_stack)
-                _d = pop!(_stack)
-                _d in _seen && continue
-                push!(_seen, _d)
-                _d in versioned_names && error("`$_oname` (transitively) reads `@versioned` property `$_d`. A `@versioned` property is the cache version: it selects the directory below the identity directory that `$_oname` names, so it cannot be part of identity too — every version would get its own identity directory, and \"hold only the most recent\" could never prune the old ones. Leave `$_d` out of `$_oname`.")
-                append!(_stack, get(_id_depmap, _d, Set{Symbol}()))
-            end
+            _d = _first_dependency(in(versioned_names), declared_deps, _oname)
+            _d === nothing || error("`$_oname` (transitively) reads `@versioned` property `$_d`. A `@versioned` property is the cache version: it selects the directory below the identity directory that `$_oname` names, so it cannot be part of identity too — every version would get its own identity directory, and \"hold only the most recent\" could never prune the old ones. Leave `$_d` out of `$_oname`.")
         end
     end
     # ── @state: per-instance state, never derived ────────────────────────────
@@ -1031,18 +862,12 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         @assert Meta.isexpr(child_result, :escape)
         push!(result.args, child_result.args[1])
     end
-    # Per-name marker dedup: `_never_cache` and `_self_named_index` are keyed
-    # by (type, name) only, but `oproperties` is per-DECLARATION — same-name
-    # declarations (multi-verb routes: `@get x` + `@post x`) would each emit
-    # an identical method, and Julia rejects the duplicate during
-    # precompilation ("Method overwriting is not permitted"). The per-name
-    # emissions below fire only for the first declaration carrying them.
-    # One set per marker, not one shared set: a name may carry `@fresh` on
-    # one declaration and a self-named index on another, and both methods
-    # must still be emitted.
-    _never_cache_emitted = Set{Symbol}()
-    _self_named_emitted = Set{Symbol}()
-    _queued_emitted = Set{Symbol}()
+    # The markers below are methods on (type, name), while `oproperties` holds one entry
+    # per DECLARATION: same-name declarations (multi-verb routes: `@get x` + `@post x`)
+    # would each emit an identical method, and Julia rejects the duplicate during
+    # precompilation ("Method overwriting is not permitted"). The first declaration
+    # that carries a marker emits it.
+    marker_methods = Set{Tuple{Symbol,Symbol}}()
     # Docstring precedence — without emitting two `@doc` calls (which would
     # warn "Replacing docs" on every Revise reload and, worse, cause
     # `Core.@__doc__` to copy the parent's user docstring onto hoisted
@@ -1139,7 +964,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 #       never-cache marker.
                 if Symbol("@fresh") in info.macros
                     info.indexed || error("@fresh on property `$name`: the never-cache marker applies only to call-form / indexed properties (`@fresh $name() = …`). A bare scalar property `$name = …` memoizes via PropertyCache (a different mechanism) — use the call form, or drop @fresh.")
-                    (Symbol("@cached") in info.macros || Symbol("@mmap") in info.macros) && error("@fresh on property `$name`: cannot combine with @cached/@mmap. `@fresh` declares the property never caches; @cached/@mmap declare a disk cache — these are contradictory. Drop one.")
+                    _is_disk_cached(info.macros) && error("@fresh on property `$name`: cannot combine with @cached/@mmap. `@fresh` declares the property never caches; @cached/@mmap declare a disk cache — these are contradictory. Drop one.")
                 end
                 # `@queued` marker validation (macro-time). The marker admits every
                 # computation of the property through the job queue — memoized ones through
@@ -1189,30 +1014,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # the method body — Julia uses the body's first LNN for
                 # Method.file/line, which must point at user code.
                 _lnn = something(info.lnn, LineNumberNode(0, :unknown))
-                # Walk kwarg defaults with kwarg names excluded from locals,
-                # so that `seed=seed` correctly transforms the default `seed`
-                # into `__self__.seed` rather than leaving it as a bare symbol.
-                kwarg_names = Set{Symbol}()
-                for idx in info.indices
-                    Meta.isexpr(idx, :parameters) || continue
-                    for a in idx.args
-                        Meta.isexpr(a, :kw) && push!(kwarg_names, a.args[1] isa Expr ? a.args[1].args[1] : a.args[1])
-                    end
-                end
-                defaults_locals = setdiff(info.locals, kwarg_names)
-                walked_indices = map(info.indices) do idx
-                    if Meta.isexpr(idx, :parameters)
-                        Expr(:parameters, map(idx.args) do a
-                            if Meta.isexpr(a, :kw)
-                                Expr(:kw, a.args[1], walk_rhs(a.args[2]; locals=defaults_locals, properties=walk_props, lnn=info.lnn))
-                            else
-                                a
-                            end
-                        end...)
-                    else
-                        idx
-                    end
-                end
+                walked_indices, walked_rhs = lowered[declaration_index]
                 # `__self__::Foo{Kind} … where {Kind}` rather than `__self__::Foo`
                 # — dispatch-equivalent, but it BINDS the type parameters, so a
                 # property body may read them the way it reads a sibling
@@ -1223,7 +1025,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                     :(__self__::$(_curly(type))), :(::Val{$(Meta.quot(name))}),
                     walked_indices..., Expr(:parameters, extras...),
                 )))
-                iscached_val = Symbol("@cached") in info.macros || Symbol("@mmap") in info.macros
+                iscached_val = _is_disk_cached(info.macros)
                 # Per-signature documentation flag + (when documented) the
                 # doc-derived label override.
                 #
@@ -1264,7 +1066,6 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 else
                     nothing
                 end
-                walked_rhs = lowered_rhs[declaration_index]
                 # `@dynamic_progress`-marked: emit the 2-arg form
                 # `@dynamic_progress __status__ <body>`. The macro (defined
                 # above) handles both the call-site rewrite AND the Tb
@@ -1273,13 +1074,8 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # before — `@memo!` calls inside still expand after, so the
                 # `maybememoize!(maybeprogress!, …)` stacking dispatch arms
                 # pick them up.
-                if Symbol("@dynamic_progress") in info.macros
-                    walked_rhs = Expr(:macrocall,
-                        GlobalRef(@__MODULE__, Symbol("@dynamic_progress")),
-                        something(info.lnn, LineNumberNode(0, :unknown)),
-                        :__status__,
-                        walked_rhs)
-                end
+                Symbol("@dynamic_progress") in info.macros &&
+                    (walked_rhs = _status_macrocall(@__MODULE__, "@dynamic_progress", info.lnn, walked_rhs))
                 # `@fetch!`-marked: emit `@fetch! __status__ <body>`. Sugar for a
                 # thin progress-reporting pass-through property — `@fetch!`
                 # rewrites every call in the body to
@@ -1293,13 +1089,8 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # `@mmap` work. `__status__` defaults to `nothing` (no caller
                 # progress / Tb absent), in which case `@fetch!` degrades to
                 # `memoize!` and Treebars stays a weakdep.
-                if Symbol("@fetch!") in info.macros
-                    walked_rhs = Expr(:macrocall,
-                        GlobalRef(@__MODULE__, Symbol("@fetch!")),
-                        something(info.lnn, LineNumberNode(0, :unknown)),
-                        :__status__,
-                        walked_rhs)
-                end
+                Symbol("@fetch!") in info.macros &&
+                    (walked_rhs = _status_macrocall(@__MODULE__, "@fetch!", info.lnn, walked_rhs))
                 # `@progress`-marked (decision w0rn26 → A): wrap the body in
                 # `Treebars.@progress __status__ begin … end` and rewrite the body's
                 # self-property / self-IP accesses to thread `__progress__` (the var
@@ -1317,22 +1108,10 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # calls (NOT a nested `@fetch! __progress__ …`) avoid the `fecc238`
                 # outside-in dangling-`__progress__` footgun.
                 if Symbol("@progress") in info.macros
-                    # Pass the rewritten body to Treebars.@progress. If it is already a
-                    # block, pass it DIRECTLY — wrapping a block inside another block
-                    # buries inline `@progress "phase"` markers one level deep, and Tb
-                    # requires a phase marker to be a DIRECT statement of the enclosing
-                    # @progress block (else: "phase marker must be a direct statement of
-                    # an enclosing @progress block"). Only a bare-expr body needs a fresh
-                    # block wrapper.
                     # Reads on other objects nest too (decision `0yvb74c`), through the
                     # implied rewrite; `__self__` reads keep the marker's own threading.
-                    _rewritten = _progress_self_rewrite(
-                        _implied_progress_rewrite(:__progress__, walked_rhs, false))
-                    walked_rhs = Expr(:macrocall,
-                        GlobalRef(Treebars, Symbol("@progress")),
-                        something(info.lnn, LineNumberNode(0, :unknown)),
-                        :__status__,
-                        Meta.isexpr(_rewritten, :block) ? _rewritten : Expr(:block, _rewritten))
+                    walked_rhs = _status_macrocall(Treebars, "@progress", info.lnn, _as_block(
+                        _progress_self_rewrite(_implied_progress_rewrite(:__progress__, walked_rhs, false))))
                 end
                 # `@PROGRESS`-marked: the "throw everything at @progress" form. Exactly
                 # like `@progress` above, but rewrites the body with `_fetch_rewrite`
@@ -1344,14 +1123,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                 # calls, so Tb's outside-in walker renames it — the same fecc238-footgun-free
                 # path as `@progress`, and inline `@progress`/`@phases` markers in the body
                 # still work (Tb expands the wrap first).
-                if Symbol("@PROGRESS") in info.macros
-                    _rewritten_all = _fetch_rewrite(:__progress__, walked_rhs)
-                    walked_rhs = Expr(:macrocall,
-                        GlobalRef(Treebars, Symbol("@progress")),
-                        something(info.lnn, LineNumberNode(0, :unknown)),
-                        :__status__,
-                        Meta.isexpr(_rewritten_all, :block) ? _rewritten_all : Expr(:block, _rewritten_all))
-                end
+                Symbol("@PROGRESS") in info.macros &&
+                    (walked_rhs = _status_macrocall(Treebars, "@progress", info.lnn,
+                        _as_block(_fetch_rewrite(:__progress__, walked_rhs))))
                 # UNMARKED — the default, so the shape almost every property takes.
                 # Progress nesting is implied (decision `0yvb74c`): every property read
                 # written in the body passes the body's node along
@@ -1376,45 +1150,21 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
                     cv_expr = (_lnn, Expr(:(=), cv_method, Expr(:block, _lnn, info.cache_version)))
                     push!(block.args, cv_expr...)
                 end
-                # `@fresh`-marked: emit `_never_cache(__self__::T, ::Val{name}) =
-                # true` so the IP call form routes to the uncached `fresh` instead
-                # of `memoize!`. Per-property (keyed by name only, no indices) —
-                # same direct-`Expr` shape as `cache_version`, not `_call`.
-                # First declaration wins: same-name repeats would emit an
-                # identical method (see `_never_cache_emitted` above).
-                if Symbol("@fresh") in info.macros && name ∉ _never_cache_emitted
-                    push!(_never_cache_emitted, name)
-                    nc_method = Expr(:call,
-                        Expr(:., DynamicObjects, QuoteNode(:_never_cache)),
-                        :(__self__::$type), :(::Val{$(Meta.quot(name))}),
-                    )
-                    nc_expr = (_lnn, Expr(:(=), nc_method, Expr(:block, _lnn, true)))
-                    push!(block.args, nc_expr...)
+                marker!(f, body) = if (f, name) ∉ marker_methods
+                    push!(marker_methods, (f, name))
+                    method = Expr(:call, Expr(:., DynamicObjects, QuoteNode(f)),
+                        :(__self__::$type), :(::Val{$(Meta.quot(name))}))
+                    push!(block.args, _lnn, Expr(:(=), method, Expr(:block, _lnn, body)))
                 end
-                # `@queued`-marked: emit `property_executor(__self__::T, ::Val{name})`
-                # returning the job queue's executor, so every computation of the
-                # property — memoized or fresh — waits its turn in `job_queue()`, whoever
-                # calls it. First declaration wins, as with `_never_cache` above.
-                if Symbol("@queued") in info.macros && name ∉ _queued_emitted
-                    push!(_queued_emitted, name)
-                    pe_method = Expr(:call,
-                        Expr(:., DynamicObjects, QuoteNode(:property_executor)),
-                        :(__self__::$type), :(::Val{$(Meta.quot(name))}),
-                    )
-                    pe_body = :($DynamicObjects._queued_executor($(Meta.quot(name))))
-                    push!(block.args, _lnn, Expr(:(=), pe_method, Expr(:block, _lnn, pe_body)))
-                end
-                # See the suppression above: this property has no kwarg named
-                # after itself, so the disk-cache resume value must not be passed.
-                # First declaration wins, as with `_never_cache` above.
-                if self_named_index && name ∉ _self_named_emitted
-                    push!(_self_named_emitted, name)
-                    sni_method = Expr(:call,
-                        Expr(:., DynamicObjects, QuoteNode(:_self_named_index)),
-                        :(__self__::$type), :(::Val{$(Meta.quot(name))}),
-                    )
-                    push!(block.args, _lnn, Expr(:(=), sni_method, Expr(:block, _lnn, true)))
-                end
+                # `@fresh` routes the call form to the uncached `fresh` instead of `memoize!`.
+                Symbol("@fresh") in info.macros && marker!(:_never_cache, true)
+                # `@queued` returns the job queue's executor, so every computation of the
+                # property, memoized or fresh, waits its turn in `job_queue()`.
+                Symbol("@queued") in info.macros && marker!(:property_executor,
+                    :($DynamicObjects._queued_executor($(Meta.quot(name)))))
+                # No keyword is named after this property (see the suppression above), so
+                # the disk-cache resume value must not be passed.
+                self_named_index && marker!(:_self_named_index, true)
                 push!(block.args, isdoc_expr...)
                 !isnothing(desc_expr) && push!(block.args, desc_expr...)
                 block
@@ -1429,47 +1179,23 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # plain methods on `::type` (so standard multiple dispatch on the remaining
     # args works) — no property entry, no compute_property, not reachable via
     # getproperty. Preserve the user's complete signature, changing only a bare
-    # positional `__self__` to `__self__::<type>`. The body is walked with the
-    # `prop_names` set so bare references to registered property names are
-    # rewritten to `__self__.<name>`, matching the property-RHS rewrite.
+    # positional `__self__` to `__self__::<type>`. The body and the defaults are
+    # walked with the `prop_names` set so bare references to registered property
+    # names are rewritten to `__self__.<name>`, matching the property-RHS rewrite.
     for m in inline_methods
         sig = deepcopy(m.signature)
-        call = something(_inline_method_call(sig))
-        sig_args = call.args[2:end]
+        call = something(_method_call(sig))
         # Type the bare `__self__` arg to `__self__::<type>`. If the user
         # already wrote `__self__::T`, leave the user's annotation alone.
-        if sig_args[m.self_idx] === :__self__
-            call.args[m.self_idx + 1] = :(__self__::$type)
-            sig_args = call.args[2:end]
-        end
-        # Locals shielded from bare-name rewriting: `__self__`, every name
-        # introduced by the signature args (incl. typed/destructured/kw),
-        # and all `where`-clause type parameters.
-        method_locals = Set{Symbol}([:__self__])
-        for a in sig_args
-            union!(method_locals, extractnames([a]))
-        end
-        for wp in m.where_params
-            wp isa Symbol && push!(method_locals, wp)
-            Meta.isexpr(wp, :(<:)) && wp.args[1] isa Symbol && push!(method_locals, wp.args[1])
-            Meta.isexpr(wp, :comparison) && wp.args[1] isa Symbol && push!(method_locals, wp.args[1])
-        end
-        walked_body = walk_rhs(m.body; locals=method_locals, properties=walk_props, lnn=m.lnn)
+        call.args[m.self_idx] === :__self__ && (call.args[m.self_idx] = :(__self__::$type))
+        # Every name the signature introduces (typed, destructured, keyword, `where`)
+        # shields the body from bare-name rewriting.
+        sig, method_locals = _walk_signature(sig; locals=(:__self__,), properties=walk_props, m.lnn)
+        walked_body = walk_rhs(m.body; locals=method_locals, properties=walk_props, m.lnn)
         method_lnn = something(m.lnn, LineNumberNode(0, :unknown))
         push!(result.args, Expr(:(=), sig, Expr(:block, method_lnn, walked_body)))
     end
     esc(result)
-end
-
-# Replace only the top-level LineNumberNodes in a block, leaving nested ones intact.
-# This gives Revise the source-location metadata it needs to track method changes,
-# while preserving internal LineNumberNodes for useful stacktraces.
-function setlnn(lnn::Union{LineNumberNode,Nothing})
-    function(expr::Expr)
-        isnothing(lnn) && return expr
-        @assert expr.head == :block
-        Expr(:block, map(x -> _replace_lnn(x, lnn), expr.args)...)
-    end
 end
 
 # The `cache_type` MACRO option (a bare `:parallel`/`:serial`, or `cache_type=…`)

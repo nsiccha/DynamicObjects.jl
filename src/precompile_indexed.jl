@@ -309,9 +309,9 @@ end
 # names, or the property's own wrapper in the keyword every indexed property carries.
 function _default_type(c::_IndexedCall, k::Symbol, inferred)
     isconcretetype(inferred) && return inferred
-    written = unique(Any[p.args[2] for info in metaall(c.owner, c.name)
-        for block in info.indices if Meta.isexpr(block, :parameters)
-        for p in block.args if Meta.isexpr(p, :kw) && k in extractnames(p.args[1])])
+    written = unique(Any[a.default for info in metaall(c.owner, c.name)
+        for a in map(_signature_argument, last(_split_signature(info.indices)))
+        if a.name === k && !a.required && !a.vararg])
     read = isempty(written) && k === c.name ? k : length(written) == 1 ? only(written) : nothing
     read isa Symbol ? _property_type(c.owner, read) : Any
 end

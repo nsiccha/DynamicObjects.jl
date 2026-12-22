@@ -13,25 +13,11 @@ const _PRINT_STRUCT_ROUTE_MACROS = Set([
 # Skip auto-generated and DO-internal property names. Dunder names
 # (`__self__`, `__parent__`, `__status__`, …) are normally hidden, but
 # `prop::T = rhs` registrations on a dunder name (e.g. `__appdata__::AppData`)
-# represent a real user-declared nested DO subtree the user wants to see —
-# the registered `_nested_struct_type` is the signal.
-_print_struct_skip(::Type{T}, name::Symbol) where {T} = begin
-    s = String(name)
-    is_dunder = startswith(s, "__") && endswith(s, "__")
-    is_dunder && _walk_nested_type(T, name) !== nothing && return false
-    is_dunder ||
-        startswith(s, "_tuple_") ||
-        name === :__hash_fields__ ||
-        name === :__cache_path__ ||
-        name === :__hash__ ||
-        name === :cache
-end
-
-# A property whose RHS is just `__parent__.something` — auto-forwarded into an
-# inline child by the macro. Not a user-authored property of the child.
-_print_struct_is_forwarded(rhs) =
-    Meta.isexpr(rhs, :.) && length(rhs.args) == 2 &&
-    rhs.args[1] === :__parent__ && rhs.args[2] isa QuoteNode
+# represent a real user-declared nested DO subtree the user wants to see:
+# the registered nested type is the signal.
+_print_struct_skip(T::Type, name::Symbol) =
+    _is_dunder(name) ? _walk_nested_type(T, name) === nothing :
+    name === :cache || _is_destructure_group(name)
 
 # Compact one-line render of a default expression — chops noisy whitespace.
 _print_struct_short(x) = replace(string(x), r"\s+" => " ")
@@ -44,9 +30,18 @@ function _print_struct_param_names(T::Type)
                    "HTMXObjects"),
         nothing)
     htmxo === nothing && return ()
-    isdefined(htmxo, :_param_names) || return ()
-    try htmxo._param_names(T) catch; () end
+    isdefined(htmxo, :_param_names) ? htmxo._param_names(T) : ()
 end
+
+# A type's bare name; a Union has none and shows its members.
+_type_label(T) = T isa Union ? string(T) : string(nameof(T))
+
+# The fields of `T`; none for a type without definite names: a Union, an abstract
+# type, a tuple. A typed property (`pair::Tuple{Int,Int} = …`) can name any of them.
+_field_names(T) = Base.isstructtype(T) && !(T <: Tuple) && (!(T <: NamedTuple) || isconcretetype(T)) ?
+    fieldnames(T) : ()
+# Those a caller passes to its constructor.
+_constructor_fields(T) = Symbol[f for f in _field_names(T) if f !== :cache && !_is_dunder(f)]
 
 # --- IP arg worst-case dependency bound ---------------------------------------
 # For each IP, find its call sites in the DO tree. Each caller is some property
@@ -60,252 +55,100 @@ end
 # substitution. The annotation reads "at most depends on {names}", which is
 # what `print_structure` advertises.
 
-# Extract bare positional arg names from an `info.indices` tuple. Drops kwargs
-# (the `:parameters` slot) and unwraps `name::T` annotations.
-function _ip_positional_args(indices)
-    names = Symbol[]
-    for idx in indices
-        Meta.isexpr(idx, :parameters) && continue
-        n = Meta.isexpr(idx, :(::)) ? idx.args[1] : idx
-        n isa Symbol && push!(names, n)
+# What the checks and the renderer ask of the declarations below one root: its types in
+# breadth-first declaration order, how each is reached, every call of a property by the
+# name it calls, and the bounds worked out so far. Built per query and passed along, so
+# there is no global state for concurrent requests to share.
+const _CallSite = Tuple{Type,Symbol,Vector{Any}}   # caller type, its property, positional arguments
+struct _TypeTree
+    types::Vector{Type}
+    parents::Dict{Tuple{Type},Tuple{Type,Symbol}}
+    calls::Dict{Symbol,Vector{_CallSite}}
+    bounds::Dict{Tuple{Type,Symbol},Any}
+end
+function _TypeTree(root::Type)
+    types, parents = _reachable_types(root)
+    calls = Dict{Symbol,Vector{_CallSite}}()
+    for T in types
+        declarations = _declaration_properties(T)
+        declared = Set{Symbol}(name for (name, _) in declarations)
+        for (name, info) in declarations
+            _collect_calls!(calls, _declared_code(info), declared, T, name)
+        end
     end
-    names
+    _TypeTree(types, parents, calls, Dict{Tuple{Type,Symbol},Any}())
 end
 
-# Reachable types from a root via _nested_struct_type. Used to bound the
-# call-site search so we don't chase outside the DO tree print_structure
-# is rendering.
-function _all_types_in_tree(root::Type)
-    seen = Set{Type}([root])
-    queue = Type[root]
-    while !isempty(queue)
-        T = popfirst!(queue)
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        seen_names = Set{Symbol}()
-        for (name, _) in props
-            name in seen_names && continue
-            push!(seen_names, name)
-            nested = _walk_nested_type(T, name)
-            nested === nothing && continue
-            nested in seen && continue
-            push!(seen, nested)
-            push!(queue, nested)
-        end
+_collect_calls!(calls, _, declared, T::Type, caller::Symbol) = nothing
+function _collect_calls!(calls, code::Expr, declared, T::Type, caller::Symbol)
+    if Meta.isexpr(code, :call)
+        name = _called_property(code.args[1], declared)
+        name === nothing || push!(get!(() -> _CallSite[], calls, name),
+            (T, caller, first(_split_signature(code.args[2:end]))))
     end
-    seen
+    foreach(a -> _collect_calls!(calls, a, declared, T, caller), _evaluated_args(code))
 end
 
-# Map child_type → (parent_type, prop_name_in_parent) — built by walking the
-# tree from the root via `_nested_struct_type`. Lets us climb the type chain
-# for static-scope lookup. The root has no entry in this map.
-function _build_parent_map(root::Type)
-    parents = Dict{Type, Tuple{Type, Symbol}}()
-    seen = Set{Type}([root])
-    queue = Type[root]
-    while !isempty(queue)
-        T = popfirst!(queue)
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        seen_names = Set{Symbol}()
-        for (name, _) in props
-            name in seen_names && continue
-            push!(seen_names, name)
-            nested = _walk_nested_type(T, name)
-            nested === nothing && continue
-            nested in seen && continue
-            push!(seen, nested)
-            push!(queue, nested)
-            parents[nested] = (T, name)
-        end
-    end
-    parents
+# The property a callee names: a sibling by its bare name, or a member reached from a
+# sibling or one of DO's own names. Another namespace (`h.code`, `Base.length`, …) that
+# shares a property's name does not count.
+function _called_property(callee, declared)
+    root, names = _dot_chain(callee)
+    root in declared && return isempty(names) ? root : last(names)
+    root in (:__self__, :__parent__, :__appdata__) && !isempty(names) ? last(names) : nothing
 end
 
-# Names visible as "root identity" at a property body inside type T:
-# constructor fields and `@param` names, walking parent_map up to root. If
-# `T` is reached via an IP property of its parent, that IP's positional arg
-# names are also in scope.
-function _enclosing_scope(T::Type, parents)
-    names = Set{Symbol}()
-    cur = T
-    while true
-        for f in fieldnames(cur)
-            f === :cache && continue
-            s = String(f)
-            (startswith(s, "__") && endswith(s, "__")) && continue
-            push!(names, f)
-        end
-        for p in _print_struct_param_names(cur)
-            push!(names, p)
-        end
-        haskey(parents, cur) || break
-        parent_T, parent_prop = parents[cur]
-        try
-            # `metafirst` is fine: scope walk only needs one parent IP's positional
-            # args; if duplicate declarations ever exist they share the IP signature.
-            info = metafirst(parent_T, parent_prop)
-            if info !== nothing
-                for a in _ip_positional_args(info.indices)
-                    push!(names, a)
-                end
-            end
-        catch
-        end
-        cur = parent_T
-    end
-    names
-end
-
-# Dot-chain leftmost Symbol — `render.stan.code` → `:render`; bare `code` →
-# `:code`. `nothing` for non-symbol roots.
-function _dot_chain_root(expr)
-    expr isa Symbol && return expr
-    Meta.isexpr(expr, :., 2) && return _dot_chain_root(expr.args[1])
-    nothing
-end
-
-# Conservative call-site detector: matches `target(…)` and `parent.target(…)`
-# only when the leftmost symbol resolves to a property of the caller's type
-# or one of the macro-injected names. Excludes unrelated namespaces (`h.code`,
-# `Base.length`, …) that happen to share a property name.
-function _has_call_to(expr, target::Symbol, cprops)
-    expr isa Expr || return false
-    if Meta.isexpr(expr, :call) && length(expr.args) >= 1
-        callee = expr.args[1]
-        if callee === target
-            cprops !== nothing && _cprops_has(cprops, target) && return true
-        elseif Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode &&
-               callee.args[2].value === target
-            root = _dot_chain_root(callee.args[1])
-            if root !== nothing &&
-               (root === :__self__ || root === :__parent__ || root === :__appdata__ ||
-                (cprops !== nothing && _cprops_has(cprops, root)))
-                return true
-            end
-        end
-    end
-    for a in expr.args
-        _has_call_to(a, target, cprops) && return true
-    end
-    false
-end
+# Names visible as "root identity" at a property body inside type T: constructor fields
+# and `@param` names, and what is in scope of the declaration that reaches `T`.
+_enclosing_scope(tree, T::Type) = union!(Set{Symbol}(_constructor_fields(T)), _print_struct_param_names(T),
+    haskey(tree.parents, (T,)) ? _caller_scope(tree, tree.parents[(T,)]...) : ())
 
 # Scope of a caller property: enclosing static scope of its type, plus its own
 # IP positional args (so `name` from `@get stage(name)` flows through into the
 # bound for any IP called from inside `stage`'s body).
-function _caller_scope(caller_T::Type, caller_prop::Symbol, parents)
-    names = _enclosing_scope(caller_T, parents)
-    info = try metafirst(caller_T, caller_prop) catch; nothing end
-    if info !== nothing
-        for a in _ip_positional_args(info.indices)
-            push!(names, a)
-        end
-    end
-    names
-end
+_caller_scope(tree, T::Type, property::Symbol) =
+    union!(_enclosing_scope(tree, T), _positional_names(metafirst(T, property).indices))
 
-# Raw worst-case bound — the union of callers' static identity scopes,
-# possibly containing intermediate IP-arg names (like `bundle` from an
-# enclosing IP). `_print_struct_worst_case` expands these to root identities.
-function _raw_worst_case(types_in_tree, parents, T::Type, prop_name::Symbol, info)
-    isempty(_ip_positional_args(info.indices)) && return nothing
-    callers = Set{Tuple{Type,Symbol}}()
-    for U in types_in_tree
-        uprops = try meta(U) catch; nothing end
-        uprops === nothing && continue
-        for (uname, uinfo) in uprops
-            uinfo.rhs === nothing && continue
-            (U === T && uname === prop_name) && continue
-            _has_call_to(uinfo.rhs, prop_name, uprops) || continue
-            push!(callers, (U, uname))
-        end
-    end
-    isempty(callers) && return (:none,)
-    bound = Set{Symbol}()
-    for (cT, cp) in callers
-        union!(bound, _caller_scope(cT, cp, parents))
-    end
-    (:bound, sort!(collect(bound)))
+# The union of the scopes `T.property` is called from, which may contain names of
+# enclosing IP arguments (like `bundle`); `nothing` without a caller in the tree.
+function _raw_worst_case(tree, T::Type, property::Symbol)
+    callers = Set{Tuple{Type,Symbol}}((caller, name) for (caller, name, _) in get(tree.calls, property, ())
+                                      if !(caller === T && name === property))
+    isempty(callers) ? nothing :
+        mapreduce(caller -> _caller_scope(tree, caller...), union!, callers; init=Set{Symbol}())
 end
 
 # Expand a single name to its root identities (@param / field / unbounded
 # IP arg). If the name is itself an IP arg with an in-tree caller bound,
 # recurse into that bound. Cycle protection via `visited`.
-function _expand_name!(out::Set{Symbol}, name::Symbol,
-                      types_in_tree, parents, visited::Set{Symbol})
+function _expand_name!(out::Set{Symbol}, name::Symbol, tree, visited::Set{Symbol})
     name in visited && return
     push!(visited, name)
-    # Root identity: @param or constructor field anywhere in the tree.
-    for T in types_in_tree
-        for f in fieldnames(T)
-            f === name && (push!(out, name); return)
-        end
-        for p in _print_struct_param_names(T)
-            p === name && (push!(out, name); return)
-        end
+    any(T -> name in _field_names(T) || name in _print_struct_param_names(T), tree.types) &&
+        (push!(out, name); return)
+    for T in tree.types, (property, info) in _declaration_properties(T)
+        name in _positional_names(info.indices) || continue
+        raw = _raw_worst_case(tree, T, property)
+        raw === nothing ? push!(out, name) : foreach(n -> _expand_name!(out, n, tree, visited), raw)
+        return
     end
-    # IP arg: replace with its IP's bound (recursively).
-    for T in types_in_tree
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        for (pn, pinfo) in props
-            for a in _ip_positional_args(pinfo.indices)
-                a === name || continue
-                raw = _raw_worst_case(types_in_tree, parents, T, pn, pinfo)
-                if raw !== nothing && raw[1] === :bound
-                    for n in raw[2]
-                        _expand_name!(out, n, types_in_tree, parents, visited)
-                    end
-                else
-                    # IP has no in-tree callers — treat as root.
-                    push!(out, name)
-                end
-                return
-            end
-        end
-    end
-    # Unrecognized — keep as-is.
     push!(out, name)
+    nothing
 end
 
-# Public worst-case bound: returns the EXPANDED form. Every name in the
-# result is a root identity (@param, field, or IP arg of an unbounded IP);
-# intermediate IP-arg names are unfolded to their own bounds.
-# Memoized expanded worst-case bound. `analyze_structure` / `structure(T)`
-# invoke this from multiple call sites for the same (T, prop) — bound-group
-# precompute, hierarchical-placement check, and render annotations. Without
-# caching we re-walk the whole `types_in_tree × props_per_type` cross product
-# several times.
-#
-# Cache is **per-call**, passed explicitly. No global state — concurrent
-# requests get their own cache so there are no races on `setindex!` / shared
-# entries. The default-arg form creates a fresh dict for callers that don't
-# care about cross-call reuse; hot callers inside `analyze_structure` /
-# `_build_structure` thread a single dict through to amortize the work.
-const _WCCache = IdDict{Tuple{Type,Symbol}, Any}
-
-_print_struct_worst_case(types_in_tree, parents, T::Type, prop_name::Symbol, info) =
-    _print_struct_worst_case(types_in_tree, parents, T, prop_name, info, _WCCache())
-
-function _print_struct_worst_case(types_in_tree, parents, T::Type,
-                                  prop_name::Symbol, info, cache::_WCCache)
-    key = (T, prop_name)
-    haskey(cache, key) && return cache[key]
-    raw = _raw_worst_case(types_in_tree, parents, T, prop_name, info)
-    result = if raw === nothing
-        nothing
-    elseif raw[1] === :none
-        raw
-    else
+# The worst-case bound of an IP: `nothing` without positional arguments, `(:none,)`
+# without a caller in the tree, else `(:bound, names)`. Every name is a root identity
+# (@param, field, or IP arg of an unbounded IP); intermediate IP-arg names are unfolded
+# to their own bounds.
+function _worst_case(tree, T::Type, property::Symbol, info)
+    isempty(_positional_names(info.indices)) && return nothing
+    get!(tree.bounds, (T, property)) do
+        raw = _raw_worst_case(tree, T, property)
+        raw === nothing && return (:none,)
         expanded = Set{Symbol}()
-        for n in raw[2]
-            _expand_name!(expanded, n, types_in_tree, parents, Set{Symbol}())
-        end
+        foreach(name -> _expand_name!(expanded, name, tree, Set{Symbol}()), raw)
         (:bound, sort!(collect(expanded)))
     end
-    cache[key] = result
-    result
 end
 
 # --- Identity coloring --------------------------------------------------------
@@ -343,9 +186,7 @@ const _IDENT_PALETTE = (
 # that happen to share the same upstream scope collide), but matches the
 # "same identity = same color" intent the static analyzer can actually
 # justify, with no dataflow cost.
-function _build_color_map(root::Type)
-    types_in_tree = _all_types_in_tree(root)
-    parent_map = _build_parent_map(root)
+function _build_color_map(tree)
     # Pass 1 — collect all names that exist in the tree and assign each its
     # fingerprint. Root identities (@params, fixed fields) fingerprint as
     # singletons; IP args with a tightenable bound fingerprint as the bound.
@@ -359,29 +200,16 @@ function _build_color_map(root::Type)
     function visit_type(T)
         T in visited && return
         push!(visited, T)
-        for f in fieldnames(T)
-            f === :cache && continue
-            s = String(f); (startswith(s, "__") && endswith(s, "__")) && continue
-            set_root!(f)
-        end
-        for p in _print_struct_param_names(T); set_root!(p); end
-        props = try meta(T) catch; nothing end
-        props === nothing && return
-        # Color fingerprint cares about per-name identity; iterate the unique
-        # names in the order `meta(T)` declared them (sorted for stable color
-        # assignment), then look up the first matching info.
-        seen_names = Set{Symbol}()
-        unique_names = Symbol[]
-        for (n, _) in props
-            n in seen_names && continue
-            push!(seen_names, n); push!(unique_names, n)
-        end
-        for name in sort!(unique_names)
+        foreach(set_root!, _constructor_fields(T))
+        foreach(set_root!, _print_struct_param_names(T))
+        # Color fingerprint cares about per-name identity: the first declaration
+        # of each name, sorted for stable color assignment.
+        for name in sort!(unique!(Symbol[first(p) for p in _declaration_properties(T)]))
             _print_struct_skip(T, name) && continue
             info = metafirst(T, name)
-            args = _ip_positional_args(info.indices)
+            args = _positional_names(info.indices)
             if !isempty(args)
-                wc = _print_struct_worst_case(types_in_tree, parent_map, T, name, info)
+                wc = _worst_case(tree, T, name, info)
                 fp = (wc !== nothing && wc[1] === :bound) ?
                      (:bound, Tuple(wc[2])) : nothing
                 for a in args
@@ -393,7 +221,7 @@ function _build_color_map(root::Type)
             nested === nothing || visit_type(nested)
         end
     end
-    visit_type(root)
+    visit_type(first(tree.types))
     # Pass 2 — assign each unique fingerprint a hex color in stable order
     # (sorted by name of the first member to encounter it).
     fp_to_idx = Dict{Any, Int}()
@@ -498,10 +326,7 @@ end
 function _signature_nodes(indices, color_map)
     isempty(indices) && return Any[]
     out = Any[_tok("(")]
-    pos = []; kw = []
-    for idx in indices
-        Meta.isexpr(idx, :parameters) ? append!(kw, idx.args) : push!(pos, idx)
-    end
+    pos, kw = _split_signature(indices)
     for (i, a) in enumerate(pos)
         i == 1 || push!(out, _tok(", "))
         append!(out, _build_sig_arg(a, color_map))
@@ -562,8 +387,8 @@ _lint_node(msg::LintMessage) =
     sem.lint(msg.short; severity=msg.severity)
 
 function _build_section(T::Type, header;
-                        max_depth, types_in_tree, parent_map, color_map, lint_index, visited)
-    header === nothing && (header = sem.line(_tok(string(nameof(T)); bold=true)))
+                        max_depth, tree, color_map, lint_index, visited)
+    header === nothing && (header = sem.line(_tok(_type_label(T); bold=true)))
     body = Any[]
     if T in visited
         push!(body, sem.line(_tok("(cycle)"; italic=true)))
@@ -576,7 +401,7 @@ function _build_section(T::Type, header;
         push!(body, sem.line(_lint_node(msg)))
     end
 
-    fixed = filter(n -> n !== :cache, collect(fieldnames(T)))
+    fixed = Symbol[f for f in _field_names(T) if f !== :cache]
     if !isempty(fixed)
         toks = Any[_tok("fields: "; italic=true)]
         for (i, f) in enumerate(fixed)
@@ -596,61 +421,40 @@ function _build_section(T::Type, header;
         push!(body, sem.line(toks...))
     end
 
-    props = try meta(T) catch; nothing end
-    if props !== nothing
-        # Render every declaration in declaration order — duplicates are kept,
-        # since each yields its own `compute_property` method and deserves its
-        # own line. Sorting by name groups duplicates together; secondary key
-        # is the original index for a stable order within a group.
-        pairs_with_idx = [(i, name, info) for (i, (name, info)) in enumerate(props)]
-        sort!(pairs_with_idx; by=t -> (t[2], t[1]))
-        for (_, name, info) in pairs_with_idx
-            _print_struct_skip(T, name) && continue
-            info.rhs === nothing && continue
-            _print_struct_is_forwarded(info.rhs) && continue
+    # Render every declaration in declaration order — duplicates are kept,
+    # since each yields its own `compute_property` method and deserves its
+    # own line. The stable sort by name groups duplicates together.
+    for (name, info) in sort!(collect(_declaration_properties(T)); by=first)
+        _print_struct_skip(T, name) && continue
+        info.rhs === nothing && continue
+        _is_forwarded(info.rhs) && continue
 
-            nested = _walk_nested_type(T, name)
-            route_tag = ""
-            for m in info.macros
-                if m in _PRINT_STRUCT_ROUTE_MACROS
-                    route_tag = String(m) * " "
-                    break
-                end
-            end
-            cached = Symbol("@cached") in info.macros
-            dep = info.indexed ?
-                _print_struct_worst_case(types_in_tree, parent_map, T, name, info) :
-                nothing
-            nodes = _prop_nodes(route_tag, cached, name, info.indices, dep, color_map)
-            prop_lints = get(lint_index, (T, name), LintMessage[])
+        nested = _walk_nested_type(T, name)
+        route = findfirst(in(_PRINT_STRUCT_ROUTE_MACROS), collect(info.macros))
+        route_tag = route === nothing ? "" : string(collect(info.macros)[route], " ")
+        cached = Symbol("@cached") in info.macros
+        nodes = _prop_nodes(route_tag, cached, name, info.indices, _worst_case(tree, T, name, info), color_map)
 
-            if nested !== nothing && max_depth > 0
-                push!(nodes, _tok(" = "))
-                push!(nodes, _tok(string(nameof(nested)); bold=true))
-                nested_sec = _build_section(nested, sem.line(nodes...);
-                    max_depth=max_depth-1, types_in_tree, parent_map, color_map,
-                    lint_index, visited=copy(visited))
-                push!(body, nested_sec)
-            else
-                push!(body, sem.line(nodes...))
-            end
-            # One line per lint message, after the IP's line/section.
-            for msg in prop_lints
-                push!(body, sem.line(_lint_node(msg)))
-            end
+        if nested !== nothing && max_depth > 0
+            push!(nodes, _tok(" = "))
+            push!(nodes, _tok(_type_label(nested); bold=true))
+            push!(body, _build_section(nested, sem.line(nodes...);
+                max_depth=max_depth-1, tree, color_map, lint_index, visited=copy(visited)))
+        else
+            push!(body, sem.line(nodes...))
+        end
+        # One line per lint message, after the IP's line/section.
+        for msg in get(lint_index, (T, name), LintMessage[])
+            push!(body, sem.line(_lint_node(msg)))
         end
     end
     sem.section(body...; header)
 end
 
-function _build_structure(T::Type;
-                          max_depth=typemax(Int),
-                          types_in_tree=_all_types_in_tree(T),
-                          parent_map=_build_parent_map(T),
-                          color_map=_build_color_map(T),
-                          lint_index=_build_lint_index(analyze_structure(T)))
-    sec = _build_section(T, nothing; max_depth, types_in_tree, parent_map, color_map,
-                         lint_index, visited=Set{Type}())
+function _build_structure(T::Type; max_depth=typemax(Int))
+    tree = _TypeTree(T)
+    sec = _build_section(T, nothing; max_depth, tree, color_map=_build_color_map(tree),
+                         lint_index=_build_lint_index(_analyze_structure(tree)), visited=Set{Type}())
     h.pre(sec; class="do-structure")
 end
 
@@ -822,12 +626,11 @@ print_structure(io::IO, T::Type; max_depth::Int=typemax(Int)) =
 
 Build a `parent → [(prop_name, child_type), …]` map for every DO/HTMXO
 type reachable from `root`. Children are sorted alphabetically by `prop_name`.
-The inverse of `_build_parent_map`. Pure data — no rendering.
+Pure data — no rendering.
 """
 function tree_children_map(root::Type)
-    parent_map = _build_parent_map(root)
     children = Dict{Type, Vector{Tuple{Symbol, Type}}}()
-    for (child, (parent, prop)) in parent_map
+    for ((child,), (parent, prop)) in last(_reachable_types(root))
         push!(get!(children, parent, Tuple{Symbol, Type}[]), (prop, child))
     end
     for v in values(children)
@@ -840,10 +643,16 @@ end
 
 Group `analyze_structure(root)` output by `LintMessage.type`. Each entry
 carries warn/error counts and the underlying messages. Returns an empty
-Dict if `analyze_structure` throws (e.g. partially-defined tree).
+Dict if `analyze_structure` throws (e.g. partially-defined tree), and logs
+the failure as a warning.
 """
 function lint_index(root::Type)
-    msgs = try analyze_structure(root) catch; LintMessage[] end
+    msgs = try
+        analyze_structure(root)
+    catch e
+        @warn "lint_index: the declarations of $root could not be analyzed" exception=(e, catch_backtrace())
+        LintMessage[]
+    end
     out = Dict{Type, NamedTuple{(:warns, :errors, :msgs), Tuple{Int, Int, Vector{LintMessage}}}}()
     for m in msgs
         e = get!(() -> (warns=0, errors=0, msgs=LintMessage[]), out, m.type)
@@ -863,8 +672,8 @@ Find a DO/HTMXO type in the tree rooted at `root` by its bare `nameof`
 string. Returns `nothing` if no match.
 """
 function lookup_type(root::Type, name::AbstractString)
-    for T in _all_types_in_tree(root)
-        string(nameof(T)) == name && return T
+    for T in first(_reachable_types(root))
+        _type_label(T) == name && return T
     end
     nothing
 end
@@ -874,11 +683,7 @@ end
 Return every site (caller_type, caller_prop, arg_exprs) that calls a
 property *named* `prop` anywhere in the tree rooted at `root`. Matches by
 callee NAME, not by resolved owner type, so cross-type name collisions
-appear together. Backed by `_build_call_index`.
+appear together.
 """
-function callers_by_name(prop::Symbol, root::Type)
-    types_in_tree = _all_types_in_tree(root)
-    call_index = _build_call_index(types_in_tree)
-    get(call_index, prop, Vector{Tuple{Type,Symbol,Vector{Any}}}())
-end
+callers_by_name(prop::Symbol, root::Type) = get(_TypeTree(root).calls, prop, _CallSite[])
 

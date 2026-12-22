@@ -1050,12 +1050,8 @@ end
 # attach work to it. PropertyCache caches only the one-shot per-name
 # IP-wrapper / first-compute result (no kwargs in the cache key);
 # kwargs-keyed caching is the IP wrapper's job (`memoize!`).
-# `getorcomputeproperty` routes around this layer when indices/kwargs are
-# present (see ~L1109), so this overload only needs to handle the
-# bare-name case.
 Base.get!(f::Function, c::PropertyCache, key; substatus=nothing, link=nothing, kwargs...) =
     get!(f, c.cache, key; substatus, link)
-Base.get!(f::Function, ::PropertyCache, key, indices...; kwargs...) = f(nothing)
 Base.setindex!(c::PropertyCache, args...) = setindex!(c.cache, args...)
 Base.show(io::IO, pc::PropertyCache) =
     print(io, "PropertyCache(", length(pc.cache), " properties)")
@@ -1644,15 +1640,8 @@ _indexed_substatus_f(o, ::Val{name}, key::_MemoKey) where {name} =
     end
 _indexed_compute(o, ::Val{name}, key::_MemoKey) where {name} =
     _Settling(o, name, key.args, key.kwargs) do s
-        # Call `_computeproperty` directly, NOT `getorcomputeproperty`:
-        # the latter, when `indices` and `kwargs` are both empty AND
-        # `is_indexed_property(o, name)` (we're already inside the IP wrapper,
-        # so this is always true), short-circuits to return the IP wrapper
-        # itself (see `getorcomputeproperty`'s IP-wrapper branch ~L1156).
-        # That would cache the IP wrapper at `((), (;))` instead of running
-        # the body — `@memo! o.foo()` on a 0-arg IP would never actually
-        # compute anything. `_computeproperty` skips the wrapper short-circuit
-        # and goes straight to the body.
+        # `_computeproperty` runs the body. `getorcomputeproperty` would return
+        # the property's IP wrapper.
         v = _computeproperty(o, name, key.args...; __status__=s, key.kwargs...)
         _adopt_source_child(o, name, key, v)
     end
@@ -1949,11 +1938,13 @@ Run a deferred compute on the calling task, publishing its value (or recording i
 exactly as an undeferred compute would. Returns `false` without running if `d` was already
 run or abandoned. Failures are recorded for waiters/pollers, not rethrown.
 """
-function run!(d::DeferredCompute)
+run!(d::DeferredCompute) = _run_claimed!(d, d.f)
+function _run_claimed!(d::DeferredCompute, @nospecialize(f))
     _claim!(d) || return false
+    work = Ref{Any}(f)   # untyped, so one closure is compiled for every computation
     try
         _as_requested(d.requester) do
-            _run_cache_compute!(d.cache, d.key, d.latch, d.f, d.status)
+            _run_cache_compute!(d.cache, d.key, d.latch, work[], d.status)
         end
     catch
         # recorded in `d.cache.errors` and the substatus by `_run_cache_compute!`
@@ -2405,6 +2396,15 @@ _backoff_ns(c::BackgroundCache, n::Int) = begin
     isfinite(delay) ? round(UInt64, delay * 1e9) : typemax(UInt64)
 end
 
+# End `key`'s refresh as failed and back off before the next. Returns the number of
+# failures in a row. The caller holds `c.lock`.
+function _note_swr_failure!(c::BackgroundCache, key)
+    delete!(c.refreshing, key)
+    n = c.failures[key] = get(c.failures, key, 0) + 1
+    c.not_before[key] = time_ns() + _backoff_ns(c, n)
+    n
+end
+
 # Drop every settled/gate record for `key`. The in-flight marker is owned by the
 # refresh task and is never cleared here. Call under `c.lock`.
 function _drop_swr_key!(c::BackgroundCache, key)
@@ -2477,13 +2477,7 @@ function _run_swr_refresh!(c::BackgroundCache{K,V}, key::K) where {K,V}
     try
         _settle_swr_key!(c, key, c.build(key)::V)
     catch e
-        n = lock(c.lock) do
-            delete!(c.refreshing, key)
-            n = get(c.failures, key, 0) + 1
-            c.failures[key] = n
-            c.not_before[key] = time_ns() + _backoff_ns(c, n)
-            n
-        end
+        n = lock(() -> _note_swr_failure!(c, key), c.lock)
         @error "BackgroundCache refresh failed; keeping the previous value" key = key attempt = n exception = (e, catch_backtrace())
     end
     nothing
@@ -2557,17 +2551,7 @@ function _run_swr_batch!(c::BackgroundCache{K,V}, batch_keys::Vector{K}) where {
         results = c.build(copy(batch_keys))::AbstractDict
     catch e
         bt = catch_backtrace()
-        attempts = lock(c.lock) do
-            ns = Dict{K,Int}()
-            for k in batch_keys
-                delete!(c.refreshing, k)
-                n = get(c.failures, k, 0) + 1
-                c.failures[k] = n
-                c.not_before[k] = time_ns() + _backoff_ns(c, n)
-                ns[k] = n
-            end
-            ns
-        end
+        attempts = lock(() -> Dict{K,Int}(k => _note_swr_failure!(c, k) for k in batch_keys), c.lock)
         # One record for the whole batch: a thrown call is a single failure
         # event, so every key shares one exception/backtrace. (Per-key records
         # stay for keys missing from, or mistyped in, a successful result.)
@@ -2579,13 +2563,7 @@ function _run_swr_batch!(c::BackgroundCache{K,V}, batch_keys::Vector{K}) where {
             _settle_swr_key!(c, k, results[k]::V)
         catch e
             bt = catch_backtrace()
-            n = lock(c.lock) do
-                delete!(c.refreshing, k)
-                nn = get(c.failures, k, 0) + 1
-                c.failures[k] = nn
-                c.not_before[k] = time_ns() + _backoff_ns(c, nn)
-                nn
-            end
+            n = lock(() -> _note_swr_failure!(c, k), c.lock)
             @error "BackgroundCache batch refresh failed; keeping the previous value" key = k attempt = n exception = (e, bt)
         end
     end
@@ -2692,7 +2670,7 @@ property; `@fetch!` and `@progress` thread their reads through both.
 fetchindex!(::Nothing, ip, indices...; fetch=Base.fetch, kwargs...) = memoize!(ip, indices...; fetch, kwargs...)
 
 """
-    fetchproperty(fetch, o, name::Symbol)
+    fetchproperty(fetch, o, name::Symbol; retry_failed=false)
 
 Like [`fetchindex`](@ref) but for bare (non-indexed) properties. Triggers
 computation via the `PropertyCache` and calls `fetch(rv, status)` where `rv`
@@ -2700,10 +2678,14 @@ is a [`Pending`](@ref) handle (the compute is still in flight — `fetch` it to
 block for the value) or the already-computed result, and `status` is the
 substatus object or `nothing`.
 
+As with `fetchindex`, a failure recorded by an earlier computation is thrown
+again, so repeated polls do not restart failing work; `retry_failed=true`
+computes it afresh, as an ordinary read `o.name` does.
+
 Fixed fields, indexed property wrappers and objects without an
 `AbstractThreadsafeDict` cache pass the value directly to `fetch` with no status.
 """
-fetchproperty(fetch, o, name::Symbol) = begin
+fetchproperty(fetch, o, name::Symbol; retry_failed=false) = begin
     if !(hasfield(typeof(o), :cache) && getfield(o, :cache) isa PropertyCache)
         return fetch(getproperty(o, name), nothing)
     end
@@ -2716,10 +2698,10 @@ fetchproperty(fetch, o, name::Symbol) = begin
         return fetch(getproperty(o, name), nothing)
     end
     if c isa MountedThreadsafeDict && (c.probe !== nothing || name in c.opaque)
-        return _mounted_fetchproperty(fetch, c, o, name)
+        return _mounted_fetchproperty(fetch, c, o, name; retry_failed)
     end
     substatus_f = _bare_substatus_f(o, name)
-    rv = get!(_bare_compute(o, name), c, name; substatus=substatus_f, fetch=identity)
+    rv = get!(_bare_compute(o, name), c, name; substatus=substatus_f, fetch=identity, retry_failed)
     s = lock(c.lock) do; get(c.status, name, nothing); end
     fetch(rv, s)
 end
@@ -2811,12 +2793,9 @@ maybepop!(c::AbstractThreadsafeDict, key) = begin
 end
 
 # Subcache factory for indexed-property dicts — the cache is always a
-# `ThreadsafeDict`. The owner-aware form lets a mounted wrapper rebuild nested
-# child views with the CURRENT parent while ordinary caches retain the historic
-# `(ParentType, Val{name})` override seam.
-subcache(pc::PropertyCache, owner, v::Val) = subcache(pc, typeof(owner), v)
-subcache(pc::PropertyCache, ::Type, ::Val) = subcache(pc)
-subcache(::PropertyCache{<:AbstractThreadsafeDict}) = ThreadsafeDict()
+# `ThreadsafeDict`. The owner lets a mounted wrapper rebuild nested child views
+# with the CURRENT parent.
+subcache(::PropertyCache{<:AbstractThreadsafeDict}, owner, ::Val) = ThreadsafeDict()
 function subcache(pc::PropertyCache{<:MountedThreadsafeDict}, owner, ::Val{name}) where {name}
     mounted = pc.cache
     source_ip = getproperty(mounted.source, name)
@@ -3125,7 +3104,7 @@ struct NoKeyTracker <: KeyTracker end
 # module global (not a struct field — `SharedFileTracker`'s shape can't change
 # under Revise on 1.10) keyed by path: same file serializes, distinct files
 # don't contend beyond the brief registry lookup.
-_key_tracker_locks = DiskCacheLocks()
+const _key_tracker_locks = DiskCacheLocks()
 function _record_key_to_path(path, key)
     mkpath(dirname(path))
     lock(get_path_lock!(_key_tracker_locks, path)) do
@@ -3187,14 +3166,6 @@ function record_access!(ip::IndexableProperty{name}, key) where {name}
     record!(key_tracker(ip.o, Val(name)), key)
 end
 
-# Internal: record accessed key from getorcomputeproperty context
-# Disabled: key tracking files are not concurrency-safe: concurrent processes drop each
-# other's keys (before 0.5.58, a reader could also hit EOFError on a half-written file)
-function _record_accessed_key(o, name::Symbol, indices, kwargs)
-    # record!(key_tracker(o, Val(name)), (indices, (;kwargs...)))
-    nothing
-end
-
 # Skip serialization if the computation has already been retracted. The final check
 # inside _atomic_save also covers invalidation during serialization.
 _save_if_publishable!(guard, fmt::Val, path::AbstractString, value) =
@@ -3241,140 +3212,113 @@ _computeproperty_body(o, name, indices::Vararg{Any,N}; __status__=nothing, kwarg
     _status_kw = is_generated_property(o, name) ? (; __status__) : (;)
     try
         if iscached(o, vname, indices...; kwargs...) && !_remount_invalidated(o, name)
-            loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
-            cache_path = get_cache_path(o, name, indices...; kwargs...)
-            cache_path = _prepare_cache_path(o, cache_path)
-            __strict__ = getorcomputeproperty(o, :__strict__)
-            _cache_context = """Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))
-Cache dict: ThreadsafeDict (parallel)
-If multiple objects with the same hash are writing here concurrently, this may indicate a concurrency issue or a hashing collision."""
-            # A failed cache READ must not reuse `_cache_context`: its
-            # concurrency/hash-collision hypothesis is apt for the trylock warning it
-            # was written for, but a read failure is far more often a partial or
-            # stale file (the disk filled mid-write, a writer was interrupted, the
-            # format changed). Asserting the wrong cause sends an operator hunting
-            # for hash collisions during a disk-full. Name the file; let the
-            # exception state the cause.
-            _load_fail_context = """Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))
-Cache file: $cache_path ($(isfile(cache_path) ? string(filesize(cache_path), " bytes") : "missing"))
-A truncated/partial file usually means the disk filled or a writer was interrupted. The file is deleted and the value recomputed."""
-            disk_locks = _disk_cache(o, vname)
-            rv = if __strict__ && !isnothing(disk_locks)
-                path_lock = get_path_lock!(disk_locks, cache_path)
-                # Concurrent access to the same cache file means N distinct but
-                # content-equal instances of this type are racing the same disk
-                # file instead of being interned to one shared instance. In-memory
-                # memoization is per-instance and cannot dedup content-equal copies;
-                # it is also defeated when the memo key (call args) is finer-grained
-                # than the disk key (content hash) under an input-normalizing
-                # constructor. `trylock` atomically rejects the second-caller race
-                # (the prior `islocked` + `lock(...) do` pair was racy). On a race we
-                # now WARN and block-and-read: this was a hard error under decision
-                # 1hz5p6b, but the user reversed that 2026-07-01 (no longer wanted as
-                # an error — still logged). After the warning we `lock(path_lock)`, so
-                # the try/finally below always runs holding the lock: the racing caller
-                # waits for the writer, then reads the now-ready cache (or recomputes if
-                # the writer failed to save). The warning still surfaces the interning
-                # gap (N content-equal instances not interned to one).
-                if !trylock(path_lock)
-                    @warn("""Concurrent access to disk cache $cache_path — \
-                          N distinct but content-equal instances of \
-                          $(nameof(typeof(o))) are racing this cache file instead \
-                          of being interned to one. In-memory memoization is \
-                          per-instance and cannot dedup content-equal copies; \
-                          intern the object at its construction site so the value \
-                          is computed once. A common subtle cause: the memo key \
-                          (call args) is finer-grained than the disk key (content \
-                          hash) because the constructor normalizes its inputs, so \
-                          two arg-sets collapse to one cache file but stay two \
-                          un-shared instances.
-$_cache_context""")
-                    lock(path_lock)
-                end
-                try
-                    cache_status = get_cache_status(cache_path)
-                    rv = if cache_status == :ready
-                        _report_disk_load!(__status__, cache_path, filesize(cache_path))
-                        _trace_disk!(o, name, true)
-                        try
-                            load(_disk_format(o, vname), cache_path, _disk_eltype(o, vname))
-                        catch e
-                            # isa(e, ArgumentError) && rethrow()
-                            @warn "Cache read failed for $cache_path — deleting it and recomputing.\n$_load_fail_context" exception=e
-                            rm(cache_path; force=true)
-                            nothing
-                        finally
-                            loading == 0 || _observe_wait!(:disk_load, loading)
-                        end
-                    else
-                        cache_status == :started && @warn "Cache file $cache_path exists but has size 0 — assuming an interrupted write (e.g. the disk filled). Recomputing.\n$_load_fail_context"
-                        nothing
-                    end
-                    if isnothing(rv) || resumes(o, vname, indices...; kwargs...)
-                        @debug "Generating $cache_path...\n$_cache_context"
-                        _trace_disk!(o, name, false)
-                        rv = _compute_and_save(guard, o, vname, cache_path) do
-                            compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                        end
-                    end
-                    rv
-                finally
-                    unlock(path_lock)
-                end
-            else
-                # Non-strict or no disk locks: original flow
-                cache_status = get_cache_status(cache_path)
-                rv = if cache_status == :ready
-                    _report_disk_load!(__status__, cache_path, filesize(cache_path))
-                    _trace_disk!(o, name, true)
-                    try
-                        load(_disk_format(o, vname), cache_path, _disk_eltype(o, vname))
-                    catch e
-                        @warn "Cache read failed for $cache_path — deleting it and recomputing.\n$_load_fail_context" exception=e
-                        rm(cache_path; force=true)
-                        cache_status = :unstarted
-                        touch(cache_path)
-                        nothing
-                    finally
-                        loading == 0 || _observe_wait!(:disk_load, loading)
-                    end
-                else
-                    if cache_status == :started
-                        @warn "Cache file $cache_path exists but has size 0.\nAssuming a previous run failed.\n$_cache_context\nEnable __strict__=true for disk cache locking to prevent concurrent write issues."
-                    end
-                    touch(cache_path)
-                    nothing
-                end
-                if cache_status != :ready || resumes(o, vname, indices...; kwargs...)
-                    @debug "Generating $cache_path...\n$_cache_context"
-                    _trace_disk!(o, name, false)
-                    rv = _compute_and_save(guard, o, vname, cache_path) do
-                        compute_property(o, vname, indices...; _status_kw..., _resume_kw(o, vname, rv)..., kwargs...)
-                    end
-                end
-                rv
-            end
-            _memo_retention_enabled() && _record_memo_disk!(guard, o, name, indices, kwargs, cache_path)
-            # Record accessed key for indexed @cached properties
-            if !isempty(indices)
-                _record_accessed_key(o, name, indices, kwargs)
-            end
-            rv
+            _disk_value(guard, o, vname, __status__, _status_kw, indices...; kwargs...)
         else
             compute_property(o, vname, indices...; _status_kw..., kwargs...)
         end
     catch e
-        kw_tuple = isempty(kwargs) ? () : Tuple(pairs(kwargs))
-        bt = catch_backtrace()
-        throw(PropertyComputationError(
-            string(typeof(o).name.name),
-            name,
-            indices,
-            kw_tuple,
-            (e, bt),
-        ))
+        throw(_property_error(o, name, indices, kwargs, e, catch_backtrace()))
     end
 end
+# The value of a property stored on disk: its entry, or the body's result, which then
+# becomes the entry.
+function _disk_value(guard, o, vname::Val{name}, status, status_kw, indices...; kwargs...) where {name}
+    loading = _wait_clock()   # a load's time includes naming its entry (hashing the arguments)
+    path = _prepare_cache_path(o, get_cache_path(o, name, indices...; kwargs...))
+    locks = getorcomputeproperty(o, :__strict__) ? _disk_cache(o, vname) : nothing
+    value = locks === nothing ?
+        _load_or_compute(guard, o, vname, path, status, status_kw, loading, false, indices...; kwargs...) :
+        _with_entry_lock(o, get_path_lock!(locks, path), path) do
+            _load_or_compute(guard, o, vname, path, status, status_kw, loading, true, indices...; kwargs...)
+        end
+    _memo_retention_enabled() && _record_memo_disk!(guard, o, name, indices, kwargs, path)
+    value
+end
+
+_object_context(o) = "Object type: $(nameof(typeof(o))) (objectid: $(objectid(o)), hash: $(hash(o)))"
+
+# Concurrent access to the same cache file means N distinct but content-equal
+# instances of this type are racing the same disk file instead of being interned to
+# one shared instance. In-memory memoization is per-instance and cannot dedup
+# content-equal copies; it is also defeated when the memo key (call args) is
+# finer-grained than the disk key (content hash) under an input-normalizing
+# constructor. The racing caller warns (decision 1hz5p6b made it an error; the user
+# reversed that on 2026-07-01) and waits, then reads the entry the writer left, or
+# recomputes if the writer failed to save. `trylock` decides atomically who races.
+function _with_entry_lock(f, o, path_lock, path)
+    if !trylock(path_lock)
+        @warn("""Concurrent access to disk cache $path — \
+              N distinct but content-equal instances of \
+              $(nameof(typeof(o))) are racing this cache file instead \
+              of being interned to one. In-memory memoization is \
+              per-instance and cannot dedup content-equal copies; \
+              intern the object at its construction site so the value \
+              is computed once. A common subtle cause: the memo key \
+              (call args) is finer-grained than the disk key (content \
+              hash) because the constructor normalizes its inputs, so \
+              two arg-sets collapse to one cache file but stay two \
+              un-shared instances.
+$(_object_context(o))
+If multiple objects with the same hash are writing here concurrently, this may indicate a concurrency issue or a hashing collision.""")
+        lock(path_lock)
+    end
+    try
+        f()
+    finally
+        unlock(path_lock)
+    end
+end
+
+# `locked`: this process's writers of `path` take turns. Without that, the empty file
+# put there marks the entry as started for another reader.
+function _load_or_compute(guard, o, vname::Val{name}, path, status, status_kw, loading, locked::Bool,
+                          indices...; kwargs...) where {name}
+    value = _stored_value(o, vname, path, status, loading)
+    stored = value !== _missing_sentinel
+    stored && !resumes(o, vname, indices...; kwargs...) && return value
+    stored || locked || touch(path)
+    @debug "Generating $path...\n$(_object_context(o))"
+    _trace_disk!(o, name, false)
+    # A body that resumes continues from the stored value, `nothing` without one.
+    previous = stored ? value : nothing
+    _compute_and_save(guard, o, vname, path) do
+        compute_property(o, vname, indices...; status_kw..., _resume_kw(o, vname, previous)..., kwargs...)
+    end
+end
+
+# The entry at `path`, or `_missing_sentinel` without a usable one: a stored `nothing`
+# is a value. An unreadable entry is deleted.
+function _stored_value(o, vname::Val{name}, path, status, loading) where {name}
+    state = get_cache_status(path)
+    if state === :ready
+        _trace_disk!(o, name, true)
+        try
+            return _read_entry(o, vname, path, status, loading)
+        catch e
+            @warn "Cache read failed for $path — deleting it and recomputing.\n$(_entry_context(o, path))" exception=e
+            rm(path; force=true)
+        end
+    elseif state === :started
+        @warn "Cache file $path exists but has size 0 — assuming an interrupted write (e.g. the disk filled). Recomputing.\n$(_entry_context(o, path))"
+    end
+    _missing_sentinel
+end
+# A failed cache READ is far more often a partial or stale file (the disk filled
+# mid-write, a writer was interrupted, the format changed) than a race or a hash
+# collision. Name the file; the exception states the cause.
+_entry_context(o, path) = """$(_object_context(o))
+Cache file: $path ($(isfile(path) ? string(filesize(path), " bytes") : "missing"))
+A truncated/partial file usually means the disk filled or a writer was interrupted. The file is deleted and the value recomputed."""
+
+function _read_entry(o, vname::Val, path, status, loading)
+    _report_disk_load!(status, path, filesize(path))
+    try
+        load(_disk_format(o, vname), path, _disk_eltype(o, vname))
+    finally
+        loading == 0 || _observe_wait!(:disk_load, loading)
+    end
+end
+
 # Fast, closure-free cache peek for the bare-property hit path in
 # `getorcomputeproperty`. Returns the cached value, or `_missing_sentinel` on a
 # miss. Uses explicit lock/unlock (not `lock() do`) to keep the hot hit path
@@ -3396,22 +3340,9 @@ _peek_hit(c::AbstractDict, key) = get(c, key, _missing_sentinel)
 _peek_hit(c::MountedThreadsafeDict, name::Symbol) =
     (_revalidate_alias!(c, name); invoke(_peek_hit, Tuple{AbstractThreadsafeDict,Symbol}, c, name))
 
-Base.@constprop :aggressive getorcomputeproperty(o, name, indices...; kwargs...) = if hasfield(typeof(o), name)
-    @assert length(indices) == length(kwargs) == 0
-    getfield(o, name)
-elseif !isempty(indices) || !isempty(kwargs)
-    # Non-empty indices/kwargs path: bypass the PropertyCache layer entirely.
-    # PropertyCache keys only on `name` (it's meant to cache one-shot
-    # IP-wrapper construction per property — see the IP-wrapper return
-    # branch below). Forwarding `(indices, kwargs)` through `get!(::PropertyCache, …)`
-    # is unsound: the cache would collide across different (indices, kwargs)
-    # tuples, and the inner `Base.get!(::AbstractThreadsafeDict, …)` rejects
-    # arbitrary kwargs with MethodError. The IP-wrapper / `memoize!` machinery
-    # owns kwargs-keyed caching for indexed properties; we just hand off.
-    _computeproperty(o, name, indices...; __status__, kwargs...)
-else
-    _getorcompute_bare(o, name)
-end
+# The value of property `name`; for an indexed property, its `IndexableProperty`.
+Base.@constprop :aggressive getorcomputeproperty(o, name) =
+    hasfield(typeof(o), name) ? getfield(o, name) : _getorcompute_bare(o, name)
 @inline function _getorcompute_bare(o, name::Symbol; link=nothing)
     cache = getfield(o, :cache)
     # The field accepts mounted caches too. Narrow the ordinary constructor's
@@ -3463,9 +3394,7 @@ function _getorcompute_bare(cache::PropertyCache{<:MountedThreadsafeDict}, o, na
     invoke(_getorcompute_bare, Tuple{PropertyCache,Any,Symbol}, cache, o, name; link)
 end
 _bare_substatus_f(o, name) =
-    if name != :__substatus__ && name != :__status__ &&
-       !(startswith(string(name), "__") && endswith(string(name), "__")) &&
-       is_generated_property(o, name) && !is_indexed_property(o, name)
+    if !_is_dunder(name) && is_generated_property(o, name) && !is_indexed_property(o, name)
         () -> begin
             root = o.__status__
             compute_property(o, Val(:__substatus__), name; __status__=root, __pending__=true)
@@ -3827,25 +3756,86 @@ function _interpolations(x::Expr)
     code
 end
 
-# Recursively rewrite every call site to `\$target(...)` (`maybememoize!` for
-# `@memo!`, `maybefresh` for `@fresh`). Plain property accesses (`.foo`,
-# `.bar.baz`) are left untouched — only `:call` heads are transformed. The
-# `target` helper's dispatch decides at runtime whether to act on an IP or just
-# call (everything else).
-_call_rewrite(x, target::Symbol) = x
-function _call_rewrite(x::Expr, target::Symbol)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _call_rewrite(a, target), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _call_rewrite(x.args[2], target)
-        rewritten = Any[_call_rewrite(a, target) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, target), rewritten[1], lambda, rewritten[2:end]...))
+# `x` with `f` applied to each subexpression its body evaluates: what every body
+# rewriter does with syntax it has no rule for. The rest keeps its form, because a
+# helper call there is no longer the same code, or no code at all: quoted code, a
+# macro's or a keyword's name, a signature (its defaults are evaluated), and an
+# assignment target (`_map_target`).
+_map_evaluated(f, x) = x
+function _map_evaluated(f, x::Expr)
+    if Meta.isexpr(x, :quote)
+        _map_interpolations(f, x)
+    elseif Meta.isexpr(x, (:inert, :meta)) || Meta.isexpr(x, :function, 1)
+        x
+    elseif Meta.isexpr(x, :macrocall)
+        Expr(:macrocall, x.args[1:2]..., Any[f(a) for a in x.args[3:end]]...)
+    elseif Meta.isexpr(x, (:function, :(->)), 2)
+        Expr(x.head, _map_defaults(f, x.args[1]), f(x.args[2]))
+    elseif Meta.isexpr(x, :kw, 2)
+        Expr(:kw, x.args[1], f(x.args[2]))
+    elseif _is_assignment_head(x.head) && length(x.args) >= 2
+        # `a.b .= …` writes into the value of `a.b`, so its target is a read.
+        target = startswith(String(x.head), ".") ? f(x.args[1]) : _map_target(f, x.args[1])
+        Expr(x.head, target, Any[f(a) for a in x.args[2:end]]...)
+    else
+        Expr(x.head, Any[f(a) for a in x.args]...)
     end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_call_rewrite(a, target) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, target), rewritten...))
+end
+_map_defaults(f, sig) = _map_signature(f, Returns(nothing), sig)
+
+# An assignment target with `f` applied to what it evaluates: the container of a field
+# or index target (`a.b = …`, `a[i] = …`) at any depth of a destructuring
+# (`(a.b, (c, d...)) = …`), a type annotation (`x::T = …`), and the defaults of a
+# short-form method (`h(v, w=d) = …`). The names it binds stay as they are.
+_map_target(f, target) = target
+function _map_target(f, target::Expr)
+    if _method_call(target) !== nothing
+        _map_defaults(f, target)
+    elseif Meta.isexpr(target, :.)
+        Expr(:., f(target.args[1]), target.args[2:end]...)
+    elseif Meta.isexpr(target, :ref)
+        Expr(:ref, Any[f(a) for a in target.args]...)
+    elseif Meta.isexpr(target, (:tuple, :...))
+        Expr(target.head, Any[_map_target(f, a) for a in target.args]...)
+    elseif Meta.isexpr(target, :(::), 2)
+        Expr(:(::), _map_target(f, target.args[1]), f(target.args[2]))
+    else
+        target
     end
-    Expr(x.head, Any[_call_rewrite(a, target) for a in x.args]...)
+end
+
+# A call as its callee followed by its arguments, `nothing` for anything else. The
+# function of a `do` block is the first argument, as in Julia's own lowering.
+_call_parts(x) = nothing
+function _call_parts(x::Expr)
+    Meta.isexpr(x, :call) && return x.args
+    Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) || return nothing
+    callee, args... = x.args[1].args
+    Any[callee, x.args[2], args...]
+end
+_helper_call(helper::Symbol, args...) = fixcall(Expr(:call, GlobalRef(@__MODULE__, helper), args...))
+
+# A keyword block (of a call or a named tuple) with `f` applied to its elements. A
+# keyword position holds no bare call, so a dotted shorthand `; obj.field` that `f`
+# turns into one (`isread`) becomes `field = <read>`. `walk_rhs` writes that shorthand
+# for `; field` when `field` is a sibling property.
+_map_keywords(f, isread, x::Expr) =
+    Expr(:parameters, Any[isread(a) ? Expr(:kw, a.args[2].value, f(a)) : f(a) for a in x.args]...)
+
+# Rewrite every call `callee(args…)` in `x` to `helper(pre…, callee, args…)`: with
+# `maybememoize!` for `@memo!`, `maybefresh` for `@fresh`, and
+# `maybeprogress!(progress, …)` for `@dynamic_progress`. Property accesses are left
+# alone. The helper decides at run time whether `callee` is an indexed property.
+#
+# The three stack. A macro expands outside in, so for `@memo! foo(x)` inside a
+# `@dynamic_progress` body this turns the still unexpanded `foo(x)` into
+# `maybeprogress!(__progress__, foo, x)`, and `@memo!` makes that
+# `maybememoize!(maybeprogress!, __progress__, foo, x)`, which has its own methods.
+_call_rewrite(x, helper::Symbol, pre...) = x
+function _call_rewrite(x::Expr, helper::Symbol, pre...)
+    rw(a) = _call_rewrite(a, helper, pre...)
+    parts = _call_parts(x)
+    parts === nothing ? _map_evaluated(rw, x) : _helper_call(helper, pre..., map(rw, parts)...)
 end
 
 """
@@ -3938,50 +3928,21 @@ macro fetch!(progress_var, x)
     esc(_fetch_rewrite(progress_var, x))
 end
 
+# Every call becomes `maybefetchindex!(pv, callee, args…)` and every property access
+# `maybefetchproperty!(pv, obj, name)`, including the accesses a named destructuring
+# `(; a, b) = src` makes (`_destructure_rewrite`). That is the shape an inline child's
+# forwarded parent properties take, `(; forwarded...) = __parent__`. Both helpers do
+# the plain thing for a callee or an object that is not DynamicObjects'.
 _fetch_rewrite(pv::Symbol, x) = x
 function _fetch_rewrite(pv::Symbol, x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _fetch_rewrite(pv, a), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _fetch_rewrite(pv, x.args[2])
-        rewritten = Any[_fetch_rewrite(pv, a) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!), pv, rewritten[1], lambda, rewritten[2:end]...))
-    end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_fetch_rewrite(pv, a) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!), pv, rewritten...))
-    end
-    if Meta.isexpr(x, :parameters)
-        # Keyword block of a fetched call (or named tuple). A keyword position
-        # cannot hold a bare call, so each element must be rewritten while
-        # staying valid keyword syntax — see `_fetch_rewrite_kwarg`. Routing
-        # the whole `:parameters` node through the generic walker below would
-        # turn a dotted shorthand `; obj.field` into a bare
-        # `maybefetchproperty!(…)` call and emit `invalid keyword argument
-        # syntax`.
-        return Expr(:parameters, Any[_fetch_rewrite_kwarg(pv, a) for a in x.args]...)
-    end
-    if Meta.isexpr(x, :.) && length(x.args) == 2 && x.args[2] isa QuoteNode
-        obj = _fetch_rewrite(pv, x.args[1])
-        name = x.args[2].value
-        return Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!), pv, obj, QuoteNode(name))
-    end
-    # Named-destructure assignment `(;a, b, c) = <source>` (incl. the
-    # trailing-comma `(;a, b, c,)` form — identical AST — and `::T`-typed
-    # names): rewrite each forwarded name to a `maybefetchproperty!` access so
-    # the forwarded properties thread progress + cache, exactly as an explicit
-    # `<source>.name` access already does. This is the shape DO's inline-child
-    # desugar emits as `(;forwarded...) = __parent__`; matching it here lets a
-    # `@fetch!` body thread through auto-forwarded parent properties. General
-    # over any source: for a non-DO source `maybefetchproperty!` degrades to
-    # `getproperty`, so the rewrite stays semantically identical to the plain
-    # destructure off-DO and only adds threading on a DO source. The shape per
-    # position (statement, `local`, `let`, `for`, comprehension) is
-    # `_destructure_rewrite`'s.
-    rewritten = _destructure_rewrite(x, a -> _fetch_rewrite(pv, a),
-        (src, nm) -> Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!), pv, src, QuoteNode(nm)))
-    rewritten === nothing || return rewritten
-    Expr(x.head, Any[_fetch_rewrite(pv, a) for a in x.args]...)
+    rw(a) = _fetch_rewrite(pv, a)
+    read(src, name) = _helper_call(:maybefetchproperty!, pv, src, QuoteNode(name))
+    parts = _call_parts(x)
+    parts === nothing || return _helper_call(:maybefetchindex!, pv, map(rw, parts)...)
+    Meta.isexpr(x, :parameters) && return _map_keywords(rw, _is_property_access, x)
+    _is_property_access(x) && return read(rw(x.args[1]), x.args[2].value)
+    rewritten = _destructure_rewrite(x, rw, read)
+    rewritten === nothing ? _map_evaluated(rw, x) : rewritten
 end
 
 # Extract `(binding_lhs, name_symbol)` for each element of a `(;…)` destructure's
@@ -4074,23 +4035,6 @@ function _destructure_header(x::Expr, rw, read, expand, wrap)
     Expr(:(=), Expr(:tuple, Any[lhs for (lhs, _) in binds]...), wrap(reads, rw(x.args[2])))
 end
 
-# Rewrite one element of a `:parameters` (keyword) block, keeping it valid
-# keyword syntax. The only element shape that needs special care is dotted
-# shorthand `; obj.field`: `walk_rhs` produces it from `; field` when `field`
-# is a sibling property, and the generic `_fetch_rewrite` would turn the `:.`
-# into a bare `maybefetchproperty!(…)` call — which Julia rejects in keyword
-# position. Wrap it back into an explicit `field = <rewritten obj.field>`.
-# Every other shape (`:kw` whose value is rewritten in place, bare-Symbol
-# shorthand `; k`, splat `; xs...`, nested `:call`) is already valid under the
-# generic recursion.
-_fetch_rewrite_kwarg(pv::Symbol, a) = _fetch_rewrite(pv, a)
-function _fetch_rewrite_kwarg(pv::Symbol, a::Expr)
-    if Meta.isexpr(a, :.) && length(a.args) == 2 && a.args[2] isa QuoteNode
-        return Expr(:kw, a.args[2].value, _fetch_rewrite(pv, a))
-    end
-    return _fetch_rewrite(pv, a)
-end
-
 # True iff `x` is a direct self-property / self-IP access `__self__.name` — the
 # shape `walk_rhs` rewrites a bare sibling reference into.
 _is_self_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 &&
@@ -4114,51 +4058,14 @@ _is_self_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 &&
 # dangling-`__progress__` footgun that killed the 1-arg `@fetch!`.
 _progress_self_rewrite(x) = x
 function _progress_self_rewrite(x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(_progress_self_rewrite, x)
-    # do-block with self-IP callee: desugar so the lambda lands after progress+callee
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call) &&
-       length(x.args[1].args) >= 1 && _is_self_access(x.args[1].args[1])
-        call = x.args[1]
-        lambda = _progress_self_rewrite(x.args[2])
-        rest = Any[_progress_self_rewrite(a) for a in call.args[2:end]]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!),
-            :__progress__, call.args[1], lambda, rest...))
+    parts = _call_parts(x)
+    if parts !== nothing && _is_self_access(parts[1])
+        return _helper_call(:maybefetchindex!, :__progress__, parts[1],
+            map(_progress_self_rewrite, parts[2:end])...)
     end
-    # self-IP call `__self__.g(args…)` → `maybefetchindex!(__progress__, __self__.g, args…)`.
-    # Keep the `__self__.g` callee literal; recurse into the args.
-    if Meta.isexpr(x, :call) && length(x.args) >= 1 && _is_self_access(x.args[1])
-        rest = Any[_progress_self_rewrite(a) for a in x.args[2:end]]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!),
-            :__progress__, x.args[1], rest...))
-    end
-    # Keyword block: a self dotted-shorthand `; __self__.field` would become a bare
-    # `maybefetchproperty!(…)` call (invalid in keyword position), so route each
-    # element through the self-scoped kwarg handler. Mirrors `_fetch_rewrite`'s
-    # handling of the same edge, scoped to self-accesses.
-    if Meta.isexpr(x, :parameters)
-        return Expr(:parameters, Any[_progress_self_rewrite_kwarg(a) for a in x.args]...)
-    end
-    # bare self-property access `__self__.y` → `maybefetchproperty!(__progress__, __self__, :y)`.
-    if _is_self_access(x)
-        return Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!),
-            :__progress__, :__self__, QuoteNode(x.args[2].value))
-    end
-    # Anything else: recurse, leaving foreign calls / locals untouched.
-    Expr(x.head, Any[_progress_self_rewrite(a) for a in x.args]...)
-end
-
-# One `:parameters` element, kept valid keyword syntax — parallels
-# `_fetch_rewrite_kwarg` but scoped to self-accesses. A dotted self-shorthand
-# `; __self__.field` (what `walk_rhs` produces from `; field` for a sibling
-# property) is wrapped back into `field = maybefetchproperty!(…)`; every other
-# shape (incl. a non-self dotted shorthand `; obj.field`, which stays valid under
-# the generic recursion) routes through `_progress_self_rewrite`.
-_progress_self_rewrite_kwarg(a) = _progress_self_rewrite(a)
-function _progress_self_rewrite_kwarg(a::Expr)
-    if _is_self_access(a)
-        return Expr(:kw, a.args[2].value, _progress_self_rewrite(a))
-    end
-    return _progress_self_rewrite(a)
+    Meta.isexpr(x, :parameters) && return _map_keywords(_progress_self_rewrite, _is_self_access, x)
+    _is_self_access(x) && return _helper_call(:maybefetchproperty!, :__progress__, x.args...)
+    _map_evaluated(_progress_self_rewrite, x)
 end
 
 # ── Implied progress: the unmarked-body rewrite (decision `0yvb74c`) ──────────
@@ -4185,8 +4092,7 @@ _implied_progress_rewrite(pv::Symbol, x, self::Bool=true) = x
 function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
     rw(a) = _implied_progress_rewrite(pv, a, self)
     threads(access) = _is_property_access(access) && (self || access.args[1] !== :__self__)
-    Meta.isexpr(x, :quote) && return _map_interpolations(rw, x)
-    Meta.isexpr(x, (:inert, :curly, :where, :meta)) && return x
+    Meta.isexpr(x, (:curly, :where)) && return x
     if Meta.isexpr(x, :(::))
         return length(x.args) == 2 ? Expr(:(::), rw(x.args[1]), x.args[2]) : x
     end
@@ -4216,17 +4122,17 @@ function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
         return Expr(x.head, x.args[1], Any[rw(a) for a in x.args[2:end]]...)
     end
 
-    # `obj.f(args...) do … end`: the lambda is the first argument after the callee.
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = rw(x.args[2])
-        if !isempty(call.args) && threads(call.args[1])
-            rest = Any[rw(a) for a in call.args[2:end]]
-            return fixcall(Expr(:call, GlobalRef(@__MODULE__, :_call_threaded),
-                pv, _implied_progress_callee(pv, call.args[1], self), lambda, rest...))
-        end
-        callee = _is_property_access(call.args[1]) ? call.args[1] : rw(call.args[1])
-        return Expr(:do, fixcall(Expr(:call, callee, Any[rw(a) for a in call.args[2:end]]...)), lambda)
+    # `obj.f(args...)`, with or without a `do` block: keep the callee `obj.f` itself, so
+    # the helper receives the `IndexableProperty`; its receiver and the arguments are
+    # walked. Any other call stays the call it is.
+    parts = _call_parts(x)
+    if parts !== nothing
+        callee, args = parts[1], Any[rw(a) for a in parts[2:end]]
+        threads(callee) && return _helper_call(:_call_threaded,
+            pv, _implied_progress_callee(pv, callee, self), args...)
+        _is_property_access(callee) || (callee = rw(callee))
+        Meta.isexpr(x, :do) || return fixcall(Expr(:call, callee, args...))
+        return Expr(:do, fixcall(Expr(:call, callee, args[2:end]...)), args[1])
     end
 
     # Broadcast `obj.f.(args...)`: the progress node and the callee are scalars (a
@@ -4247,30 +4153,9 @@ function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
         return Expr(:., callee, Expr(:tuple, args...))
     end
 
-    # `obj.f(args...)`: keep the callee `obj.f` itself, so the helper receives the
-    # `IndexableProperty`; its receiver and the arguments are walked.
-    if Meta.isexpr(x, :call) && !isempty(x.args)
-        if threads(x.args[1])
-            rest = Any[rw(a) for a in x.args[2:end]]
-            return fixcall(Expr(:call, GlobalRef(@__MODULE__, :_call_threaded),
-                pv, _implied_progress_callee(pv, x.args[1], self), rest...))
-        end
-        callee = _is_property_access(x.args[1]) ? x.args[1] : rw(x.args[1])
-        return fixcall(Expr(:call, callee, Any[rw(a) for a in x.args[2:end]]...))
-    end
-
-    # Keyword shorthand `; obj.field` stays keyword syntax: `field = <read>`.
-    if Meta.isexpr(x, :parameters)
-        return Expr(:parameters, Any[threads(a) ? Expr(:kw, a.args[2].value, rw(a)) : rw(a)
-                                     for a in x.args]...)
-    end
-    if Meta.isexpr(x, :kw) && length(x.args) == 2
-        return Expr(:kw, x.args[1], rw(x.args[2]))
-    end
-
+    Meta.isexpr(x, :parameters) && return _map_keywords(rw, threads, x)
     threads(x) && return _read_threaded_expr(pv, rw(x.args[1]), x.args[2].value)
-
-    Expr(x.head, Any[rw(a) for a in x.args]...)
+    _map_evaluated(rw, x)
 end
 
 _read_threaded_expr(pv::Symbol, receiver, name::Symbol) =
@@ -4283,6 +4168,15 @@ _implied_progress_callee(pv::Symbol, x::Expr, self::Bool=true) =
 
 # A syntactic property access `obj.name`, as opposed to broadcast `f.(xs)`.
 _is_property_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 && x.args[2] isa QuoteNode
+# `root.a.b` as `(root, [:a, :b])`; an expression that is no property access is its own root.
+function _dot_chain(x)
+    names = Symbol[]
+    while _is_property_access(x) && x.args[2].value isa Symbol
+        pushfirst!(names, x.args[2].value)
+        x = x.args[1]
+    end
+    x, names
+end
 
 _is_assignment_head(head) = head isa Symbol && head !== :kw && endswith(String(head), "=")
 
@@ -4290,6 +4184,16 @@ _is_assignment_head(head) = head isa Symbol && head !== :kw && endswith(String(h
 const _PROGRESS_MARKERS =
     (Symbol("@progress"), Symbol("@PROGRESS"), Symbol("@fetch!"), Symbol("@dynamic_progress"))
 _is_progress_marked(macros) = any(m -> m in macros, _PROGRESS_MARKERS)
+
+# `Mod.@name __status__ body`, the form in which a progress marker wraps a declaration.
+_status_macrocall(mod, name, lnn, body) = Expr(:macrocall, GlobalRef(mod, Symbol(name)),
+    something(lnn, LineNumberNode(0, :unknown)), :__status__, body)
+# Treebars takes a phase marker only as a direct statement of the block it wraps, so a
+# body that already is one is not wrapped again.
+_as_block(x) = Meta.isexpr(x, :block) ? x : Expr(:block, x)
+
+# `@cached` and `@mmap` both persist a property to disk.
+_is_disk_cached(macros) = Symbol("@cached") in macros || Symbol("@mmap") in macros
 
 # DO's own declaration markers that act on a right-hand side: each changes how a
 # property's BODY is computed, cached, queued or stored, so on a declaration
@@ -4384,7 +4288,7 @@ maybeprogress!(progress, f, args...; kwargs...) = f(args...; kwargs...)
 maybeprogress!(progress, ::typeof(noprogress), f, args...; kwargs...) =
     f(args...; kwargs...)
 
-# `@memo!` expands outside `@dynamic_progress`'s `_progress_rewrite`, so a
+# `@memo!` expands after `@dynamic_progress`'s `_call_rewrite`, so a
 # `@memo! foo(x)` inside a `@dynamic_progress` body lands at runtime as
 # `maybememoize!(maybeprogress!, __progress__, callee, args…)` — i.e. with
 # `maybeprogress!` swallowed as the first positional arg. These dispatch arms
@@ -4414,39 +4318,6 @@ maybeprogress!(progress, ip::IndexableProperty{name}, indices...; kwargs...) whe
         _fail_compute_status!(compute, s, e)
         rethrow()
     end
-end
-
-# Recursively rewrite every call site to `maybeprogress!($progress_var, …)`.
-# Mirrors `_call_rewrite`'s shape; orthogonal but stackable.
-#
-# `progress_var` is the in-scope identifier the call sites should reference
-# — typically `:__progress__`. Inside a Tb `@progress label body` block
-# (or anything that rebinds the identifier), `__progress__` gets the
-# per-block node, so the same emitted code transparently follows the
-# nesting.
-#
-# Stacking with `@memo!`: `@dynamic_progress`'s macro expansion runs before
-# `@memo!`'s (outside→in), so `@memo! foo(x)` is still a `:macrocall` here —
-# we just recurse into it like any other Expr. The inner `foo(x)` becomes
-# `maybeprogress!(__progress__, foo, x)`. When `@memo!` expands later, its
-# own `_call_rewrite` sees that `:call` and turns it into
-# `maybememoize!(maybeprogress!, __progress__, foo, x)`. The
-# `maybememoize!(::typeof(maybeprogress!), …)` dispatch arms (above) then
-# do the right thing at runtime.
-_progress_rewrite(progress_var::Symbol, x) = x
-function _progress_rewrite(progress_var::Symbol, x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _progress_rewrite(progress_var, a), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _progress_rewrite(progress_var, x.args[2])
-        rewritten = Any[_progress_rewrite(progress_var, a) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybeprogress!), progress_var, rewritten[1], lambda, rewritten[2:end]...))
-    end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_progress_rewrite(progress_var, a) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybeprogress!), progress_var, rewritten...))
-    end
-    Expr(x.head, Any[_progress_rewrite(progress_var, a) for a in x.args]...)
 end
 
 """
@@ -4483,7 +4354,7 @@ Standalone:
 macro dynamic_progress(progress_var, body)
     progress_var isa Symbol ||
         error("@dynamic_progress: progress var must be a Symbol, got $(progress_var)")
-    esc(_progress_rewrite(progress_var, body))
+    esc(_call_rewrite(body, :maybeprogress!, progress_var))
 end
 
 # A value mutated in place since it was computed has no recompute path either: a
@@ -4586,38 +4457,77 @@ _push_if_symbol!(_, _) = nothing
 
 # A local method definition is an ordinary Julia binding: `name(args) = …` and
 # `function name(args) … end` make `name` local in the ENCLOSING scope, and the
-# parameters (plus `where` type parameters) local in the body. Returns
-# `(; name, params)` — `name === nothing` for an anonymous `function (x) … end`
-# or a qualified / callable-object name, which binds nothing — or `nothing` when
-# `sig` is not a method signature (a plain, typed or destructuring assignment
-# LHS). Only `function` admits the `:tuple` (anonymous) signature: in an
-# assignment a tuple LHS destructures.
-_method_signature(sig; anonymous=false) = nothing
-function _method_signature(sig::Expr; anonymous=false)
-    if Meta.isexpr(sig, :where)
-        inner = _method_signature(sig.args[1]; anonymous)
-        isnothing(inner) && return nothing
-        return (; inner.name, params=union(inner.params, _where_names(sig.args[2:end])))
-    elseif Meta.isexpr(sig, :(::)) && length(sig.args) == 2
-        return _method_signature(sig.args[1]; anonymous)   # return-type annotation
-    elseif Meta.isexpr(sig, :call)
-        return (; name=_local_method_name(sig.args[1]), params=extractnames(sig.args[2:end]))
-    elseif anonymous && Meta.isexpr(sig, :tuple)
-        return (; name=nothing, params=extractnames(sig.args))
-    end
-    nothing
+# parameters (plus `where` type parameters) local in the body. `_method_call`
+# returns the `name(args)` inside a signature's `where` clauses and return
+# annotation, or `nothing` when `sig` is not a method signature (a plain, typed or
+# destructuring assignment LHS). Only `function` admits the `:tuple` (anonymous)
+# signature: in an assignment a tuple LHS destructures.
+_method_call(sig; anonymous=false) = nothing
+function _method_call(sig::Expr; anonymous=false)
+    Meta.isexpr(sig, :call) && return sig
+    anonymous && Meta.isexpr(sig, :tuple) && return sig
+    Meta.isexpr(sig, :where) || Meta.isexpr(sig, :(::), 2) || return nothing
+    _method_call(sig.args[1]; anonymous)
 end
-_local_method_name(name::Symbol) = name
-_local_method_name(_) = nothing
-_where_names(args) = mapreduce(_where_name, union, args; init=Set{Symbol}())
-_where_name(T::Symbol) = Set((T,))
-_where_name(T::Expr) = Meta.isexpr(T, (:<:, :>:)) && T.args[1] isa Symbol ? Set((T.args[1],)) : Set{Symbol}()
-_where_name(_) = Set{Symbol}()
-# Bind a local method's name in the enclosing scope (mutating `locals`, as
-# `local name` does) and return its body's scope.
-function _bind_local_method!(locals, sig)
-    _push_if_symbol!(locals, sig.name)
-    union(locals, sig.params)
+
+# The name a `where` clause or a type-parameter list declares: `T`, `T<:S`, `T>:S`
+# or `L<:T<:U`; `nothing` for a parameter that declares none.
+_type_param_name(p) = nothing
+_type_param_name(p::Symbol) = p
+_type_param_name(p::Expr) =
+    Meta.isexpr(p, (:<:, :>:), 2) ? _type_param_name(p.args[1]) :
+    Meta.isexpr(p, :comparison, 5) ? _type_param_name(p.args[3]) : nothing
+
+# A method or lambda signature with each default value replaced by `f(default)`.
+# Everything else in a signature declares a name or a type and stays as written.
+# `bind!(name)` is called for each name in the order Julia brings it into scope, so
+# when `f` sees a default, exactly the type parameters and the arguments before it
+# are bound (keywords come last, though they are written first in the `Expr`).
+_map_signature(f, bind!, sig) = sig
+_map_signature(f, bind!, sig::Symbol) = (bind!(sig); sig)
+function _map_signature(f, bind!, sig::Expr)
+    if Meta.isexpr(sig, :where)
+        foreach(bind!, Iterators.filter(!isnothing, Iterators.map(_type_param_name, sig.args[2:end])))
+        Expr(:where, _map_signature(f, bind!, sig.args[1]), sig.args[2:end]...)
+    elseif Meta.isexpr(sig, :call)
+        Expr(:call, sig.args[1], _map_signature_args(f, bind!, sig.args[2:end])...)
+    elseif Meta.isexpr(sig, (:tuple, :block, :parameters))
+        Expr(sig.head, _map_signature_args(f, bind!, sig.args)...)
+    elseif Meta.isexpr(sig, (:kw, :(=)), 2)
+        default = f(sig.args[2])
+        Expr(sig.head, _map_signature(f, bind!, sig.args[1]), default)
+    elseif Meta.isexpr(sig, (:(::), :...))
+        length(sig.args) == 2 || Meta.isexpr(sig, :...) || return sig    # anonymous `::T`
+        Expr(sig.head, _map_signature(f, bind!, sig.args[1]), sig.args[2:end]...)
+    elseif Meta.isexpr(sig, :macrocall)    # `@nospecialize(x)`
+        Expr(:macrocall, sig.args[1:end-1]..., _map_signature(f, bind!, sig.args[end]))
+    else
+        error("unsupported argument `$sig` in a method or lambda signature")
+    end
+end
+function _map_signature_args(f, bind!, args)
+    mapped = Vector{Any}(undef, length(args))
+    for keywords in (false, true), i in eachindex(args)
+        Meta.isexpr(args[i], :parameters) == keywords || continue
+        mapped[i] = _map_signature(f, bind!, args[i])
+    end
+    mapped
+end
+
+# Walk a signature's defaults and return it with the scope of its body: `locals` plus
+# every name the signature binds. `locals` itself is left alone.
+function _walk_signature(sig; locals, properties, lnn)
+    scope = Set{Symbol}(locals)
+    walked = _map_signature(d -> walk_rhs(d; locals=scope, properties, lnn), n -> push!(scope, n), sig)
+    walked, scope
+end
+# Walk a local method definition `head(sig, body…)`: the method's name is bound in the
+# enclosing scope (mutating `locals`, as `local name` does) before anything else.
+function _walk_local_method(head, sig, body...; locals, properties, lnn)
+    call = _method_call(sig; anonymous=head === :function)
+    Meta.isexpr(call, :call) && _push_if_symbol!(locals, call.args[1])
+    walked, scope = _walk_signature(sig; locals, properties, lnn)
+    Expr(head, walked, Any[walk_rhs(b; locals=scope, properties, lnn) for b in body]...)
 end
 
 # Per-element handler for the trailing-else branch of `walk_rhs(::Expr)`.
@@ -4638,13 +4548,10 @@ walk_rhs(e::Expr; locals, properties, lnn=nothing) = if e.head == :let
         arg = _normalize_let_binding(arg)
         @assert Meta.isexpr(arg, :(=))
         name = arg.args[1]
-        sig = _method_signature(name)
-        rhs = if isnothing(sig)
-            walk_rhs(arg.args[2]; locals=inner, properties, lnn)
-        else
-            walk_rhs(arg.args[2]; locals=_bind_local_method!(inner, sig), properties, lnn)
-        end
-        isnothing(sig) && union!(inner, extractnames([name]))   # `x`, `x::T`, `(a, b)`
+        isnothing(_method_call(name)) ||
+            return _walk_local_method(:(=), name, arg.args[2]; locals=inner, properties, lnn)
+        rhs = walk_rhs(arg.args[2]; locals=inner, properties, lnn)
+        union!(inner, extractnames([name]))   # `x`, `x::T`, `(a, b)`
         Expr(:(=), name, rhs)
     end
     e.args[2] = walk_rhs(e.args[2]; locals=inner, properties, lnn)
@@ -4654,12 +4561,9 @@ elseif e.head == :while
     Expr(:while, walk_rhs(e.args[1]; locals, properties, lnn),
         walk_rhs(e.args[2]; locals=copy(locals), properties, lnn))
 elseif e.head == :(->)
-    # Lambda: first arg is parameter(s), second is body.
-    # Add lambda params to locals so they are not rewritten.
-    params = e.args[1]
-    ls = extractnames(Meta.isexpr(params, :tuple) ? params.args : [params])
-    new_locals = union(locals, ls)
-    Expr(e.head, e.args[1], walk_rhs(e.args[2]; locals=new_locals, properties, lnn))
+    # Lambda: first arg is parameter(s), second is body, where they are local.
+    sig, scope = _walk_signature(e.args[1]; locals, properties, lnn)
+    Expr(e.head, sig, walk_rhs(e.args[2]; locals=scope, properties, lnn))
 elseif e.head == :for
     # Each range sees the enclosing scope and earlier iterators, but not its
     # own binding or later ones. Keep those names local to this loop.
@@ -4711,14 +4615,11 @@ elseif e.head == :function
     # `function g(x) … end` (any signature shape): `g` is local in the enclosing
     # scope, `g` and the params in the body. `function g end` declares a local
     # generic function; an anonymous `function (x) … end` binds only `x`.
-    sig = _method_signature(e.args[1]; anonymous=true)
     if length(e.args) == 1
         _push_if_symbol!(locals, e.args[1])
         e
-    elseif isnothing(sig)
-        Expr(:function, e.args[1], walk_rhs(e.args[2]; locals, properties, lnn))
     else
-        Expr(:function, e.args[1], walk_rhs(e.args[2]; locals=_bind_local_method!(locals, sig), properties, lnn))
+        _walk_local_method(:function, e.args...; locals, properties, lnn)
     end
 elseif e.head == :try
     # try; body; catch e; catch_body; [finally; finally_body;] [else; else_body;] end
@@ -4733,11 +4634,10 @@ elseif e.head == :try
     end
     Expr(:try, walked...)
 elseif e.head in (:kw, :(=))
-    sig = _method_signature(e.args[1])
-    if !isnothing(sig)
+    if !isnothing(_method_call(e.args[1]))
         # Local method definition `f(x) = …` (also `f(x)::T = …`, `f(x) where T = …`):
         # `f` is local in the enclosing scope, `f` and the params in the body.
-        Expr(e.head, e.args[1], walk_rhs.(e.args[2:end]; locals=_bind_local_method!(locals, sig), properties, lnn)...)
+        _walk_local_method(e.head, e.args...; locals, properties, lnn)
     else
         # Warn if assigning to a property name inside a block — likely intended as local
         lhs = e.args[1]
@@ -4748,7 +4648,7 @@ elseif e.head in (:kw, :(=))
                 error("Assignment to `$s` in a property RHS shadows property `$s`$loc. This writes to the property cache, not a local variable. Declare it with `local $s` (or `local $s = ...`) or use `let $s = ...` to make it a local.")
             end
         end
-        Expr(e.head, _walk_assign_target(lhs; locals, properties, lnn),
+        Expr(e.head, _map_target(a -> walk_rhs(a; locals, properties, lnn), lhs),
             walk_rhs.(e.args[2:end]; locals, properties, lnn)...)
     end
 elseif e.head == :quote
@@ -4915,15 +4815,7 @@ const _OK_SHORT_NAMES = Set{Symbol}([
 # Forwarded inline-child props have `rhs == __parent__.x`, courtesy of the
 # `(;a, b) = __parent__` destructure inserted by the inline-include desugar.
 # Filter them out of struct-level lints — they're scoped views, not owned.
-_is_forwarded(rhs::Expr) = rhs.head === :. && length(rhs.args) == 2 &&
-                            rhs.args[1] === :__parent__
-_is_forwarded(::Any) = false
-
-# Dunders auto-injected by DO machinery — never user-state. Only `__parent__`
-# is DO's (children get a `__parent__ = nothing` prepend); `__prefix__`,
-# `__req__`, and `__route__` were HTMXObjects' and had leaked in here — removed
-# 2026-07-07 (user directive). HTMXObjects owns those on its own side now.
-const _AUTO_DUNDERS = Set([:__parent__])
+_is_forwarded(rhs) = _parent_alias(rhs) !== nothing
 
 # --- Per-property checks ---------------------------------------------------
 
@@ -4933,18 +4825,9 @@ const _AUTO_DUNDERS = Set([:__parent__])
 # either `__self__.<name>` (the common rewrite) or the bare `<name>` (when
 # inside a non-shadowed scope; rare since walk_rhs rewrites those too).
 # Returns the list of (callee_name, original_ref_callee_expr) hits.
-_bracket_ip_callee(::Any) = nothing
-function _bracket_ip_callee(e::Symbol)
-    # bare sibling name in a `[...]`; resolved by caller against prop_names
-    e
-end
-function _bracket_ip_callee(e::Expr)
-    if e.head === :. && length(e.args) == 2 &&
-            e.args[1] === :__self__ && e.args[2] isa QuoteNode &&
-            e.args[2].value isa Symbol
-        return e.args[2].value::Symbol
-    end
-    nothing
+function _bracket_ip_callee(e)
+    root, names = _dot_chain(e)
+    isempty(names) ? root : root === :__self__ && length(names) == 1 ? only(names) : nothing
 end
 
 _scan_bracket_ip!(_, _, _) = nothing
@@ -4959,10 +4842,8 @@ function _scan_bracket_ip!(hits::Vector{Symbol}, e::Expr, prop_names)
 end
 
 function _check_bracket_ip_access!(msgs, type, name::Symbol, info, prop_names, indexed_names)
-    info.rhs === nothing && return
-    info.rhs isa Expr || return
     hits = Symbol[]
-    _scan_bracket_ip!(hits, info.rhs, prop_names)
+    _scan_bracket_ip!(hits, _declared_code(info), prop_names)
     isempty(hits) && return
     seen = Set{Symbol}()
     for callee in hits
@@ -4976,20 +4857,8 @@ function _check_bracket_ip_access!(msgs, type, name::Symbol, info, prop_names, i
 end
 
 function _check_cryptic_arg_names!(msgs, type, name::Symbol, info)
-    isempty(info.indices) && return
-    bad = String[]
-    for idx in info.indices
-        Meta.isexpr(idx, :parameters) && continue
-        a = idx
-        Meta.isexpr(a, :kw) && (a = a.args[1])
-        Meta.isexpr(a, :(::)) && (a = a.args[1])
-        a isa Symbol || continue
-        s = String(a)
-        startswith(s, "_") && continue
-        length(s) >= 4 && continue
-        a in _OK_SHORT_NAMES && continue
-        push!(bad, s)
-    end
+    bad = String[string(a) for a in _positional_names(info.indices)
+        if !startswith(String(a), "_") && length(String(a)) < 4 && a ∉ _OK_SHORT_NAMES]
     isempty(bad) && return
     short = "cryptic arg name(s): " * join(map(s -> "`$s`", bad), ", ")
     long  = "Property `$type.$name(…)` has cryptic parameter name(s) $(join(map(s -> "`$s`", bad), ", ")). Indexed-property args are public API (URLs, IP cache keys, call sites) and must communicate intent. Rename to meaningful English names — `posterior_name` not `pn`, `dataframe` not `df`, `value` not `x`. Single-letter names belong in tight algorithmic locals, not declared signatures."
@@ -5000,11 +4869,11 @@ function _check_no_self_access!(msgs, type, name::Symbol, info, prop_names,
                                 bound_siblings, bound)
     isempty(info.indices) && return
     isempty(info.macros) || return
-    info.rhs === nothing && return
-    _contains_call(info.rhs) || return
-    _contains_self_ref(info.rhs) && return
-    _contains_bare_prop_ref(info.rhs, prop_names) && return
-    args = _ip_positional_args(info.indices)
+    code = _declared_code(info)
+    _contains_call(code) || return
+    _contains_self_ref(code) && return
+    _contains_bare_prop_ref(code, prop_names) && return
+    args = _positional_names(info.indices)
     argstr = join(string.(args), ", ")
     if !isempty(bound_siblings)
         slist   = join(map(s -> "`$s`", bound_siblings), ", ")
@@ -5019,15 +4888,10 @@ end
 
 function _check_trivial_cached_wrapper!(msgs, type, name::Symbol, info)
     Symbol("@cached") in info.macros || return
-    rhs = info.rhs
-    Meta.isexpr(rhs, :call) || return
-    prop_arg_names = Symbol[]
-    for idx in info.indices
-        Meta.isexpr(idx, :parameters) && continue
-        a = idx
-        Meta.isexpr(a, :(::)) && (a = a.args[1])
-        a isa Symbol && push!(prop_arg_names, a)
-    end
+    # The body of `f(x) = g(x)` is a block around the call.
+    body = _statements(info.rhs)
+    length(body) == 1 && Meta.isexpr(body[1], :call) || return
+    rhs = body[1]
     call_args = Symbol[]
     for a in rhs.args[2:end]
         Meta.isexpr(a, :parameters) && continue
@@ -5036,7 +4900,7 @@ function _check_trivial_cached_wrapper!(msgs, type, name::Symbol, info)
         sym isa Symbol || return
         push!(call_args, sym)
     end
-    prop_arg_names == call_args || return
+    _positional_names(info.indices) == call_args || return
     callee = rhs.args[1]
     short = "thin @cached wrapper around `$callee(…)`"
     long  = "`@cached $type.$name(…)` is a thin wrapper around `$callee(…)` — body is one call passing the same args. Inline `$callee`'s body into the @cached property, or drop the wrapper and have callers `@cached`-call `$callee` directly. The current shape is doing both."
@@ -5056,14 +4920,7 @@ end
 # --- Per-struct checks ----------------------------------------------------
 
 function _check_singleton_struct!(msgs, type, oproperties)
-    user = []
-    for (n, info) in oproperties
-        n in _AUTO_DUNDERS && continue
-        s = String(n)
-        startswith(s, "_tuple_") && continue
-        n === :__hash_fields__ && continue
-        push!(user, (n, info))
-    end
+    user = [declaration for declaration in oproperties if !_print_struct_skip(type, first(declaration))]
     length(user) == 1 || return
     (only_name, only_info) = first(user)
     advice = only_info.indexed ?
@@ -5074,24 +4931,21 @@ function _check_singleton_struct!(msgs, type, oproperties)
     push!(msgs, LintMessage(type, nothing, :warn, short, long, only_info.lnn))
 end
 
-function _check_repeated_prefix!(msgs, type, oproperties)
-    own_names = Symbol[n for (n, info) in oproperties if !_is_forwarded(info.rhs)]
-    name_set = Set(own_names)
-    by_prefix = Dict{String, Vector{Symbol}}()
-    for n in own_names
-        s = String(n)
-        startswith(s, "__") && endswith(s, "__") && continue
-        startswith(s, "_tuple_") && continue
-        underscore = findfirst(==('_'), s)
-        isnothing(underscore) && continue
-        underscore == 1       && continue
-        prefix = s[1:underscore-1]
-        push!(get!(by_prefix, prefix, Symbol[]), n)
+# The names sharing what stands before their first underscore, for two or more.
+function _prefix_groups(names)
+    groups = OrderedDict{String,Vector{Symbol}}()
+    for name in names
+        prefix = first(split(String(name), '_'; limit=2))
+        isempty(prefix) || prefix == String(name) || push!(get!(() -> Symbol[], groups, prefix), name)
     end
-    for (prefix, group) in by_prefix
-        length(group) >= 2 || continue
+    filter!(((_, group),) -> length(group) >= 2, groups)
+end
+
+function _check_repeated_prefix!(msgs, type, oproperties)
+    names = Symbol[n for (n, _) in oproperties]
+    for (prefix, group) in _prefix_groups(names)
         members = join(map(g -> "`$g`", group), ", ")
-        if Symbol(prefix) in name_set
+        if Symbol(prefix) in names
             short = "$(length(group)) `$(prefix)_*` siblings ($members) + bare `$prefix` — fold into it (`@struct`/`@include` body)"
             long  = "`$type` has $(length(group)) properties named `$(prefix)_*` ($(join(group, ", "))) AND a bare `$prefix` property. Move the `$(prefix)_*` members INTO `$prefix` as bare suffixes (`$type.$prefix.<suffix>`). Use `@struct $prefix = begin …end` for data, `@include $prefix = begin …end` for routes."
             push!(msgs, LintMessage(type, nothing, :error, short, long, nothing))
@@ -5103,19 +4957,11 @@ function _check_repeated_prefix!(msgs, type, oproperties)
     end
 end
 
-function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, parent_map, wc_cache)
-    by_sig = Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
+function _check_shared_arg_signature!(msgs, type, oproperties, tree)
+    by_sig = OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
     info_of = Dict{Symbol, Any}()
     for (name, info) in oproperties
-        _is_forwarded(info.rhs) && continue
-        isempty(info.indices) && continue
-        sig = Symbol[]
-        for idx in info.indices
-            Meta.isexpr(idx, :parameters) && continue
-            a = idx
-            Meta.isexpr(a, :(::)) && (a = a.args[1])
-            a isa Symbol && push!(sig, a)
-        end
+        sig = _positional_names(info.indices)
         isempty(sig) && continue
         push!(get!(by_sig, Tuple(sig), Symbol[]), name)
         info_of[name] = info
@@ -5130,8 +4976,7 @@ function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, pa
         # name the actual upstream keys.
         upstream = Set{Symbol}()
         for member in group
-            wc = _print_struct_worst_case(types_in_tree, parent_map, type,
-                                          member, info_of[member], wc_cache)
+            wc = _worst_case(tree, type, member, info_of[member])
             wc !== nothing && wc[1] === :bound && union!(upstream, wc[2])
         end
         # Args themselves aren't in the bound (only caller scope is), so
@@ -5150,15 +4995,7 @@ function _check_shared_arg_signature!(msgs, type, oproperties, types_in_tree, pa
             "`$type` has $(length(group)) indexed properties sharing the `($argstr)` signature: $(join(group, ", ")). Their worst-case bound includes $upstr, meaning every call site computes `($argstr)` from those upstream identities. Folding into `@struct shared($argstr)` just shifts the redundancy. Refactor the IPs to key on the upstream identities ($upstr) directly so callers don't have to thread the derived values through." :
             "`$type` has $(length(group)) indexed properties sharing the `($argstr)` signature: $(join(group, ", ")). Worst-case bound is empty — callers pass `($argstr)` without additional scope contributions, so they're independent identities. `@struct shared($argstr) = begin …end` is the right fold; the IP bodies become bare members."
         push!(msgs, LintMessage(type, nothing, severity, short, long, nothing))
-        by_prefix = Dict{String, Vector{Symbol}}()
-        for n in group
-            s = String(n)
-            underscore = findfirst(==('_'), s)
-            (isnothing(underscore) || underscore == 1) && continue
-            push!(get!(by_prefix, s[1:underscore-1], Symbol[]), n)
-        end
-        for (prefix, sub) in by_prefix
-            length(sub) >= 2 || continue
+        for (prefix, sub) in _prefix_groups(group)
             sub_members = join(map(g -> "`$g`", sub), ", ")
             short_e = derived ?
                 "$(length(sub)) IPs share `($argstr)` AND `$(prefix)_*` ($sub_members) — args derived from $upstr; refactor to key on those upstream identities, possibly via `@struct $prefix($(join(upnames, ", "))) = begin … end`" :
@@ -5177,15 +5014,11 @@ end
 # `@param`s, IP positional args along the parent chain). Anything outside
 # that scope means the IP is reaching across the tree.
 
-function _check_hierarchical_placement!(msgs, types_in_tree, parent_map, type, name, info, wc_cache)
-    isempty(_ip_positional_args(info.indices)) && return
-    wc = _print_struct_worst_case(types_in_tree, parent_map, type, name, info, wc_cache)
+function _check_hierarchical_placement!(msgs, tree, type, name, info)
+    wc = _worst_case(tree, type, name, info)
     (wc === nothing || wc[1] !== :bound) && return
     bound = wc[2]
-    scope = _enclosing_scope(type, parent_map)
-    for a in _ip_positional_args(info.indices)
-        push!(scope, a)
-    end
+    scope = union!(_enclosing_scope(tree, type), _positional_names(info.indices))
     misplaced = filter(n -> n ∉ scope, bound)
     isempty(misplaced) && return
     nlist = join(map(n -> "`$n`", misplaced), ", ")
@@ -5201,125 +5034,18 @@ end
 # arg `i` is constant across callers — drop it and have the IP body read
 # the value directly.
 
-# Membership test for the `meta(T)` introspection vector — replaces the
-# `haskey(cprops, name)` dict lookups that were correct when `meta(T)` was a
-# `Dict`. With the per-declaration vector, duplicates are preserved but a
-# membership check still only cares whether the name appears at all.
-_cprops_has(cprops, name::Symbol) = any(p -> first(p) === name, cprops)
-
-# Collect all `target(args…)` call sites in `expr` matching `_has_call_to`'s
-# rules; return Vector of positional-arg expression lists (one per call).
-function _collect_call_args!(out::Vector{Vector{Any}}, expr, target::Symbol, cprops)
-    expr isa Expr || return
-    if Meta.isexpr(expr, :call) && length(expr.args) >= 1
-        callee = expr.args[1]
-        match = false
-        if callee === target
-            match = cprops !== nothing && _cprops_has(cprops, target)
-        elseif Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode &&
-               callee.args[2].value === target
-            root = _dot_chain_root(callee.args[1])
-            match = root !== nothing &&
-                    (root === :__self__ || root === :__parent__ || root === :__appdata__ ||
-                     (cprops !== nothing && _cprops_has(cprops, root)))
-        end
-        if match
-            args = Any[]
-            for a in expr.args[2:end]
-                Meta.isexpr(a, :parameters) && continue   # drop kwargs
-                push!(args, a)
-            end
-            push!(out, args)
-        end
-    end
-    for a in expr.args
-        _collect_call_args!(out, a, target, cprops)
-    end
-end
-
-_collect_call_args(expr, target, cprops) =
-    (out = Vector{Vector{Any}}(); _collect_call_args!(out, expr, target, cprops); out)
-
-# Inverted call index: walk every property body in the tree once and bucket
-# call sites by callee target. Replaces N×P walks (one per IP target) with
-# a single pass; lookups for `_check_redundant_args!` are O(1).
-function _build_call_index(types_in_tree)
-    out = Dict{Symbol, Vector{Tuple{Type,Symbol,Vector{Any}}}}()
-    for U in types_in_tree
-        uprops = try meta(U) catch; nothing end
-        uprops === nothing && continue
-        for (uname, uinfo) in uprops
-            uinfo.rhs === nothing && continue
-            _index_calls!(out, uinfo.rhs, uprops, U, uname)
-        end
-    end
-    out
-end
-
-function _index_calls!(out, expr, cprops, caller_T::Type, caller_prop::Symbol)
-    expr isa Expr || return
-    if Meta.isexpr(expr, :call) && length(expr.args) >= 1
-        callee = expr.args[1]
-        target = nothing
-        if callee isa Symbol
-            cprops !== nothing && _cprops_has(cprops, callee) && (target = callee)
-        elseif Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode
-            potential = callee.args[2].value
-            root = _dot_chain_root(callee.args[1])
-            if root !== nothing &&
-               (root === :__self__ || root === :__parent__ || root === :__appdata__ ||
-                (cprops !== nothing && _cprops_has(cprops, root)))
-                target = potential
-            end
-        end
-        if target isa Symbol
-            args = Any[]
-            for a in expr.args[2:end]
-                Meta.isexpr(a, :parameters) && continue
-                push!(args, a)
-            end
-            push!(get!(out, target,
-                       Vector{Tuple{Type,Symbol,Vector{Any}}}()),
-                  (caller_T, caller_prop, args))
-        end
-    end
-    for a in expr.args
-        _index_calls!(out, a, cprops, caller_T, caller_prop)
-    end
-end
-
 # Normalize a `__self__.X…` / `__parent__[.__parent__]*.X…` dot chain to
-# `(BaseType, :a, :b, ...)` where BaseType is reached by walking parent_map
-# off `caller_T` once per leading `__parent__`. Returns `nothing` for any
-# other shape so callers fall back to comparing the raw `Expr`.
-function _normalize_dot_chain(expr, caller_T::Type, parent_map)
-    accessors = Symbol[]
-    cur = expr
-    while Meta.isexpr(cur, :., 2) && cur.args[2] isa QuoteNode &&
-          cur.args[2].value isa Symbol
-        pushfirst!(accessors, cur.args[2].value)
-        cur = cur.args[1]
+# `(BaseType, :a, :b, ...)`, where BaseType is reached by climbing the tree from
+# `T` once per leading `__parent__`. Any other expression stays as it is.
+function _normalize_arg(expr, T::Type, tree)
+    root, names = _dot_chain(expr)
+    root === :__parent__ && pushfirst!(names, :__parent__)
+    root in (:__self__, :__parent__) || return expr
+    while !isempty(names) && first(names) === :__parent__
+        popfirst!(names)
+        T = first(get(tree.parents, (T,), (T,)))
     end
-    cur isa Symbol || return nothing
-    root = cur
-    base_T = caller_T
-    if root === :__parent__
-        base_T = haskey(parent_map, caller_T) ? parent_map[caller_T][1] : caller_T
-        while !isempty(accessors) && accessors[1] === :__parent__
-            popfirst!(accessors)
-            base_T = haskey(parent_map, base_T) ? parent_map[base_T][1] : base_T
-        end
-    elseif root === :__self__
-        base_T = caller_T
-    else
-        return nothing
-    end
-    (base_T, accessors...)
-end
-
-function _normalize_arg(expr, caller_T::Type, parent_map)
-    r = _normalize_dot_chain(expr, caller_T, parent_map)
-    r === nothing ? expr : r
+    (T, names...)
 end
 
 _show_normalized(v::Tuple) = isempty(v[2:end]) ? string(nameof(v[1])) :
@@ -5332,80 +5058,40 @@ _show_normalized(v) = string(v)
 # `__appdata__.X` comes from a single non-root subtree, X is misplaced —
 # move it under that subtree's data domain.
 
-function _appdata_top_field(expr)
-    expr isa Expr || return nothing
-    cur = expr
-    accessors = Symbol[]
-    while Meta.isexpr(cur, :., 2) && cur.args[2] isa QuoteNode &&
-          cur.args[2].value isa Symbol
-        pushfirst!(accessors, cur.args[2].value)
-        cur = cur.args[1]
-    end
-    cur === :__appdata__ || return nothing
-    isempty(accessors) ? nothing : accessors[1]
-end
-
-function _collect_appdata_refs!(out::Set{Symbol}, expr)
-    expr isa Expr || return
-    field = _appdata_top_field(expr)
-    field !== nothing && push!(out, field)
-    for a in expr.args
-        _collect_appdata_refs!(out, a)
-    end
-end
-
-function _ancestor_chain(T, parent_map)
+function _ancestor_chain(T::Type, tree)
     chain = Type[T]
-    cur = T
-    while haskey(parent_map, cur)
-        cur = parent_map[cur][1]
-        push!(chain, cur)
+    while haskey(tree.parents, (last(chain),))
+        push!(chain, first(tree.parents[(last(chain),)]))
     end
     chain
 end
 
-function _lca_of(types, parent_map)
-    isempty(types) && return nothing
-    types_arr = collect(types)
-    chains = [_ancestor_chain(T, parent_map) for T in types_arr]
-    common = reduce(intersect, [Set(c) for c in chains])
-    isempty(common) && return nothing
-    for T in chains[1]
-        T in common && return T
-    end
-    nothing
-end
+# The innermost type whose subtree holds all of `types`; `intersect` keeps the order
+# of the first chain.
+_lca_of(types, tree) = first(mapreduce(T -> _ancestor_chain(T, tree), intersect, types))
 
-function _check_appdata_placement!(msgs, root::Type, types_in_tree, parent_map)
+function _check_appdata_placement!(msgs, tree)
+    root = first(tree.types)
     appdata_T = _walk_nested_type(root, :__appdata__)
     appdata_T === nothing && return
-    appdata_props = try meta(appdata_T) catch; nothing end
-    appdata_props === nothing && return
     # For each AppData property name, collect set of types whose property
     # bodies reference `__appdata__.<name>` (directly or via destructure).
     callers_of = Dict{Symbol, Set{Type}}()
-    for U in types_in_tree
+    for U in tree.types
         U === appdata_T && continue
-        uprops = try meta(U) catch; nothing end
-        uprops === nothing && continue
-        for (_, uinfo) in uprops
-            uinfo.rhs === nothing && continue
-            refs = Set{Symbol}()
-            _collect_appdata_refs!(refs, uinfo.rhs)
-            for r in refs
-                push!(get!(callers_of, r, Set{Type}()), U)
-            end
+        for (_, info) in _declaration_properties(U), read in _member_reads!(Set{Symbol}(), _declared_code(info), (:__appdata__,))
+            push!(get!(callers_of, read, Set{Type}()), U)
         end
     end
-    for (name, info) in appdata_props
+    for (name, info) in _declaration_properties(appdata_T)
         # Only flag structural sub-trees (registered nested types) — primitive
         # config like `server_id::Int = …` doesn't have a "data domain" to move
         # under.
         _walk_nested_type(appdata_T, name) === nothing && continue
         callers = get(callers_of, name, Set{Type}())
         isempty(callers) && continue
-        lca = _lca_of(callers, parent_map)
-        (lca === nothing || lca === root) && continue
+        lca = _lca_of(callers, tree)
+        lca === root && continue
         ncallers = length(callers)
         short = "only referenced from `$(nameof(lca))`'s subtree ($(ncallers) caller$(ncallers == 1 ? "" : "s")) — move under that domain instead of `__appdata__` top"
         long  = "Property `$(nameof(appdata_T)).$name` is at the `__appdata__` top level but every reference goes through types under `$(nameof(lca))`'s subtree. Move it into `$(nameof(lca))`'s data domain (e.g. as a property of a paired data type) so placement matches actual usage."
@@ -5413,27 +5099,22 @@ function _check_appdata_placement!(msgs, root::Type, types_in_tree, parent_map)
     end
 end
 
-function _check_redundant_args!(msgs, call_index, parent_map, type, name::Symbol, info)
-    pos = _ip_positional_args(info.indices)
-    isempty(pos) && return
-    sites = get(call_index, name, Vector{Tuple{Type,Symbol,Vector{Any}}}())
-    all_caller_args = Vector{Vector{Any}}()
-    for (cT, cp, argset) in sites
-        (cT === type && cp === name) && continue
-        push!(all_caller_args,
-              Any[_normalize_arg(a, cT, parent_map) for a in argset])
-    end
+function _check_redundant_args!(msgs, tree, type, name::Symbol, info)
+    positional = map(_signature_argument, first(_split_signature(info.indices)))
+    all_caller_args = [Any[_normalize_arg(a, cT, tree) for a in argset]
+        for (cT, cp, argset) in get(tree.calls, name, ()) if !(cT === type && cp === name)]
     isempty(all_caller_args) && return
     redundant = Tuple{Symbol,Any}[]
-    for i in eachindex(pos)
+    for (i, argument) in enumerate(positional)
+        (argument.name === nothing || argument.vararg) && continue
         all(length(a) >= i for a in all_caller_args) || continue
         vals = [a[i] for a in all_caller_args]
         all(v -> v == vals[1], vals) || continue
         # Only flag if the value is addressable from the IP's own scope
-        # (i.e. `_normalize_dot_chain` resolved it to (BaseType, accessors...)).
+        # (i.e. `_normalize_arg` resolved it to (BaseType, accessors...)).
         # Raw Symbols / Exprs are caller-locals — IP body can't read them.
         vals[1] isa Tuple || continue
-        push!(redundant, (pos[i], vals[1]))
+        push!(redundant, (argument.name, vals[1]))
     end
     isempty(redundant) && return
     parts = ["`$n` always passed `$(_show_normalized(v))`" for (n, v) in redundant]
@@ -5452,12 +5133,10 @@ end
 # Group IPs at the SAME scope by bound; if 2+ share a bound, they likely
 # belong in one inline child keyed on that shared identity.
 
-function _check_identical_bound_siblings!(msgs, bound_groups, types_in_tree, parent_map)
-    for (T, by_bound) in bound_groups
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        scope = _enclosing_scope(T, parent_map)
-        for (bound, group) in by_bound
+function _check_identical_bound_siblings!(msgs, bound_groups, tree)
+    for T in tree.types
+        scope = _enclosing_scope(tree, T)
+        for (bound, group) in bound_groups[T]
             length(group) >= 2 || continue
             # Fire only when the shared bound represents a real upstream
             # identity — i.e. extend BEYOND the type's local scope. Empty
@@ -5491,64 +5170,52 @@ no side effects, no logging. `print_structure(T)` calls this internally and
 weaves the messages inline. Callers wanting CI-style output can iterate the
 returned vector themselves.
 """
-function analyze_structure(T::Type)
+analyze_structure(T::Type) = _analyze_structure(_TypeTree(T))
+function _analyze_structure(tree)
     msgs = LintMessage[]
-    types_in_tree = _all_types_in_tree(T)
-    parent_map    = _build_parent_map(T)
-    wc_cache      = _WCCache()
-    bound_groups  = _bound_groups(types_in_tree, parent_map, wc_cache)
-    call_index    = _build_call_index(types_in_tree)
+    bound_groups = _bound_groups(tree)
 
-    for U in types_in_tree
-        props = try meta(U) catch; nothing end
-        props === nothing && continue
-        oproperties = collect(props)
-        prop_names  = Set(first(p) for p in props)
+    for U in tree.types
+        oproperties = _declaration_properties(U)
+        prop_names  = Set{Symbol}(n for (n, _) in oproperties)
         indexed_names = Set{Symbol}(n for (n, info) in oproperties if info.indexed)
-        type_bound  = get(bound_groups, U, Dict{Tuple{Vararg{Symbol}},Vector{Symbol}}())
 
         # Per-property
         for (n, info) in oproperties
-            siblings, bound = _siblings_in_bound(type_bound, n)
+            siblings, bound = _siblings_in_bound(bound_groups[U], n)
             _check_cryptic_arg_names!(msgs, U, n, info)
             _check_no_self_access!(msgs, U, n, info, prop_names, siblings, bound)
             _check_trivial_cached_wrapper!(msgs, U, n, info)
             _check_mmap_cached_conflict!(msgs, U, n, info)
-            _check_hierarchical_placement!(msgs, types_in_tree, parent_map, U, n, info, wc_cache)
-            _check_redundant_args!(msgs, call_index, parent_map, U, n, info)
+            _check_hierarchical_placement!(msgs, tree, U, n, info)
+            _check_redundant_args!(msgs, tree, U, n, info)
             _check_bracket_ip_access!(msgs, U, n, info, prop_names, indexed_names)
         end
 
         # Struct-level (skip forwarded entries from singleton/prefix views)
-        own = [n => info for (n, info) in oproperties
-               if info.rhs === nothing || !_is_forwarded(info.rhs)]
+        own = [n => info for (n, info) in oproperties if !_is_forwarded(info.rhs)]
         _check_singleton_struct!(msgs, U, own)
         _check_repeated_prefix!(msgs, U, own)
-        _check_shared_arg_signature!(msgs, U, own, types_in_tree, parent_map, wc_cache)
+        _check_shared_arg_signature!(msgs, U, own, tree)
     end
 
-    _check_identical_bound_siblings!(msgs, bound_groups, types_in_tree, parent_map)
-    _check_appdata_placement!(msgs, T, types_in_tree, parent_map)
+    _check_identical_bound_siblings!(msgs, bound_groups, tree)
+    _check_appdata_placement!(msgs, tree)
     msgs
 end
 
-# bond_groups: Type → Dict{bound::Tuple → group::Vector{Symbol}}.
-# Computed once per analyze pass; reused by both `_check_no_self_access!`
-# (to name same-bound siblings in its message) and
+# Type → bound → the IPs sharing it. Computed once per analyze pass; reused by
+# both `_check_no_self_access!` (to name same-bound siblings in its message) and
 # `_check_identical_bound_siblings!` (for cluster emission).
-function _bound_groups(types_in_tree, parent_map, wc_cache=_WCCache())
-    out = Dict{Type, Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}}()
-    for T in types_in_tree
-        props = try meta(T) catch; nothing end
-        props === nothing && continue
-        by_bound = Dict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
-        for (name, info) in props
-            isempty(_ip_positional_args(info.indices)) && continue
-            wc = _print_struct_worst_case(types_in_tree, parent_map, T, name, info, wc_cache)
+function _bound_groups(tree)
+    out = Dict{Type, OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}}()
+    for T in tree.types
+        by_bound = out[T] = OrderedDict{Tuple{Vararg{Symbol}}, Vector{Symbol}}()
+        for (name, info) in _declaration_properties(T)
+            wc = _worst_case(tree, T, name, info)
             (wc === nothing || wc[1] !== :bound) && continue
-            push!(get!(by_bound, Tuple(wc[2]), Symbol[]), name)
+            push!(get!(() -> Symbol[], by_bound, Tuple(wc[2])), name)
         end
-        out[T] = by_bound
     end
     out
 end
@@ -5954,7 +5621,6 @@ elseif Meta.isexpr(x, :kw)
 elseif Meta.isexpr(x, (:tuple, :parameters, :(...)))
     extractnames(x.args)
 else
-    dump(x)
     error("Don't know how to handle $x")
 end
 # Make a built call valid: its keyword block goes first, wherever arguments were spliced.
@@ -5985,30 +5651,38 @@ end
 _resolve_macro_name(m::GlobalRef) = m.name
 _resolve_macro_name(m) = m
 
-# Property names introduced by an `arg`'s LHS — bare symbols, typed
-# fields, and tuple destructures. Inline structs and other shapes
-# contribute none. Used to assemble `parent_props` in `dynamicstruct`.
-_collect_lhs_names(::Any) = ()
-_collect_lhs_names(lhs::Symbol) = (lhs,)
-_collect_lhs_names(lhs::Expr) =
-    Meta.isexpr(lhs, :tuple) ? Tuple(_collect_destructure_names(lhs)) : ()
+# The property names one statement of a struct body declares, whatever marks, types,
+# indexes or destructures them; an inline struct declares its own name (`struct Name`)
+# or the one it is assigned to. A `__self__` member method declares none: it is an
+# ordinary Julia method with no `compute_property` behind it, so a bare
+# `name(__parent__, …)` in an inline child has to reach the method, as in the parent's
+# own bodies (snag member-method-ca-f20fb4ef). `methods=true` names it too, for asking
+# what an inline child calls its own. `@options` describes a parameter declared
+# elsewhere, so it declares none either.
+_declared_names(::Any; methods=false) = Symbol[]
+_declared_names(name::Symbol; methods=false) = Symbol[name]
+function _declared_names(statement::Expr; methods=false)
+    while Meta.isexpr(statement, :macrocall)
+        _resolve_macro_name(statement.args[1]) === Symbol("@options") && return Symbol[]
+        statement = statement.args[end]
+    end
+    Meta.isexpr(statement, :struct) && return _declared_names(statement.args[2])
+    if Meta.isexpr(statement, (:(=), :function))
+        statement = statement.args[1]
+        isnothing(_detect_inline_method_lhs(statement)) ||
+            return methods ? _declared_names(_method_call(statement).args[1]) : Symbol[]
+    end
+    # The annotation wraps the call (`name(args)::T`), so it goes before the index.
+    Meta.isexpr(statement, :(::)) && (statement = statement.args[1])
+    Meta.isexpr(statement, (:call, :ref)) && (statement = statement.args[1])
+    statement isa Symbol || Meta.isexpr(statement, :tuple) ? _destructured_names(statement) : Symbol[]
+end
 
 # Render a stored docstring back to a String for the auto-generated
 # property listing. Strings pass through; anything else (an `Expr` from
 # string interpolation) gets `show_unquoted` to recover the source.
 _doc_to_string(doc::AbstractString) = doc
 _doc_to_string(doc) = sprint(Base.show_unquoted, doc)
-
-# Build the extraction RHS for one member of a destructuring assignment.
-# Symbol source → `extract_from.source`; integer index → `extract_from[i]`.
-_extract_member(extract_from, source::Symbol) = Expr(:., extract_from, QuoteNode(source))
-_extract_member(extract_from, source) = :($extract_from[$source])
-
-# Replace `LineNumberNode` markers in a block with `lnn` (used by
-# `setlnn` to rewrite line tags onto user-supplied locations); leave
-# everything else untouched.
-_replace_lnn(::LineNumberNode, lnn) = lnn
-_replace_lnn(x, _) = x
 
 # Property-macro accumulator: doc / cache_version / macros are the
 # pieces of state the body-args parser threads through the
@@ -6126,115 +5800,121 @@ function _shadowed_lhs(lhs::Expr, properties, locals)
     out
 end
 
-# An assignment target with its reads walked. A bound name stays as it is; the
-# container of a field or index target (`a.b = …`, `a[i] = …`) and a type
-# annotation (`x::T = …`) are reads, walked at any depth of a destructuring
-# (`a.b, c[i] = …`, `(a.b, (c, d...)) = …`).
-_walk_assign_target(lhs; kwargs...) = lhs
-_walk_assign_target(lhs::Expr; kwargs...) = _walk_assign_target(Val(lhs.head), lhs; kwargs...)
-_walk_assign_target(::Val, lhs; kwargs...) = lhs
-_walk_assign_target(::Union{Val{:.}, Val{:ref}}, lhs; kwargs...) = walk_rhs(lhs; kwargs...)
-_walk_assign_target(::Union{Val{:tuple}, Val{:...}}, lhs; kwargs...) =
-    Expr(lhs.head, Any[_walk_assign_target(a; kwargs...) for a in lhs.args]...)
-_walk_assign_target(::Val{:(::)}, lhs; kwargs...) = length(lhs.args) == 2 ?
-    Expr(:(::), _walk_assign_target(lhs.args[1]; kwargs...), walk_rhs(lhs.args[2]; kwargs...)) : lhs
+# ── Destructuring declarations ────────────────────────────────────────────────
+#
+# `(a, b) = rhs` and `(; a, b) = rhs` declare a property per name, read from a hidden
+# group property that evaluates `rhs` once.
 
-_collect_leaves(e) = error("unsupported destructuring element: $e")
-_collect_leaves(e::Symbol) = Symbol[e]
-function _collect_leaves(e::Expr)
-    e.head === :(::) && return Symbol[e.args[1]]
-    e.head === :tuple && return mapreduce(_collect_leaves, append!, e.args; init=Symbol[])
-    error("unsupported destructuring element: $e")
+# The `name => field` pairs of a named destructure's element: `a` and `a::T` read the
+# field `a`, `target <= source` reads `source`, and `prefix <= (a, b)` declares
+# `prefixa` and `prefixb`.
+_named_members(a) = error("unsupported destructuring element: $a")
+_named_members(a::Symbol) = [a => a]
+function _named_members(a::Expr)
+    Meta.isexpr(a, :(::), 2) && return _named_members(a.args[1])
+    Meta.isexpr(a, :call, 3) && a.args[1] === :(<=) && a.args[2] isa Symbol ||
+        error("unsupported destructuring element: $a")
+    _, target, source = a.args
+    source isa Symbol && return [target => source]
+    Meta.isexpr(source, :tuple) && all(s -> s isa Symbol, source.args) ||
+        error("unsupported destructuring element: $a")
+    [Symbol(target, field) => field for field in source.args]
 end
-_emit_positional_destructure!(oproperties, docs, elements, source_sym, lnn) = for (i, a) in enumerate(elements)
-    _emit_positional_element!(oproperties, docs, a, i, source_sym, lnn)
+_named_destructure(lhs) = Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) ?
+    reduce(vcat, map(_named_members, lhs.args[1].args); init=Pair{Symbol,Symbol}[]) : nothing
+
+# Every name a (nested) destructuring declares.
+_destructured_names(e) = error("unsupported destructuring element: $e")
+_destructured_names(e::Symbol) = Symbol[e]
+function _destructured_names(e::Expr)
+    Meta.isexpr(e, :(::), 2) && return _destructured_names(e.args[1])
+    Meta.isexpr(e, :tuple) || error("unsupported destructuring element: $e")
+    members = _named_destructure(e)
+    members === nothing ? reduce(vcat, map(_destructured_names, e.args); init=Symbol[]) : first.(members)
 end
-_emit_positional_element!(_, _, a, _, _, _) = error("unsupported destructuring element: $a")
-_emit_positional_element!(oproperties, docs, a::Symbol, i, source_sym, lnn) =
-    _push_positional_leaf!(oproperties, docs, a, i, source_sym, lnn)
-function _emit_positional_element!(oproperties, docs, a::Expr, i, source_sym, lnn)
-    a.head === :(::) && return _push_positional_leaf!(oproperties, docs, a.args[1], i, source_sym, lnn)
-    a.head === :tuple || error("unsupported destructuring element: $a")
-    inner_leaves = _collect_leaves(a)
-    inner_name = Symbol("_tuple_", join(inner_leaves, "_"))
-    inner_locals = Set{Symbol}(inner_leaves); push!(inner_locals, inner_name)
-    push!(oproperties, inner_name => (;lhs=inner_name, macros=Set{Symbol}(), rhs=:($source_sym[$i]), lnn, dependson=Set{Symbol}(), locals=inner_locals, indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-    push!(docs, (inner_name => (nothing, true)))
-    _emit_positional_destructure!(oproperties, docs, a.args, inner_name, lnn)
+
+# The statements of a block; any other expression is one statement.
+_statements(x) = Meta.isexpr(x, :block) ? Any[a for a in x.args if !(a isa LineNumberNode)] : Any[x]
+
+# The code a declaration in `meta(T)` runs, as written: the defaults of its arguments
+# and its body, in one block; `nothing` for a declaration without a body.
+function _declared_code(info)
+    rhs = get(info, :rhs, nothing)
+    rhs === nothing && return nothing
+    code = Expr(:block)
+    _map_defaults(default -> (push!(code.args, default); default), Expr(:tuple, get(info, :indices, ())...))
+    push!(code.args, rhs)
+    code
 end
-function _push_positional_leaf!(oproperties, docs, leaf::Symbol, i, source_sym, lnn)
-    push!(oproperties, leaf => (;lhs=leaf, macros=Set{Symbol}(), rhs=:($source_sym[$i]), lnn, dependson=Set{Symbol}(), locals=Set{Symbol}([leaf]), indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-    push!(docs, (leaf => (nothing, true)))
+
+# Peel `Core.@doc "text"` and then `@fresh` off an inline-struct declaration:
+# `(wrappers, inner)`, outermost first. `_rewrap` puts them back around a rewrite.
+function _peel_struct_wrappers(x)
+    wrappers = Expr[]
+    for (name, minargs) in ("@doc" => 4, "@fresh" => 2)
+        Meta.isexpr(x, :macrocall) && length(x.args) >= minargs &&
+            _resolve_macro_name(x.args[1]) === Symbol(name) || continue
+        push!(wrappers, x)
+        x = x.args[end]
+    end
+    wrappers, x
 end
-# One element of a named-destructure LHS: either a bare Symbol leaf or a
-# `target <= source` rename (Symbol or :tuple source). Anything else is
-# silently ignored — the main parsing loop already errors on bad shapes.
-_collect_destructure_named!(_, _) = nothing
-_collect_destructure_named!(names, a::Symbol) = (push!(names, a); nothing)
-function _collect_destructure_named!(names, a::Expr)
-    a.head === :call && a.args[1] == :(<=) || return nothing
-    _collect_destructure_renamed!(names, a.args[2], a.args[3])
-    nothing
-end
-_collect_destructure_renamed!(_, _, _) = nothing
-_collect_destructure_renamed!(names, target::Symbol, ::Symbol) = (push!(names, target); nothing)
-function _collect_destructure_renamed!(names, target::Symbol, source::Expr)
-    source.head === :tuple || return nothing
-    prefix = string(target)
-    for s in source.args
-        _push_prefixed_name!(names, prefix, s)
+_rewrap(wrappers, x) = foldr((w, inner) -> Expr(:macrocall, w.args[1:end-1]..., inner), wrappers; init=x)
+
+# The first property matching `found` that `name` reads, directly or through others;
+# `nothing` if there is none.
+function _first_dependency(found, dependencies, name)
+    seen = Set{Symbol}()
+    stack = collect(get(dependencies, name, ()))
+    while !isempty(stack)
+        dependency = pop!(stack)
+        dependency in seen && continue
+        push!(seen, dependency)
+        found(dependency) && return dependency
+        append!(stack, get(dependencies, dependency, ()))
     end
     nothing
 end
-_push_prefixed_name!(_, _, _) = nothing
-_push_prefixed_name!(names, prefix, s::Symbol) = (push!(names, Symbol(prefix, s)); nothing)
 
-# Body-loop sibling of the `_collect_destructure_*` family: same per-shape
-# dispatch, but pushes `target => source-or-prefixed-name` pairs into the
-# `members::Vector{Pair{Symbol,Any}}` accumulator the main loop hands to
-# `extract_from`. Replaces the inner `if a isa Symbol … elseif Meta.isexpr(a, :call)
-# && a.args[1] == :(<=) …` arms in the destructure-handling block.
-_emit_named_member!(_, _) = nothing
-_emit_named_member!(members, a::Symbol) = (push!(members, a => a); nothing)
-function _emit_named_member!(members, a::Expr)
-    a.head === :call && a.args[1] == :(<=) || return nothing
-    _emit_renamed_member!(members, a.args[2], a.args[3])
-    nothing
+# A property's declaration record, as `meta(T)` holds it.
+_declaration(lhs, rhs, lnn; macros=Set{Symbol}(), dependson=Set{Symbol}(), locals=Set{Symbol}(),
+             indices=(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing) =
+    (; lhs, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type, doc)
+
+# The group property's name, `_tuple_a_b` for `(a, b)`.
+const _DESTRUCTURE_GROUP = "_tuple_"
+_is_destructure_group(name::Symbol) = startswith(String(name), _DESTRUCTURE_GROUP)
+# Emit the group property of `lhs = rhs` and return its name. `kwargs` are what the
+# declaration's markers set.
+function _emit_destructure_group!(oproperties, docs, lhs, rhs, lnn; doc=nothing, kwargs...)
+    names = _destructured_names(lhs)
+    group = Symbol(_DESTRUCTURE_GROUP, join(names, "_"))
+    push!(oproperties, group => _declaration(group, rhs, lnn; locals=Set{Symbol}((names..., group)), doc, kwargs...))
+    push!(docs, group => (doc, true))
+    group
 end
-_emit_renamed_member!(_, _, _) = nothing
-_emit_renamed_member!(members, target::Symbol, source::Symbol) =
-    (push!(members, target => source); nothing)
-function _emit_renamed_member!(members, target::Symbol, source::Expr)
-    source.head === :tuple || return nothing
-    prefix = string(target)
-    for s in source.args
-        _push_prefixed_member!(members, prefix, s)
+# Emit a property per name `lhs` declares, each read from `source`. A nested tuple is a
+# group of its own.
+function _emit_destructured!(oproperties, docs, lhs, source, lnn)
+    leaf!(name, rhs) = begin
+        push!(oproperties, name => _declaration(name, rhs, lnn; locals=Set{Symbol}((name,))))
+        push!(docs, name => (nothing, true))
     end
-    nothing
-end
-_push_prefixed_member!(_, _, _) = nothing
-_push_prefixed_member!(members, prefix, s::Symbol) =
-    (push!(members, Symbol(prefix, s) => s); nothing)
-
-# Flatten a destructuring LHS to the property names it introduces. Mirrors the
-# main property-parsing loop (`:tuple` branch): positional → per-index leaves
-# (recursing into nested tuples), named → per-member name with `<=` rename and
-# prefix-tuple expansion. Used by `parent_props` collection so inline children
-# auto-forward destructured parent properties the same way as bare ones.
-_collect_destructure_names(lhs) = begin
-    names = Symbol[]
-    Meta.isexpr(lhs, :tuple) || return names
-    named = length(lhs.args) == 1 && Meta.isexpr(lhs.args[1], :parameters)
-    raw_args = named ? lhs.args[1].args : lhs.args
-    if named
-        for a in raw_args
-            _collect_destructure_named!(names, a)
+    members = _named_destructure(lhs)
+    if members !== nothing
+        foreach(((name, field),) -> leaf!(name, Expr(:., source, QuoteNode(field))), members)
+        return
+    end
+    for (i, a) in enumerate(lhs.args)
+        if Meta.isexpr(a, :tuple)
+            group = _emit_destructure_group!(oproperties, docs, a, :($source[$i]), lnn)
+            _emit_destructured!(oproperties, docs, a, group, lnn)
+        else
+            leaf!(only(_destructured_names(a)), :($source[$i]))
         end
-    else
-        append!(names, _collect_leaves(lhs))
     end
-    names
 end
+
 # Name of a single kwarg in a `:parameters` block: bare `Symbol`s are
 # their own name, `Expr(:kw, name, default)` carries the name as
 # `args[1]`, anything else has no name. Per-type methods replace the
@@ -6343,54 +6023,20 @@ function _process_include_externals!(body)
     externals
 end
 
-# Find the call node inside a standard method signature. Julia wraps calls in
-# `:where` and/or `:(::)` for type parameters and return annotations; preserving
-# those wrappers is what lets inline methods support the same signature forms as
-# ordinary methods.
-_inline_method_call(_) = nothing
-function _inline_method_call(sig::Expr)
-    Meta.isexpr(sig, :call) && return sig
-    Meta.isexpr(sig, (:where, :(::))) || return nothing
-    _inline_method_call(sig.args[1])
-end
-
-function _collect_inline_where_params!(params, sig)
-    sig isa Expr || return params
-    if Meta.isexpr(sig, :where)
-        append!(params, sig.args[2:end])
-        _collect_inline_where_params!(params, sig.args[1])
-    elseif Meta.isexpr(sig, :(::))
-        _collect_inline_where_params!(params, sig.args[1])
-        length(sig.args) >= 2 && _collect_inline_where_params!(params, sig.args[2])
-    end
-    params
-end
-
 # Detect an inline-method signature carrying `__self__` (short or long form,
 # with `where` clauses, return annotations, qualified function names such as
 # `Base.show`, and `__self__` at any positional index). Returns the original
-# signature plus the argument metadata needed for body walking, or `nothing`
-# when this isn't a method-shaped definition with a positional `__self__`.
+# signature and where its `__self__` is, or `nothing` when this isn't a
+# method-shaped definition with a positional `__self__`.
 _detect_inline_method_lhs(_) = nothing
 function _detect_inline_method_lhs(lhs::Expr)
-    call = _inline_method_call(lhs)
+    call = _method_call(lhs)
     isnothing(call) && return nothing
-    where_params = Any[]
-    _collect_inline_where_params!(where_params, lhs)
-    length(call.args) >= 2 || return nothing
-    sig_args = collect(call.args[2:end])
-    self_idx = nothing
-    for (i, a) in enumerate(sig_args)
-        Meta.isexpr(a, :parameters) && continue
-        a_sym = a
-        Meta.isexpr(a_sym, :(::)) && (a_sym = a_sym.args[1])
-        if a_sym === :__self__
-            self_idx = i
-            break
-        end
+    self_idx = findfirst(call.args) do a
+        Meta.isexpr(a, :(::), 2) ? a.args[1] === :__self__ : a === :__self__
     end
-    isnothing(self_idx) && return nothing
-    (; signature=lhs, sig_args, where_params, self_idx)
+    # `args[1]` is the callee: `__self__(…)` is no `__self__` argument.
+    isnothing(self_idx) || self_idx == 1 ? nothing : (; signature=lhs, self_idx)
 end
 
 include("struct_macro.jl")
@@ -6456,10 +6102,7 @@ end
 # A property whose RHS is exactly `__parent__.<name>` — every name an inline
 # child forwards from its parent, and any authored equivalent — is an alias of
 # that parent property.
-_parent_alias(rhs::Expr) =
-    Meta.isexpr(rhs, :., 2) && rhs.args[1] === :__parent__ && rhs.args[2] isa QuoteNode ?
-        rhs.args[2].value : nothing
-_parent_alias(_) = nothing
+_parent_alias(rhs) = _member_read(rhs, (:__parent__,))
 
 # Aliases that stay context-independent when `__parent__` is rebound to
 # `parent_view`, a view of this object's OWN retained parent (`_remount_child`):
@@ -6823,15 +6466,15 @@ function _probe_read(c::MountedThreadsafeDict, probe::_OpaqueProbe, o, name::Sym
     link === nothing ? getproperty(requester, name) : _getorcompute_linked(requester, name, link)
 end
 
-function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol)
+function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol; retry_failed)
     probe = c.probe
     if probe !== nothing
         name in c.opaque && return fetch(_opaque_bare!(probe.requester, name, probe), nothing)
         name in c.invalidated && !(name in _REMOUNT_STATUS_NAMES) && _taint!(probe, name)
-        return fetchproperty(fetch, probe.requester, name)
+        return fetchproperty(fetch, probe.requester, name; retry_failed)
     end
     oc = _OpaqueSubcache(c.namespace, name, o, c.namespace.cache, c)
-    rv = _opaque_get!(oc, name, nothing; fetch=identity)
+    rv = _opaque_get!(oc, name, nothing; fetch=identity, retry_failed)
     fetch(rv, _opaque_status(oc, name))
 end
 
@@ -7151,6 +6794,8 @@ struct PropertyComputationError <: Exception
     kwargs::Tuple  # tuple of pairs
     cause::Any
 end
+_property_error(o, name::Symbol, args::Tuple, kwargs, err, bt=nothing) =
+    PropertyComputationError(string(nameof(typeof(o))), name, args, Tuple(pairs(kwargs)), (err, bt))
 
 """
     unwrap_error(e)
@@ -7206,9 +6851,8 @@ end
 # PropertyComputationError prints its own filtered backtrace via the 2-arg
 # showerror; nested ones must use that path. Otherwise prefer the 3-arg form
 # when a backtrace is available.
-_show_cause(io, err::PropertyComputationError, _bt) = showerror(io, err)
-_show_cause(io, err, ::Nothing) = showerror(io, err)
-_show_cause(io, err, bt) = showerror(io, err, bt)
+_show_cause(io, err, bt) =
+    err isa PropertyComputationError || bt === nothing ? showerror(io, err) : showerror(io, err, bt)
 
 include("structure.jl")
 
@@ -8478,7 +8122,13 @@ function _indexed_role(roles, name::Symbol)
     :derived
 end
 
-_is_dunder(name::Symbol) = (s = String(name); ncodeunits(s) > 4 && startswith(s, "__") && endswith(s, "__"))
+# Reads the Symbol's bytes in place (no `String` allocation); a Symbol is never freed.
+function _is_dunder(name::Symbol)
+    n = sizeof(name)
+    p = Base.unsafe_convert(Ptr{UInt8}, name)
+    n > 4 && unsafe_load(p, 1) == UInt8('_') && unsafe_load(p, 2) == UInt8('_') &&
+        unsafe_load(p, n - 1) == UInt8('_') && unsafe_load(p, n) == UInt8('_')
+end
 
 # The objects a cached value holds, by the rule `sync!` reaches nested objects with: the value
 # itself, the memoized values of a `TrackedDirectory`, or either as an element of an array,

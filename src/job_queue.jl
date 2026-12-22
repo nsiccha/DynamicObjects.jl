@@ -493,11 +493,12 @@ QueuedCall(f; status=nothing) =
 
 _claim!(c::QueuedCall) = (@atomicswap c.claimed = true) === false
 
-function run!(c::QueuedCall)
+run!(c::QueuedCall) = _run_claimed!(c, c.f)
+function _run_claimed!(c::QueuedCall, @nospecialize(f))
     _claim!(c) || return false
     _start_substatus!(c.status)
     outcome = try
-        (true, _as_requested(c.f, c.requester))
+        (true, _as_requested(f, c.requester))
     catch err
         (false, err)
     end

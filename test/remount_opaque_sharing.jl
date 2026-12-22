@@ -47,6 +47,8 @@ _peeks_context(app, n) = (get(getfield(app, :cache).cache, :ctx, :absent), n)
     slow_ctx(n::Int) = (_roq_bump!((:slow_ctx, n)); _roq_gate!(); _reads_context(__self__, n))
     fails(n::Int) = (_roq_bump!((:fails, n)); _fails(__self__, n))
     fails_ctx(n::Int) = (_roq_bump!((:fails_ctx, n)); _fails_after_context(__self__, n))
+    bare_fails = (_roq_bump!(:bare_fails); _fails(__self__, 0))
+    bare_fails_ctx = (_roq_bump!(:bare_fails_ctx); _fails_after_context(__self__, 0))
     peeks(n::Int) = (_roq_bump!((:peeks, n)); _peeks_context(__self__, n))
     @progress polled(key::String) = (_roq_bump!((:polled, key)); _roq_gate!(); _reads_intrinsic(__self__, length(key)))
 end
@@ -261,4 +263,21 @@ put!(ROQ_RELEASE[], nothing)
 done, _ = poll(5)
 @test done === fetch(rv)
 @test roq_calls((:polled, "abc")) == 1
+end
+
+@testitem "polls of a failed opaque property do not restart it" setup=[RemountOpaqueFixtures] begin
+using DynamicObjects
+roq_reset!()
+view = remount(ROQ(); ctx=1)
+poll(name) = try
+    value = fetchproperty((rv, status) -> rv, view, name)
+    value isa Pending ? fetch(value) : value
+catch e
+    DynamicObjects.unwrap_error(e)
+end
+@test all(e -> e isa ArgumentError, [poll(:bare_fails) for _ in 1:4])
+@test roq_calls(:bare_fails) == 1
+# The first poll finds that it reads the request context, the view then computes its own.
+@test all(e -> e isa ArgumentError, [poll(:bare_fails_ctx) for _ in 1:4])
+@test roq_calls(:bare_fails_ctx) <= 2
 end

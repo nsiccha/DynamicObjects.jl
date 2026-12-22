@@ -40,11 +40,9 @@ end
     end
 end
 
-# `_computeproperty` has TWO disk-cache branches — the `__strict__` one that takes
-# a path lock, and the plain one taken when locking is off — and each has its own
-# `compute_property` call passing the resume value. They carry the same collision,
-# so suppressing it in only one leaves a self-named `@cached` property throwing an
-# unsupported-keyword `MethodError` under `__strict__ = false`.
+# With `__strict__ = false` a disk entry is read and written without the path lock.
+# The resume value must be left out there too, or a self-named `@cached` property
+# throws an unsupported-keyword `MethodError`.
 @dynamicstruct struct SelfNamedLooseFixture
     base::String
     @cached dataset(dataset::String) = begin
@@ -131,12 +129,11 @@ o = SelfNamedCachedFixture("/data"; __cache_base__ = base)
 @test CACHED_CALLS[] == 2
 end
 
-@testitem "the non-strict disk-cache branch suppresses it too" setup=[SelfNamedFixtures] begin
+@testitem "it is left out without the path lock too" setup=[SelfNamedFixtures] begin
 using DynamicObjects
 
-# `__strict__ = false` routes through the second `compute_property` call site.
-# It passed the resume kwarg unconditionally, so the first computation died with
-# an unsupported-keyword `MethodError` even though the strict branch was fixed.
+# The unlocked path once passed the resume kwarg unconditionally, so the first
+# computation died with an unsupported-keyword `MethodError`.
 base = mktempdir()
 LOOSE_CALLS[] = 0
 o = SelfNamedLooseFixture("/data"; __cache_base__ = base, __strict__ = false)

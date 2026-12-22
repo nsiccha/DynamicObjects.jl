@@ -18,8 +18,7 @@ Pure data extraction. Renderers turn this into HTML / markdown /
 terminal output.
 """
 function property_source_info(T::Type, prop::Symbol)
-    props = try meta(T) catch; nothing end
-    props === nothing && return nothing
+    applicable(meta, T) || return nothing
     # `metafirst` matches the previous `props[prop]` semantics: if duplicate
     # declarations exist, callers of `property_source_info` get the first.
     info = metafirst(T, prop)
@@ -27,12 +26,8 @@ function property_source_info(T::Type, prop::Symbol)
                                   signature=string(prop),
                                   macros="",
                                   dependson=Symbol[])
-    rhs_string = info.rhs === nothing ? "(no rhs — forwarded/typed property)" :
-                 string(Base.remove_linenums!(deepcopy(info.rhs)))
-    # Julia's own printer renders the captured argument list, keyword block
-    # included (`lookup(key::Symbol; fallback::Int = 0)`); joining the raw
-    # `indices` printed the `:parameters` Expr instead.
-    signature = info.indexed ? string(Expr(:call, info.lhs, info.indices...)) : string(info.lhs)
+    rhs_string = something(_declaration_expression_string(info.rhs), "(no rhs — forwarded/typed property)")
+    signature = _signature_string(info.lhs, info)
     macros = isempty(info.macros) ? "" : join(string.(info.macros), " ") * " "
     # A declaration without an rhs (every fixed field) keeps `dependson =
     # nothing`: there was no body to walk, which reads as "depends on nothing".
@@ -96,8 +91,7 @@ indexed properties and carry no `info.indices`; their parsed shape lives in
 Pure data extraction. See also `property_source_info`.
 """
 function property_signature(T::Type, prop::Symbol)
-    props = try meta(T) catch; nothing end
-    props === nothing && return nothing
+    applicable(meta, T) || return nothing
     # First declaration wins. Multi-verb / duplicate-name callers that must
     # disambiguate should walk `metaall(T, prop)` and call the `(info, mod)`
     # method per declaration instead.
@@ -107,20 +101,15 @@ function property_signature(T::Type, prop::Symbol)
 end
 
 function property_signature(info::NamedTuple, mod::Module)
-    positional = NamedTuple[]
-    kwargs = NamedTuple[]
-    for idx in info.indices
-        if Meta.isexpr(idx, :parameters)
-            # Everything after the `;` — keyword args (and any `; kw...` slurp).
-            for kw in idx.args
-                push!(kwargs, _parse_signature_arg(kw, mod))
-            end
-        else
-            push!(positional, _parse_signature_arg(idx, mod))
-        end
-    end
-    (; positional, kwargs)
+    positional, keywords = _split_signature(info.indices)
+    (; positional=NamedTuple[_parse_signature_arg(a, mod) for a in positional],
+       kwargs=NamedTuple[_parse_signature_arg(a, mod) for a in keywords])
 end
+
+# The positional and the keyword argument nodes of `info.indices`: the latter are
+# everything after the `;`, a `kw...` slurp included.
+_split_signature(indices) = (Any[a for a in indices if !Meta.isexpr(a, :parameters)],
+    Any[k for a in indices if Meta.isexpr(a, :parameters) for k in a.args])
 
 # Parse one argument node from `info.indices` into `(; name, type, required,
 # default)`. Handles every call-LHS arg shape the macro can capture:
@@ -132,6 +121,11 @@ end
 # node; the positional-vs-keyword distinction is the caller's (by where the
 # node sits), so this peels uniformly.
 function _parse_signature_arg(node, mod)
+    (; name, type, required, default, vararg) = _signature_argument(node)
+    (; name, type=_resolve_arg_type(type, mod), required, default, vararg)
+end
+# The same as written, its type an expression (`nothing` without one).
+function _signature_argument(node)
     required = true
     default = nothing
     vararg = false
@@ -154,10 +148,11 @@ function _parse_signature_arg(node, mod)
             nm, typeexpr = nothing, node.args[1]
         end
     end
-    (; name = nm isa Symbol ? nm : nothing,
-       type = _resolve_arg_type(typeexpr, mod),
-       required, default, vararg)
+    (; name = nm isa Symbol ? nm : nothing, type = typeexpr, required, default, vararg)
 end
+# The names a call binds by position.
+_positional_names(indices) =
+    Symbol[a.name for a in map(_signature_argument, first(_split_signature(indices))) if a.name !== nothing]
 
 """    DynamicObjects.resolve_annotation(mod::Module, ex) -> Any
 
@@ -725,29 +720,33 @@ _declaration_edge_id(kind::Symbol, from::AbstractString, to::AbstractString, slo
 
 _declaration_properties(T::Type) = applicable(meta, T) ? meta(T) : Pair[]
 
-# Declaration-order breadth-first traversal. Unlike `_all_types_in_tree`, the
-# public result must never inherit Set iteration order.
-function _declaration_types(root::Type)
+# The types reachable from `root` through nested declarations, `root` first, in
+# breadth-first declaration order, and the `(parent, property)` each was reached by.
+# A tuple key keeps dictionary operations shared across application types: passing a
+# type directly specializes setindex! on each Type{T}.
+function _reachable_types(root::Type)
     types = Type[root]
-    # A tuple key keeps dictionary operations shared across application types.
-    # Passing a type directly specializes setindex! on each Type{T}.
-    ids = Dict{Tuple{Type},String}()
-    ids[(root,)] = _declaration_type_id(root)
+    parents = Dict{Tuple{Type},Tuple{Type,Symbol}}()
     cursor = 1
     while cursor <= length(types)
         T = types[cursor]
         cursor += 1
-        seen_names = Set{Symbol}()
         for (name, _) in _declaration_properties(T)
-            name in seen_names && continue
-            push!(seen_names, name)
             nested = _walk_nested_type(T, name)
-            nested isa Type || continue
-            applicable(meta, nested) || continue
-            haskey(ids, (nested,)) && continue
-            ids[(nested,)] = _declaration_type_id(nested)
+            nested isa Type && nested != root && !haskey(parents, (nested,)) || continue
+            parents[(nested,)] = (T, name)
             push!(types, nested)
         end
+    end
+    types, parents
+end
+
+# Those of them that declare properties, with the id of each.
+function _declaration_types(root::Type)
+    types = filter(T -> T === root || applicable(meta, T), first(_reachable_types(root)))
+    ids = Dict{Tuple{Type},String}()
+    for T in types
+        ids[(T,)] = _declaration_type_id(T)
     end
     types, ids
 end
@@ -759,11 +758,17 @@ function _declaration_expression_string(@nospecialize(expression))
     string(normalized)
 end
 
-function _declaration_source(name::Symbol, info::NamedTuple)
+# A declaration's left side as written. Julia's own printer renders the captured
+# argument list, keyword block included (`lookup(key::Symbol; fallback::Int = 0)`);
+# joining the raw `indices` would print the `:parameters` Expr instead.
+function _signature_string(lhs, info)
     indices = get(info, :indices, ())
+    string(get(info, :indexed, !isempty(indices)) ? Expr(:call, lhs, indices...) : lhs)
+end
+
+function _declaration_source(name::Symbol, info::NamedTuple)
     lhs = get(info, :lhs, name)
-    signature = isempty(indices) ? string(lhs) :
-        string(lhs, "(", join(indices, ", "), ")")
+    signature = _signature_string(lhs, info)
     macros = String[]
     for marker in get(info, :macros, ())
         push!(macros, string(marker))

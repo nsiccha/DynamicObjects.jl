@@ -60,6 +60,8 @@ end
     @test DO._PROCESS_BATCH[] == 1024
     DO._PROCESS_BUDGET[] = 100MiB  # pressure starts at 90, target is 80
     DO._NEXT_PROCESS_CHECK[] = typemax(UInt64)
+    # A reading kept from the cases above would stand in for the first one here.
+    DO._PROCESS_RETRY.measured = 0
 
     # Results without an estimate stop a batch after 16, also in a batch the
     # cold results' estimates (99 MiB) could size to the 30 MiB excess.
