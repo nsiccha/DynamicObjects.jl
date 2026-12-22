@@ -87,7 +87,7 @@ mktemp() do path, io
     @test_throws ErrorException get!(_ -> error("earlier failure"), namespace.cache, :bare)
     DynamicObjects.clear_cache!(source, :bare)
     @test !haskey(namespace.cache.errors, :bare)
-    @test DynamicObjects._opaque_bare!(view, :bare, nothing) == "new"
+    @test DynamicObjects._opaque_bare!(view, view, :bare, nothing) == "new"
     @test isempty(namespace.cache.errors)
 end
 end

@@ -71,10 +71,13 @@ import DynamicObjects: run!
 seen_reset!()
 o = RSJobs()
 jobs = Channel{Any}(Inf)
-worker = tagged(() -> Threads.@spawn(foreach(run!, jobs)), :worker)
+# The worker waits for the handle: work that ends before the call returns is handed back as its value.
+returned = Base.Event()
+worker = tagged(() -> Threads.@spawn((wait(returned); foreach(run!, jobs))), :worker)
 value = tagged(:caller) do
     p = o.work(1; fetch=Deferred(d -> put!(jobs, d)))
     @test p isa Pending
+    notify(returned)
     fetch(p)
 end
 close(jobs)
