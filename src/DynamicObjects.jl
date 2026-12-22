@@ -6443,7 +6443,8 @@ function _opaque_shared!(oc::_OpaqueSubcache, key; fetch=Base.fetch, retry_faile
         source === nothing || return try
             _opaque_compute(oc, source, key, s)
         catch e
-            throw(_context_refused(e) ? context_dependent(nothing) : e)
+            _context_refused(e) || rethrow()
+            throw(context_dependent(nothing))
         end
         value = try
             _opaque_compute(oc, _probe_view(oc.requester, probe), key, s)
@@ -6500,16 +6501,16 @@ function _own_child(o, name::Symbol, value)
     node === get(getfield(held, :cache).seed, :__status__, nothing) || _finalize_substatus!(node)
     held
 end
-# The child's progress node in the tree of `o`, one per view. A node its constructor call
-# was given (`Child(; __status__ = node)`) is kept, and so is `nothing`.
+# The child's progress node in the tree of `o`, one per view. What its constructor call was
+# given instead (`Child(; __status__ = node)`, or `nothing`) is kept.
 function _own_child_seed(o, name::Symbol, child, builder)
     built = getfield(child, :cache).seed
     haskey(built, :__status__) || return (;)
     node = built.__status__
-    node isa Treebars.ProgressNode && node.parent !== nothing && node.parent === builder.__status__ || return (; __status__=node)
+    _parent_node(node) === builder.__status__ || return (; __status__=node)
     probe = _remount_probe(o)
     probe === nothing || return (; __status__=getfield(_own_child(probe.requester, name, child), :cache).seed.__status__)
-    (; __status__=node.parent === o.__status__ ? node : compute_property(o, Val(:__substatus__), name))
+    (; __status__=_parent_node(node) === o.__status__ ? node : compute_property(o, Val(:__substatus__), name))
 end
 
 # Read opaque `key` through `oc`, on behalf of `reader` — the guard of an
@@ -6605,6 +6606,9 @@ function _raw_entries(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache})
     oc = ip.cache
     shared = invoke(_raw_entries, Tuple{IndexableProperty{<:Any,<:Any,<:AbstractThreadsafeDict}}, ip)
     filter!(e -> !_ns_tainted(oc.ns, _taint_key(oc, e.key)), shared)
+    map!(shared, shared) do e
+        e.state === :done ? merge(e, (; value=_own_child(ip.o, oc.name, e.value))) : e
+    end
     vcat(shared, _raw_entries(IndexableProperty(oc.name, oc.requester, oc.local_dict)))
 end
 cached_entries(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache}) =

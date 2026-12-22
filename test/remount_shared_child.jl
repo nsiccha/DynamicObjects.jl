@@ -27,6 +27,7 @@ end
     at(k) = (bump("at"); __parent__.data[k])
     @cached stored = (bump("stored"); sum(__parent__.data))
     label = arg * ":" * __parent__.user
+    broken = error("broken " * arg)
     greet(word) = word * __parent__.user
     through = user_of(__self__)
     derived = label * "!"
@@ -115,6 +116,9 @@ for user in ("ann", "bob")
     @test settle(fetchindex((v, _) -> v, view.kid.greet, "hi ")) == "hi $user"
     @test settle(fetchindex((v, _) -> v, view.keyed, 1)).label == "1:$user"
     @test settle(fetchproperty((v, _) -> v, view, :kid)) === view.kid
+    # Listed children are the view's own too.
+    @test [child.label for (_, child) in cached_entries(view.keyed)] == ["1:$user"]
+    @test only(entries(view.keyed)).value === view.keyed(1)
 end
 F.reset!()
 view, other = remount(root; user="ann"), remount(root; user="bob")
@@ -127,6 +131,8 @@ DynamicObjects.clear_cache!(root, :data)
 @test view.kid.fit == other.kid.fit == 6
 @test F.calls("fit") == 3
 @test view.kid.label == "c:ann"
+# A failure of the child's own is thrown as it is, not computed again for the view.
+@test_throws "broken c" view.kid.broken
 clear_mem_caches!(root)
 @test remount(root; user="cy").kid.label == "c:cy"
 end

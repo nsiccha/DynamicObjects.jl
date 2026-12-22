@@ -107,6 +107,11 @@ view, other = remount(root; __prefix__="/a"), remount(root; __prefix__="/b")
 for v in (view, other), child in (v.single, v.keyed(1), v.own, v.same, v.registered)
     @test child.__status__.parent === v.__status__
 end
+# A silent view that reads the shared child first does not silence the others.
+shared = F.RPRoot()
+@test remount(shared; __prefix__="/a", __status__=nothing).same.__status__ === nothing
+loud = remount(shared; __prefix__="/b")
+@test loud.same.__status__.parent === loud.__status__
 # A caller can say where a view reports.
 node = Treebars.initialize_progress!(:state; description="job")
 @test remount(root; __prefix__="/a", __status__=node).__status__ === node
