@@ -5936,24 +5936,38 @@ end
 _resolve_macro_name(m::GlobalRef) = m.name
 _resolve_macro_name(m) = m
 
-# Property names introduced by an `arg`'s LHS — bare symbols, typed
-# fields, and tuple destructures. Inline structs and other shapes
-# contribute none. Used to assemble `parent_props` in `dynamicstruct`.
-_collect_lhs_names(::Any) = ()
-_collect_lhs_names(lhs::Symbol) = (lhs,)
-_collect_lhs_names(lhs::Expr) =
-    Meta.isexpr(lhs, :tuple) ? Tuple(_collect_destructure_names(lhs)) : ()
+# The property names one statement of a struct body declares, whatever marks, types,
+# indexes or destructures them; an inline struct declares its own name (`struct Name`)
+# or the one it is assigned to. A `__self__` member method declares none: it is an
+# ordinary Julia method with no `compute_property` behind it, so a bare
+# `name(__parent__, …)` in an inline child has to reach the method, as in the parent's
+# own bodies (snag member-method-ca-f20fb4ef). `methods=true` names it too, for asking
+# what an inline child calls its own. `@options` describes a parameter declared
+# elsewhere, so it declares none either.
+_declared_names(::Any; methods=false) = Symbol[]
+_declared_names(name::Symbol; methods=false) = Symbol[name]
+function _declared_names(statement::Expr; methods=false)
+    while Meta.isexpr(statement, :macrocall)
+        _resolve_macro_name(statement.args[1]) === Symbol("@options") && return Symbol[]
+        statement = statement.args[end]
+    end
+    Meta.isexpr(statement, :struct) && return _declared_names(statement.args[2])
+    if Meta.isexpr(statement, (:(=), :function))
+        statement = statement.args[1]
+        isnothing(_detect_inline_method_lhs(statement)) ||
+            return methods ? _declared_names(_method_call(statement).args[1]) : Symbol[]
+    end
+    # The annotation wraps the call (`name(args)::T`), so it goes before the index.
+    Meta.isexpr(statement, :(::)) && (statement = statement.args[1])
+    Meta.isexpr(statement, (:call, :ref)) && (statement = statement.args[1])
+    statement isa Symbol || Meta.isexpr(statement, :tuple) ? _destructured_names(statement) : Symbol[]
+end
 
 # Render a stored docstring back to a String for the auto-generated
 # property listing. Strings pass through; anything else (an `Expr` from
 # string interpolation) gets `show_unquoted` to recover the source.
 _doc_to_string(doc::AbstractString) = doc
 _doc_to_string(doc) = sprint(Base.show_unquoted, doc)
-
-# Build the extraction RHS for one member of a destructuring assignment.
-# Symbol source → `extract_from.source`; integer index → `extract_from[i]`.
-_extract_member(extract_from, source::Symbol) = Expr(:., extract_from, QuoteNode(source))
-_extract_member(extract_from, source) = :($extract_from[$source])
 
 # Property-macro accumulator: doc / cache_version / macros are the
 # pieces of state the body-args parser threads through the
@@ -6071,102 +6085,86 @@ function _shadowed_lhs(lhs::Expr, properties, locals)
     out
 end
 
-_collect_leaves(e) = error("unsupported destructuring element: $e")
-_collect_leaves(e::Symbol) = Symbol[e]
-function _collect_leaves(e::Expr)
-    e.head === :(::) && return Symbol[e.args[1]]
-    e.head === :tuple && return mapreduce(_collect_leaves, append!, e.args; init=Symbol[])
-    error("unsupported destructuring element: $e")
-end
-_emit_positional_destructure!(oproperties, docs, elements, source_sym, lnn) = for (i, a) in enumerate(elements)
-    _emit_positional_element!(oproperties, docs, a, i, source_sym, lnn)
-end
-_emit_positional_element!(_, _, a, _, _, _) = error("unsupported destructuring element: $a")
-_emit_positional_element!(oproperties, docs, a::Symbol, i, source_sym, lnn) =
-    _push_positional_leaf!(oproperties, docs, a, i, source_sym, lnn)
-function _emit_positional_element!(oproperties, docs, a::Expr, i, source_sym, lnn)
-    a.head === :(::) && return _push_positional_leaf!(oproperties, docs, a.args[1], i, source_sym, lnn)
-    a.head === :tuple || error("unsupported destructuring element: $a")
-    inner_leaves = _collect_leaves(a)
-    inner_name = Symbol("_tuple_", join(inner_leaves, "_"))
-    inner_locals = Set{Symbol}(inner_leaves); push!(inner_locals, inner_name)
-    push!(oproperties, inner_name => (;lhs=inner_name, macros=Set{Symbol}(), rhs=:($source_sym[$i]), lnn, dependson=Set{Symbol}(), locals=inner_locals, indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-    push!(docs, (inner_name => (nothing, true)))
-    _emit_positional_destructure!(oproperties, docs, a.args, inner_name, lnn)
-end
-function _push_positional_leaf!(oproperties, docs, leaf::Symbol, i, source_sym, lnn)
-    push!(oproperties, leaf => (;lhs=leaf, macros=Set{Symbol}(), rhs=:($source_sym[$i]), lnn, dependson=Set{Symbol}(), locals=Set{Symbol}([leaf]), indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-    push!(docs, (leaf => (nothing, true)))
-end
-# One element of a named-destructure LHS: either a bare Symbol leaf or a
-# `target <= source` rename (Symbol or :tuple source). Anything else is
-# silently ignored — the main parsing loop already errors on bad shapes.
-_collect_destructure_named!(_, _) = nothing
-_collect_destructure_named!(names, a::Symbol) = (push!(names, a); nothing)
-function _collect_destructure_named!(names, a::Expr)
-    a.head === :call && a.args[1] == :(<=) || return nothing
-    _collect_destructure_renamed!(names, a.args[2], a.args[3])
-    nothing
-end
-_collect_destructure_renamed!(_, _, _) = nothing
-_collect_destructure_renamed!(names, target::Symbol, ::Symbol) = (push!(names, target); nothing)
-function _collect_destructure_renamed!(names, target::Symbol, source::Expr)
-    source.head === :tuple || return nothing
-    prefix = string(target)
-    for s in source.args
-        _push_prefixed_name!(names, prefix, s)
-    end
-    nothing
-end
-_push_prefixed_name!(_, _, _) = nothing
-_push_prefixed_name!(names, prefix, s::Symbol) = (push!(names, Symbol(prefix, s)); nothing)
+# ── Destructuring declarations ────────────────────────────────────────────────
+#
+# `(a, b) = rhs` and `(; a, b) = rhs` declare a property per name, read from a hidden
+# group property that evaluates `rhs` once.
 
-# Body-loop sibling of the `_collect_destructure_*` family: same per-shape
-# dispatch, but pushes `target => source-or-prefixed-name` pairs into the
-# `members::Vector{Pair{Symbol,Any}}` accumulator the main loop hands to
-# `extract_from`. Replaces the inner `if a isa Symbol … elseif Meta.isexpr(a, :call)
-# && a.args[1] == :(<=) …` arms in the destructure-handling block.
-_emit_named_member!(_, _) = nothing
-_emit_named_member!(members, a::Symbol) = (push!(members, a => a); nothing)
-function _emit_named_member!(members, a::Expr)
-    a.head === :call && a.args[1] == :(<=) || return nothing
-    _emit_renamed_member!(members, a.args[2], a.args[3])
-    nothing
+# The `name => field` pairs of a named destructure's element: `a` and `a::T` read the
+# field `a`, `target <= source` reads `source`, and `prefix <= (a, b)` declares
+# `prefixa` and `prefixb`.
+_named_members(a) = error("unsupported destructuring element: $a")
+_named_members(a::Symbol) = [a => a]
+function _named_members(a::Expr)
+    Meta.isexpr(a, :(::), 2) && return _named_members(a.args[1])
+    Meta.isexpr(a, :call, 3) && a.args[1] === :(<=) && a.args[2] isa Symbol ||
+        error("unsupported destructuring element: $a")
+    _, target, source = a.args
+    source isa Symbol && return [target => source]
+    Meta.isexpr(source, :tuple) && all(s -> s isa Symbol, source.args) ||
+        error("unsupported destructuring element: $a")
+    [Symbol(target, field) => field for field in source.args]
 end
-_emit_renamed_member!(_, _, _) = nothing
-_emit_renamed_member!(members, target::Symbol, source::Symbol) =
-    (push!(members, target => source); nothing)
-function _emit_renamed_member!(members, target::Symbol, source::Expr)
-    source.head === :tuple || return nothing
-    prefix = string(target)
-    for s in source.args
-        _push_prefixed_member!(members, prefix, s)
-    end
-    nothing
-end
-_push_prefixed_member!(_, _, _) = nothing
-_push_prefixed_member!(members, prefix, s::Symbol) =
-    (push!(members, Symbol(prefix, s) => s); nothing)
+_named_destructure(lhs) = Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) ?
+    reduce(vcat, map(_named_members, lhs.args[1].args); init=Pair{Symbol,Symbol}[]) : nothing
 
-# Flatten a destructuring LHS to the property names it introduces. Mirrors the
-# main property-parsing loop (`:tuple` branch): positional → per-index leaves
-# (recursing into nested tuples), named → per-member name with `<=` rename and
-# prefix-tuple expansion. Used by `parent_props` collection so inline children
-# auto-forward destructured parent properties the same way as bare ones.
-_collect_destructure_names(lhs) = begin
-    names = Symbol[]
-    Meta.isexpr(lhs, :tuple) || return names
-    named = length(lhs.args) == 1 && Meta.isexpr(lhs.args[1], :parameters)
-    raw_args = named ? lhs.args[1].args : lhs.args
-    if named
-        for a in raw_args
-            _collect_destructure_named!(names, a)
+# Every name a (nested) destructuring declares.
+_destructured_names(e) = error("unsupported destructuring element: $e")
+_destructured_names(e::Symbol) = Symbol[e]
+function _destructured_names(e::Expr)
+    Meta.isexpr(e, :(::), 2) && return _destructured_names(e.args[1])
+    Meta.isexpr(e, :tuple) || error("unsupported destructuring element: $e")
+    members = _named_destructure(e)
+    members === nothing ? reduce(vcat, map(_destructured_names, e.args); init=Symbol[]) : first.(members)
+end
+
+# The code a declaration in `meta(T)` runs, as written: the defaults of its arguments
+# and its body, in one block; `nothing` for a declaration without a body.
+function _declared_code(info)
+    rhs = get(info, :rhs, nothing)
+    rhs === nothing && return nothing
+    code = Expr(:block)
+    _map_defaults(default -> (push!(code.args, default); default), Expr(:tuple, get(info, :indices, ())...))
+    push!(code.args, rhs)
+    code
+end
+
+# A property's declaration record, as `meta(T)` holds it.
+_declaration(lhs, rhs, lnn; macros=Set{Symbol}(), dependson=Set{Symbol}(), locals=Set{Symbol}(),
+             indices=(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing) =
+    (; lhs, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type, doc)
+
+# Emit the group property of `lhs = rhs` and return its name. `kwargs` are what the
+# declaration's markers set.
+function _emit_destructure_group!(oproperties, docs, lhs, rhs, lnn; doc=nothing, kwargs...)
+    names = _destructured_names(lhs)
+    group = Symbol("_tuple_", join(names, "_"))
+    push!(oproperties, group => _declaration(group, rhs, lnn; locals=Set{Symbol}((names..., group)), doc, kwargs...))
+    push!(docs, group => (doc, true))
+    group
+end
+# Emit a property per name `lhs` declares, each read from `source`. A nested tuple is a
+# group of its own.
+function _emit_destructured!(oproperties, docs, lhs, source, lnn)
+    leaf!(name, rhs) = begin
+        push!(oproperties, name => _declaration(name, rhs, lnn; locals=Set{Symbol}((name,))))
+        push!(docs, name => (nothing, true))
+    end
+    members = _named_destructure(lhs)
+    if members !== nothing
+        foreach(((name, field),) -> leaf!(name, Expr(:., source, QuoteNode(field))), members)
+        return
+    end
+    for (i, a) in enumerate(lhs.args)
+        if Meta.isexpr(a, :tuple)
+            group = _emit_destructure_group!(oproperties, docs, a, :($source[$i]), lnn)
+            _emit_destructured!(oproperties, docs, a, group, lnn)
+        else
+            leaf!(only(_destructured_names(a)), :($source[$i]))
         end
-    else
-        append!(names, _collect_leaves(lhs))
     end
-    names
 end
+
 # Name of a single kwarg in a `:parameters` block: bare `Symbol`s are
 # their own name, `Expr(:kw, name, default)` carries the name as
 # `args[1]`, anything else has no name. Per-type methods replace the

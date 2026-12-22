@@ -135,50 +135,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `_nested_struct_type` for these unless we add it here).
     include_externals_pairs = _process_include_externals!(body)
     # --- Extract inline struct definitions ---
-    # Collect parent property names (excluding inline structs themselves)
-    parent_props = Symbol[]
-    for arg in body.args
-        arg isa LineNumberNode && continue
-        a = arg
-        while Meta.isexpr(a, :macrocall); a = a.args[end]; end
-        # Inline structs become regular parent properties after the
-        # extraction loop below (the `prop[(idx)]` forms → an
-        # IndexableProperty, the bare form → a plain property). Their
-        # parent-property names MUST be collected here so a sibling inline
-        # `@struct` can reference them by bare name — those names are
-        # forwarded into each child scope via `(; …) = __parent__`. The
-        # `prop = struct …` / `prop(idx) = struct …` forms carry the name
-        # on the LHS and fall through to the generic collector below; the
-        # bare `struct Name … end` form carries it as the struct name. Each
-        # child also forwards its OWN name, like every other parent property.
-        if Meta.isexpr(a, :struct)
-            _push_if_symbol!(parent_props, a.args[2])
-            continue
-        end
-        # A `__self__` member method is an ordinary Julia method, not a
-        # property: forwarding its name would give each inline child a
-        # `name = __parent__.name` property that has no `compute_property`
-        # behind it, and would rewrite the child's bare `name(__parent__, …)`
-        # call onto that dead property. Unforwarded, the bare call resolves
-        # to the module-level method exactly as it does in the parent's own
-        # bodies (snag member-method-ca-f20fb4ef).
-        Meta.isexpr(a, (:(=), :function)) &&
-            !isnothing(_detect_inline_method_lhs(a.args[1])) && continue
-        lhs = if Meta.isexpr(a, :(=))
-            a.args[1]
-        else
-            a  # fixed field: bare symbol or typed symbol
-        end
-        # The return annotation wraps the call (`name(args)::T`), so peel it
-        # before the index; peeling the call first left `name(args)` and
-        # dropped every typed indexed property from the forward.
-        Meta.isexpr(lhs, :(::)) && (lhs = lhs.args[1])
-        Meta.isexpr(lhs, (:call, :ref)) && (lhs = lhs.args[1])
-        # `_collect_lhs_names` dispatches: bare Symbol → (sym,), tuple
-        # destructure → recursive name collection, anything else → ().
-        # Each new shape is a method, not another `if` arm.
-        append!(parent_props, _collect_lhs_names(lhs))
-    end
+    # The names every inline child forwards from its parent, inline structs included:
+    # a sibling reads them by bare name, and each child forwards its own name too.
+    parent_props = reduce(vcat, map(_declared_names, body.args); init=Symbol[])
     extracted_structs = Expr[]
     # Parallel record of (parent-property-name => generated-child-type-name) for
     # each inline `@struct` child, used to emit `_nested_struct_type` methods so
@@ -289,18 +248,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # Rename child struct to Parent_Child to avoid kwarg shadowing
         gen_name = Symbol(type, "_", child_name)
         child_struct.args[2] = gen_name
-        # Collect child's own property names to avoid collision
-        child_props = Set{Symbol}()
-        for ca in child_struct.args[3].args
-            ca isa Expr || continue
-            ca2 = ca
-            while Meta.isexpr(ca2, :macrocall); ca2 = ca2.args[end]; end
-            Meta.isexpr(ca2, :(=)) || continue
-            clhs = ca2.args[1]
-            Meta.isexpr(clhs, (:call, :ref)) && (clhs = clhs.args[1])
-            Meta.isexpr(clhs, :(::)) && (clhs = clhs.args[1])
-            _push_if_symbol!(child_props, clhs)
-        end
+        # What the child calls its own, a member method included, is not forwarded.
+        child_props = Set{Symbol}(name for a in child_struct.args[3].args
+                                       for name in _declared_names(a; methods=true))
         # Prepend __parent__, index params, __hash_fields__ override, and
         # forwarded parent properties to the child body.
         child_body = child_struct.args[3]
@@ -588,59 +538,12 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         end
         # Multi-lhs: a, b = expr or (;a, b) = expr → hidden group property + individual extractors
         if Meta.isexpr(arg, :tuple)
-            # Detect named destructuring: (;a, b) parses as Expr(:tuple, Expr(:parameters, :a, :b))
-            named = length(arg.args) == 1 && Meta.isexpr(arg.args[1], :parameters)
-            raw_args = named ? arg.args[1].args : arg.args
-            # Nested positional destructuring: ((a, b), (c, d)) = expr
-            # Handled recursively: outer group + inner group per nested tuple.
-            if !named && any(a -> Meta.isexpr(a, :tuple), raw_args)
-                all_leaves = _collect_leaves(arg)
-                group_name = Symbol("_tuple_", join(all_leaves, "_"))
-                group_locals = Set{Symbol}(all_leaves); push!(group_locals, group_name)
-                push!(oproperties, group_name => (;lhs=group_name, macros, rhs, lnn, dependson=Set{Symbol}(), locals=group_locals, indices=tuple(), indexed=false, cache_version, result_type=nothing, doc))
-                push!(docs, (group_name => (doc, true)))
-                _emit_positional_destructure!(oproperties, docs, raw_args, group_name, lnn)
-                metadata.doc[] = nothing
-                continue
-            end
-            # Build list of (property_name, extract_expr_builder) pairs
-            # extract_expr_builder takes the group_name and returns the RHS expression
-            members = Pair{Symbol, Any}[]  # name => source_field_or_index
-            if named
-                # Per-shape dispatch via `_emit_named_member!`:
-                #   bare symbol     → `a => a`
-                #   `target <= src` → `target => src` (Symbol src)
-                #                     or `Symbol(prefix, s) => s` for each
-                #                     `s` in a `:tuple` src (prefix mode).
-                for a in raw_args
-                    _emit_named_member!(members, a)
-                end
-            else
-                for (i, a) in enumerate(raw_args)
-                    n = Meta.isexpr(a, :(::)) ? a.args[1] : a
-                    push!(members, n => i)
-                end
-            end
-            prop_names = first.(members)
-            # When RHS is a bare symbol in named destructuring, skip the hidden
-            # group property and extract directly: (;a, b) = config → a = config.a
-            # Otherwise, use a group property to evaluate the RHS once.
-            extract_from = if named && rhs isa Symbol
-                rhs
-            else
-                group_name = Symbol("_tuple_", join(prop_names, "_"))
-                group_locals = Set{Symbol}(prop_names)
-                push!(group_locals, group_name)
-                push!(oproperties, group_name=>(;lhs=group_name, macros, rhs, lnn, dependson=Set{Symbol}(), locals=group_locals, indices=tuple(), indexed=false, cache_version, result_type=nothing, doc))
-                push!(docs, (group_name=>(doc, true)))
-                group_name
-            end
+            # A named destructure of a sibling reads the fields off it directly:
+            # `(; a, b) = config` declares `a = config.a`.
+            source = _named_destructure(arg) !== nothing && rhs isa Symbol ? rhs :
+                _emit_destructure_group!(oproperties, docs, arg, rhs, lnn; macros, cache_version, doc)
+            _emit_destructured!(oproperties, docs, arg, source, lnn)
             metadata.doc[] = nothing
-            for (prop_name, source) in members
-                extract_rhs = _extract_member(extract_from, source)
-                push!(oproperties, prop_name=>(;lhs=prop_name, macros=Set{Symbol}(), rhs=extract_rhs, lnn, dependson=Set{Symbol}(), locals=Set{Symbol}([prop_name]), indices=tuple(), indexed=false, cache_version=nothing, result_type=nothing, doc=nothing))
-                push!(docs, (prop_name=>(nothing, true)))
-            end
             continue
         end
         if Meta.isexpr(arg, :ref)
@@ -731,7 +634,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             inert = intersect(macros, _RHS_ACTING_MARKERS)
             isempty(inert) || error("@dynamicstruct $type: `$name` has no right-hand side, so $(join(sort!(string.(collect(inert))), ", ")) has nothing to act on and would be silently ignored. Give `$name` a body, or drop the marker.")
         end
-        push!(oproperties, name=>(;lhs=arg, macros, rhs, lnn, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
+        push!(oproperties, name => _declaration(arg, rhs, lnn; macros, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
     end
     # `properties` holds the per-declaration list (preserves order AND duplicate
     # names — e.g. a future `@get foo()` + `@include foo(x::String)` pair).

@@ -547,22 +547,22 @@ _type_facts(facts::IdDict{Type,Any}, T::Type) = get!(facts, T) do
                _derives_parent_path(T))
 end::_TypeFacts
 
-# `(name, parent reads, alias target)` for each property of `T` whose body reads
+# `(name, parent reads, alias target)` for each property of `T` whose code reads
 # its parent's properties as `__parent__.name` or `__self__.__parent__.name`:
 # every name an inline child forwards, any authored read, and a destructure
 # `(; a, b) = __self__.__parent__`, which binds the parent to a temporary first.
 # The alias target is the name a body that is exactly such a read copies. A
 # parent handed to other code is opaque here, as `__self__` is to `dependents`.
 function _parent_read_table(T::Type)
-    bodies = [(name, get(info, :rhs, nothing)) for (name, info) in meta(T)]
+    declarations = meta(T)
     handles = Set{Any}(_PARENT_REFS)
-    for (name, rhs) in bodies
-        rhs in _PARENT_REFS && push!(handles, name, :(__self__.$name))
+    for (name, info) in declarations
+        get(info, :rhs, nothing) in _PARENT_REFS && push!(handles, name, :(__self__.$name))
     end
     table = Tuple{Symbol,Set{Symbol},Union{Symbol,Nothing}}[]
-    for (name, rhs) in bodies
-        names = _parent_reads!(Set{Symbol}(), rhs, handles)
-        isempty(names) || push!(table, (name, names, _parent_read(rhs, handles)))
+    for (name, info) in declarations
+        names = _parent_reads!(Set{Symbol}(), _declared_code(info), handles)
+        isempty(names) || push!(table, (name, names, _parent_read(get(info, :rhs, nothing), handles)))
     end
     table
 end
