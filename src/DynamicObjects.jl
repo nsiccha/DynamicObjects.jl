@@ -3827,25 +3827,86 @@ function _interpolations(x::Expr)
     code
 end
 
-# Recursively rewrite every call site to `\$target(...)` (`maybememoize!` for
-# `@memo!`, `maybefresh` for `@fresh`). Plain property accesses (`.foo`,
-# `.bar.baz`) are left untouched — only `:call` heads are transformed. The
-# `target` helper's dispatch decides at runtime whether to act on an IP or just
-# call (everything else).
-_call_rewrite(x, target::Symbol) = x
-function _call_rewrite(x::Expr, target::Symbol)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _call_rewrite(a, target), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _call_rewrite(x.args[2], target)
-        rewritten = Any[_call_rewrite(a, target) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, target), rewritten[1], lambda, rewritten[2:end]...))
+# `x` with `f` applied to each subexpression its body evaluates: what every body
+# rewriter does with syntax it has no rule for. The rest keeps its form, because a
+# helper call there is no longer the same code, or no code at all: quoted code, a
+# macro's or a keyword's name, a signature (its defaults are evaluated), and an
+# assignment target (`_map_target`).
+_map_evaluated(f, x) = x
+function _map_evaluated(f, x::Expr)
+    if Meta.isexpr(x, :quote)
+        _map_interpolations(f, x)
+    elseif Meta.isexpr(x, (:inert, :meta)) || Meta.isexpr(x, :function, 1)
+        x
+    elseif Meta.isexpr(x, :macrocall)
+        Expr(:macrocall, x.args[1:2]..., Any[f(a) for a in x.args[3:end]]...)
+    elseif Meta.isexpr(x, (:function, :(->)), 2)
+        Expr(x.head, _map_defaults(f, x.args[1]), f(x.args[2]))
+    elseif Meta.isexpr(x, :kw, 2)
+        Expr(:kw, x.args[1], f(x.args[2]))
+    elseif _is_assignment_head(x.head) && length(x.args) >= 2
+        # `a.b .= …` writes into the value of `a.b`, so its target is a read.
+        target = startswith(String(x.head), ".") ? f(x.args[1]) : _map_target(f, x.args[1])
+        Expr(x.head, target, Any[f(a) for a in x.args[2:end]]...)
+    else
+        Expr(x.head, Any[f(a) for a in x.args]...)
     end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_call_rewrite(a, target) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, target), rewritten...))
+end
+_map_defaults(f, sig) = _map_signature(f, Returns(nothing), sig)
+
+# An assignment target with `f` applied to what it evaluates: the container of a field
+# or index target (`a.b = …`, `a[i] = …`) at any depth of a destructuring
+# (`(a.b, (c, d...)) = …`), a type annotation (`x::T = …`), and the defaults of a
+# short-form method (`h(v, w=d) = …`). The names it binds stay as they are.
+_map_target(f, target) = target
+function _map_target(f, target::Expr)
+    if _method_call(target) !== nothing
+        _map_defaults(f, target)
+    elseif Meta.isexpr(target, :.)
+        Expr(:., f(target.args[1]), target.args[2:end]...)
+    elseif Meta.isexpr(target, :ref)
+        Expr(:ref, Any[f(a) for a in target.args]...)
+    elseif Meta.isexpr(target, (:tuple, :...))
+        Expr(target.head, Any[_map_target(f, a) for a in target.args]...)
+    elseif Meta.isexpr(target, :(::), 2)
+        Expr(:(::), _map_target(f, target.args[1]), f(target.args[2]))
+    else
+        target
     end
-    Expr(x.head, Any[_call_rewrite(a, target) for a in x.args]...)
+end
+
+# A call as its callee followed by its arguments, `nothing` for anything else. The
+# function of a `do` block is the first argument, as in Julia's own lowering.
+_call_parts(x) = nothing
+function _call_parts(x::Expr)
+    Meta.isexpr(x, :call) && return x.args
+    Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) || return nothing
+    callee, args... = x.args[1].args
+    Any[callee, x.args[2], args...]
+end
+_helper_call(helper::Symbol, args...) = fixcall(Expr(:call, GlobalRef(@__MODULE__, helper), args...))
+
+# A keyword block (of a call or a named tuple) with `f` applied to its elements. A
+# keyword position holds no bare call, so a dotted shorthand `; obj.field` that `f`
+# turns into one (`isread`) becomes `field = <read>`. `walk_rhs` writes that shorthand
+# for `; field` when `field` is a sibling property.
+_map_keywords(f, isread, x::Expr) =
+    Expr(:parameters, Any[isread(a) ? Expr(:kw, a.args[2].value, f(a)) : f(a) for a in x.args]...)
+
+# Rewrite every call `callee(args…)` in `x` to `helper(pre…, callee, args…)`: with
+# `maybememoize!` for `@memo!`, `maybefresh` for `@fresh`, and
+# `maybeprogress!(progress, …)` for `@dynamic_progress`. Property accesses are left
+# alone. The helper decides at run time whether `callee` is an indexed property.
+#
+# The three stack. A macro expands outside in, so for `@memo! foo(x)` inside a
+# `@dynamic_progress` body this turns the still unexpanded `foo(x)` into
+# `maybeprogress!(__progress__, foo, x)`, and `@memo!` makes that
+# `maybememoize!(maybeprogress!, __progress__, foo, x)`, which has its own methods.
+_call_rewrite(x, helper::Symbol, pre...) = x
+function _call_rewrite(x::Expr, helper::Symbol, pre...)
+    rw(a) = _call_rewrite(a, helper, pre...)
+    parts = _call_parts(x)
+    parts === nothing ? _map_evaluated(rw, x) : _helper_call(helper, pre..., map(rw, parts)...)
 end
 
 """
@@ -3938,50 +3999,21 @@ macro fetch!(progress_var, x)
     esc(_fetch_rewrite(progress_var, x))
 end
 
+# Every call becomes `maybefetchindex!(pv, callee, args…)` and every property access
+# `maybefetchproperty!(pv, obj, name)`, including the accesses a named destructuring
+# `(; a, b) = src` makes (`_destructure_rewrite`). That is the shape an inline child's
+# forwarded parent properties take, `(; forwarded...) = __parent__`. Both helpers do
+# the plain thing for a callee or an object that is not DynamicObjects'.
 _fetch_rewrite(pv::Symbol, x) = x
 function _fetch_rewrite(pv::Symbol, x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _fetch_rewrite(pv, a), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _fetch_rewrite(pv, x.args[2])
-        rewritten = Any[_fetch_rewrite(pv, a) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!), pv, rewritten[1], lambda, rewritten[2:end]...))
-    end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_fetch_rewrite(pv, a) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!), pv, rewritten...))
-    end
-    if Meta.isexpr(x, :parameters)
-        # Keyword block of a fetched call (or named tuple). A keyword position
-        # cannot hold a bare call, so each element must be rewritten while
-        # staying valid keyword syntax — see `_fetch_rewrite_kwarg`. Routing
-        # the whole `:parameters` node through the generic walker below would
-        # turn a dotted shorthand `; obj.field` into a bare
-        # `maybefetchproperty!(…)` call and emit `invalid keyword argument
-        # syntax`.
-        return Expr(:parameters, Any[_fetch_rewrite_kwarg(pv, a) for a in x.args]...)
-    end
-    if Meta.isexpr(x, :.) && length(x.args) == 2 && x.args[2] isa QuoteNode
-        obj = _fetch_rewrite(pv, x.args[1])
-        name = x.args[2].value
-        return Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!), pv, obj, QuoteNode(name))
-    end
-    # Named-destructure assignment `(;a, b, c) = <source>` (incl. the
-    # trailing-comma `(;a, b, c,)` form — identical AST — and `::T`-typed
-    # names): rewrite each forwarded name to a `maybefetchproperty!` access so
-    # the forwarded properties thread progress + cache, exactly as an explicit
-    # `<source>.name` access already does. This is the shape DO's inline-child
-    # desugar emits as `(;forwarded...) = __parent__`; matching it here lets a
-    # `@fetch!` body thread through auto-forwarded parent properties. General
-    # over any source: for a non-DO source `maybefetchproperty!` degrades to
-    # `getproperty`, so the rewrite stays semantically identical to the plain
-    # destructure off-DO and only adds threading on a DO source. The shape per
-    # position (statement, `local`, `let`, `for`, comprehension) is
-    # `_destructure_rewrite`'s.
-    rewritten = _destructure_rewrite(x, a -> _fetch_rewrite(pv, a),
-        (src, nm) -> Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!), pv, src, QuoteNode(nm)))
-    rewritten === nothing || return rewritten
-    Expr(x.head, Any[_fetch_rewrite(pv, a) for a in x.args]...)
+    rw(a) = _fetch_rewrite(pv, a)
+    read(src, name) = _helper_call(:maybefetchproperty!, pv, src, QuoteNode(name))
+    parts = _call_parts(x)
+    parts === nothing || return _helper_call(:maybefetchindex!, pv, map(rw, parts)...)
+    Meta.isexpr(x, :parameters) && return _map_keywords(rw, _is_property_access, x)
+    _is_property_access(x) && return read(rw(x.args[1]), x.args[2].value)
+    rewritten = _destructure_rewrite(x, rw, read)
+    rewritten === nothing ? _map_evaluated(rw, x) : rewritten
 end
 
 # Extract `(binding_lhs, name_symbol)` for each element of a `(;…)` destructure's
@@ -4074,23 +4106,6 @@ function _destructure_header(x::Expr, rw, read, expand, wrap)
     Expr(:(=), Expr(:tuple, Any[lhs for (lhs, _) in binds]...), wrap(reads, rw(x.args[2])))
 end
 
-# Rewrite one element of a `:parameters` (keyword) block, keeping it valid
-# keyword syntax. The only element shape that needs special care is dotted
-# shorthand `; obj.field`: `walk_rhs` produces it from `; field` when `field`
-# is a sibling property, and the generic `_fetch_rewrite` would turn the `:.`
-# into a bare `maybefetchproperty!(…)` call — which Julia rejects in keyword
-# position. Wrap it back into an explicit `field = <rewritten obj.field>`.
-# Every other shape (`:kw` whose value is rewritten in place, bare-Symbol
-# shorthand `; k`, splat `; xs...`, nested `:call`) is already valid under the
-# generic recursion.
-_fetch_rewrite_kwarg(pv::Symbol, a) = _fetch_rewrite(pv, a)
-function _fetch_rewrite_kwarg(pv::Symbol, a::Expr)
-    if Meta.isexpr(a, :.) && length(a.args) == 2 && a.args[2] isa QuoteNode
-        return Expr(:kw, a.args[2].value, _fetch_rewrite(pv, a))
-    end
-    return _fetch_rewrite(pv, a)
-end
-
 # True iff `x` is a direct self-property / self-IP access `__self__.name` — the
 # shape `walk_rhs` rewrites a bare sibling reference into.
 _is_self_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 &&
@@ -4114,51 +4129,14 @@ _is_self_access(x) = Meta.isexpr(x, :.) && length(x.args) == 2 &&
 # dangling-`__progress__` footgun that killed the 1-arg `@fetch!`.
 _progress_self_rewrite(x) = x
 function _progress_self_rewrite(x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(_progress_self_rewrite, x)
-    # do-block with self-IP callee: desugar so the lambda lands after progress+callee
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call) &&
-       length(x.args[1].args) >= 1 && _is_self_access(x.args[1].args[1])
-        call = x.args[1]
-        lambda = _progress_self_rewrite(x.args[2])
-        rest = Any[_progress_self_rewrite(a) for a in call.args[2:end]]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!),
-            :__progress__, call.args[1], lambda, rest...))
+    parts = _call_parts(x)
+    if parts !== nothing && _is_self_access(parts[1])
+        return _helper_call(:maybefetchindex!, :__progress__, parts[1],
+            map(_progress_self_rewrite, parts[2:end])...)
     end
-    # self-IP call `__self__.g(args…)` → `maybefetchindex!(__progress__, __self__.g, args…)`.
-    # Keep the `__self__.g` callee literal; recurse into the args.
-    if Meta.isexpr(x, :call) && length(x.args) >= 1 && _is_self_access(x.args[1])
-        rest = Any[_progress_self_rewrite(a) for a in x.args[2:end]]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybefetchindex!),
-            :__progress__, x.args[1], rest...))
-    end
-    # Keyword block: a self dotted-shorthand `; __self__.field` would become a bare
-    # `maybefetchproperty!(…)` call (invalid in keyword position), so route each
-    # element through the self-scoped kwarg handler. Mirrors `_fetch_rewrite`'s
-    # handling of the same edge, scoped to self-accesses.
-    if Meta.isexpr(x, :parameters)
-        return Expr(:parameters, Any[_progress_self_rewrite_kwarg(a) for a in x.args]...)
-    end
-    # bare self-property access `__self__.y` → `maybefetchproperty!(__progress__, __self__, :y)`.
-    if _is_self_access(x)
-        return Expr(:call, GlobalRef(@__MODULE__, :maybefetchproperty!),
-            :__progress__, :__self__, QuoteNode(x.args[2].value))
-    end
-    # Anything else: recurse, leaving foreign calls / locals untouched.
-    Expr(x.head, Any[_progress_self_rewrite(a) for a in x.args]...)
-end
-
-# One `:parameters` element, kept valid keyword syntax — parallels
-# `_fetch_rewrite_kwarg` but scoped to self-accesses. A dotted self-shorthand
-# `; __self__.field` (what `walk_rhs` produces from `; field` for a sibling
-# property) is wrapped back into `field = maybefetchproperty!(…)`; every other
-# shape (incl. a non-self dotted shorthand `; obj.field`, which stays valid under
-# the generic recursion) routes through `_progress_self_rewrite`.
-_progress_self_rewrite_kwarg(a) = _progress_self_rewrite(a)
-function _progress_self_rewrite_kwarg(a::Expr)
-    if _is_self_access(a)
-        return Expr(:kw, a.args[2].value, _progress_self_rewrite(a))
-    end
-    return _progress_self_rewrite(a)
+    Meta.isexpr(x, :parameters) && return _map_keywords(_progress_self_rewrite, _is_self_access, x)
+    _is_self_access(x) && return _helper_call(:maybefetchproperty!, :__progress__, x.args...)
+    _map_evaluated(_progress_self_rewrite, x)
 end
 
 # ── Implied progress: the unmarked-body rewrite (decision `0yvb74c`) ──────────
@@ -4185,8 +4163,7 @@ _implied_progress_rewrite(pv::Symbol, x, self::Bool=true) = x
 function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
     rw(a) = _implied_progress_rewrite(pv, a, self)
     threads(access) = _is_property_access(access) && (self || access.args[1] !== :__self__)
-    Meta.isexpr(x, :quote) && return _map_interpolations(rw, x)
-    Meta.isexpr(x, (:inert, :curly, :where, :meta)) && return x
+    Meta.isexpr(x, (:curly, :where)) && return x
     if Meta.isexpr(x, :(::))
         return length(x.args) == 2 ? Expr(:(::), rw(x.args[1]), x.args[2]) : x
     end
@@ -4216,17 +4193,17 @@ function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
         return Expr(x.head, x.args[1], Any[rw(a) for a in x.args[2:end]]...)
     end
 
-    # `obj.f(args...) do … end`: the lambda is the first argument after the callee.
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = rw(x.args[2])
-        if !isempty(call.args) && threads(call.args[1])
-            rest = Any[rw(a) for a in call.args[2:end]]
-            return fixcall(Expr(:call, GlobalRef(@__MODULE__, :_call_threaded),
-                pv, _implied_progress_callee(pv, call.args[1], self), lambda, rest...))
-        end
-        callee = _is_property_access(call.args[1]) ? call.args[1] : rw(call.args[1])
-        return Expr(:do, fixcall(Expr(:call, callee, Any[rw(a) for a in call.args[2:end]]...)), lambda)
+    # `obj.f(args...)`, with or without a `do` block: keep the callee `obj.f` itself, so
+    # the helper receives the `IndexableProperty`; its receiver and the arguments are
+    # walked. Any other call stays the call it is.
+    parts = _call_parts(x)
+    if parts !== nothing
+        callee, args = parts[1], Any[rw(a) for a in parts[2:end]]
+        threads(callee) && return _helper_call(:_call_threaded,
+            pv, _implied_progress_callee(pv, callee, self), args...)
+        _is_property_access(callee) || (callee = rw(callee))
+        Meta.isexpr(x, :do) || return fixcall(Expr(:call, callee, args...))
+        return Expr(:do, fixcall(Expr(:call, callee, args[2:end]...)), args[1])
     end
 
     # Broadcast `obj.f.(args...)`: the progress node and the callee are scalars (a
@@ -4247,30 +4224,9 @@ function _implied_progress_rewrite(pv::Symbol, x::Expr, self::Bool=true)
         return Expr(:., callee, Expr(:tuple, args...))
     end
 
-    # `obj.f(args...)`: keep the callee `obj.f` itself, so the helper receives the
-    # `IndexableProperty`; its receiver and the arguments are walked.
-    if Meta.isexpr(x, :call) && !isempty(x.args)
-        if threads(x.args[1])
-            rest = Any[rw(a) for a in x.args[2:end]]
-            return fixcall(Expr(:call, GlobalRef(@__MODULE__, :_call_threaded),
-                pv, _implied_progress_callee(pv, x.args[1], self), rest...))
-        end
-        callee = _is_property_access(x.args[1]) ? x.args[1] : rw(x.args[1])
-        return fixcall(Expr(:call, callee, Any[rw(a) for a in x.args[2:end]]...))
-    end
-
-    # Keyword shorthand `; obj.field` stays keyword syntax: `field = <read>`.
-    if Meta.isexpr(x, :parameters)
-        return Expr(:parameters, Any[threads(a) ? Expr(:kw, a.args[2].value, rw(a)) : rw(a)
-                                     for a in x.args]...)
-    end
-    if Meta.isexpr(x, :kw) && length(x.args) == 2
-        return Expr(:kw, x.args[1], rw(x.args[2]))
-    end
-
+    Meta.isexpr(x, :parameters) && return _map_keywords(rw, threads, x)
     threads(x) && return _read_threaded_expr(pv, rw(x.args[1]), x.args[2].value)
-
-    Expr(x.head, Any[rw(a) for a in x.args]...)
+    _map_evaluated(rw, x)
 end
 
 _read_threaded_expr(pv::Symbol, receiver, name::Symbol) =
@@ -4384,7 +4340,7 @@ maybeprogress!(progress, f, args...; kwargs...) = f(args...; kwargs...)
 maybeprogress!(progress, ::typeof(noprogress), f, args...; kwargs...) =
     f(args...; kwargs...)
 
-# `@memo!` expands outside `@dynamic_progress`'s `_progress_rewrite`, so a
+# `@memo!` expands after `@dynamic_progress`'s `_call_rewrite`, so a
 # `@memo! foo(x)` inside a `@dynamic_progress` body lands at runtime as
 # `maybememoize!(maybeprogress!, __progress__, callee, args…)` — i.e. with
 # `maybeprogress!` swallowed as the first positional arg. These dispatch arms
@@ -4414,39 +4370,6 @@ maybeprogress!(progress, ip::IndexableProperty{name}, indices...; kwargs...) whe
         _fail_compute_status!(compute, s, e)
         rethrow()
     end
-end
-
-# Recursively rewrite every call site to `maybeprogress!($progress_var, …)`.
-# Mirrors `_call_rewrite`'s shape; orthogonal but stackable.
-#
-# `progress_var` is the in-scope identifier the call sites should reference
-# — typically `:__progress__`. Inside a Tb `@progress label body` block
-# (or anything that rebinds the identifier), `__progress__` gets the
-# per-block node, so the same emitted code transparently follows the
-# nesting.
-#
-# Stacking with `@memo!`: `@dynamic_progress`'s macro expansion runs before
-# `@memo!`'s (outside→in), so `@memo! foo(x)` is still a `:macrocall` here —
-# we just recurse into it like any other Expr. The inner `foo(x)` becomes
-# `maybeprogress!(__progress__, foo, x)`. When `@memo!` expands later, its
-# own `_call_rewrite` sees that `:call` and turns it into
-# `maybememoize!(maybeprogress!, __progress__, foo, x)`. The
-# `maybememoize!(::typeof(maybeprogress!), …)` dispatch arms (above) then
-# do the right thing at runtime.
-_progress_rewrite(progress_var::Symbol, x) = x
-function _progress_rewrite(progress_var::Symbol, x::Expr)
-    Meta.isexpr(x, :quote) && return _map_interpolations(a -> _progress_rewrite(progress_var, a), x)
-    if Meta.isexpr(x, :do) && length(x.args) == 2 && Meta.isexpr(x.args[1], :call)
-        call = x.args[1]
-        lambda = _progress_rewrite(progress_var, x.args[2])
-        rewritten = Any[_progress_rewrite(progress_var, a) for a in call.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybeprogress!), progress_var, rewritten[1], lambda, rewritten[2:end]...))
-    end
-    if Meta.isexpr(x, :call) && length(x.args) >= 1
-        rewritten = Any[_progress_rewrite(progress_var, a) for a in x.args]
-        return fixcall(Expr(:call, GlobalRef(@__MODULE__, :maybeprogress!), progress_var, rewritten...))
-    end
-    Expr(x.head, Any[_progress_rewrite(progress_var, a) for a in x.args]...)
 end
 
 """
@@ -4483,7 +4406,7 @@ Standalone:
 macro dynamic_progress(progress_var, body)
     progress_var isa Symbol ||
         error("@dynamic_progress: progress var must be a Symbol, got $(progress_var)")
-    esc(_progress_rewrite(progress_var, body))
+    esc(_call_rewrite(body, :maybeprogress!, progress_var))
 end
 
 # A value mutated in place since it was computed has no recompute path either: a
@@ -4777,7 +4700,7 @@ elseif e.head in (:kw, :(=))
                 error("Assignment to `$s` in a property RHS shadows property `$s`$loc. This writes to the property cache, not a local variable. Declare it with `local $s` (or `local $s = ...`) or use `let $s = ...` to make it a local.")
             end
         end
-        Expr(e.head, _walk_assign_target(lhs; locals, properties, lnn),
+        Expr(e.head, _map_target(a -> walk_rhs(a; locals, properties, lnn), lhs),
             walk_rhs.(e.args[2:end]; locals, properties, lnn)...)
     end
 elseif e.head == :quote
@@ -6147,19 +6070,6 @@ function _shadowed_lhs(lhs::Expr, properties, locals)
     end
     out
 end
-
-# An assignment target with its reads walked. A bound name stays as it is; the
-# container of a field or index target (`a.b = …`, `a[i] = …`) and a type
-# annotation (`x::T = …`) are reads, walked at any depth of a destructuring
-# (`a.b, c[i] = …`, `(a.b, (c, d...)) = …`).
-_walk_assign_target(lhs; kwargs...) = lhs
-_walk_assign_target(lhs::Expr; kwargs...) = _walk_assign_target(Val(lhs.head), lhs; kwargs...)
-_walk_assign_target(::Val, lhs; kwargs...) = lhs
-_walk_assign_target(::Union{Val{:.}, Val{:ref}}, lhs; kwargs...) = walk_rhs(lhs; kwargs...)
-_walk_assign_target(::Union{Val{:tuple}, Val{:...}}, lhs; kwargs...) =
-    Expr(lhs.head, Any[_walk_assign_target(a; kwargs...) for a in lhs.args]...)
-_walk_assign_target(::Val{:(::)}, lhs; kwargs...) = length(lhs.args) == 2 ?
-    Expr(:(::), _walk_assign_target(lhs.args[1]; kwargs...), walk_rhs(lhs.args[2]; kwargs...)) : lhs
 
 _collect_leaves(e) = error("unsupported destructuring element: $e")
 _collect_leaves(e::Symbol) = Symbol[e]
