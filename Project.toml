@@ -25,7 +25,7 @@ DataFramesArrowExt = ["Arrow", "DataFrames"]
 [sources]
 Malt = {url = "https://github.com/nsiccha/Malt.jl.git", rev = "ca7ef5b85aba45fd4bae96fefb79195159dff9a3"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
+SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "aee4dfba34623188dc7bb35d0e5fbac83edeaabc"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl", rev = "main"}
 
 [compat]
@@ -36,7 +36,7 @@ DataFrames = "1"
 Malt = "1.5"
 MappedArrays = "0.4.3"
 ScopedValues = "1.6"
-SelectiveTests = "0.1.1"
+SelectiveTests = "0.1.2"
 TestItemRunner = "1"
 Treebars = "0.1.8"
 julia = "1.10"
