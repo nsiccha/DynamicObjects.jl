@@ -2670,7 +2670,7 @@ property; `@fetch!` and `@progress` thread their reads through both.
 fetchindex!(::Nothing, ip, indices...; fetch=Base.fetch, kwargs...) = memoize!(ip, indices...; fetch, kwargs...)
 
 """
-    fetchproperty(fetch, o, name::Symbol)
+    fetchproperty(fetch, o, name::Symbol; retry_failed=false)
 
 Like [`fetchindex`](@ref) but for bare (non-indexed) properties. Triggers
 computation via the `PropertyCache` and calls `fetch(rv, status)` where `rv`
@@ -2678,10 +2678,14 @@ is a [`Pending`](@ref) handle (the compute is still in flight — `fetch` it to
 block for the value) or the already-computed result, and `status` is the
 substatus object or `nothing`.
 
+As with `fetchindex`, a failure recorded by an earlier computation is thrown
+again, so repeated polls do not restart failing work; `retry_failed=true`
+computes it afresh, as an ordinary read `o.name` does.
+
 Fixed fields, indexed property wrappers and objects without an
 `AbstractThreadsafeDict` cache pass the value directly to `fetch` with no status.
 """
-fetchproperty(fetch, o, name::Symbol) = begin
+fetchproperty(fetch, o, name::Symbol; retry_failed=false) = begin
     if !(hasfield(typeof(o), :cache) && getfield(o, :cache) isa PropertyCache)
         return fetch(getproperty(o, name), nothing)
     end
@@ -2694,10 +2698,10 @@ fetchproperty(fetch, o, name::Symbol) = begin
         return fetch(getproperty(o, name), nothing)
     end
     if c isa MountedThreadsafeDict && (c.probe !== nothing || name in c.opaque)
-        return _mounted_fetchproperty(fetch, c, o, name)
+        return _mounted_fetchproperty(fetch, c, o, name; retry_failed)
     end
     substatus_f = _bare_substatus_f(o, name)
-    rv = get!(_bare_compute(o, name), c, name; substatus=substatus_f, fetch=identity)
+    rv = get!(_bare_compute(o, name), c, name; substatus=substatus_f, fetch=identity, retry_failed)
     s = lock(c.lock) do; get(c.status, name, nothing); end
     fetch(rv, s)
 end
@@ -6462,15 +6466,15 @@ function _probe_read(c::MountedThreadsafeDict, probe::_OpaqueProbe, o, name::Sym
     link === nothing ? getproperty(requester, name) : _getorcompute_linked(requester, name, link)
 end
 
-function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol)
+function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol; retry_failed)
     probe = c.probe
     if probe !== nothing
         name in c.opaque && return fetch(_opaque_bare!(probe.requester, name, probe), nothing)
         name in c.invalidated && !(name in _REMOUNT_STATUS_NAMES) && _taint!(probe, name)
-        return fetchproperty(fetch, probe.requester, name)
+        return fetchproperty(fetch, probe.requester, name; retry_failed)
     end
     oc = _OpaqueSubcache(c.namespace, name, o, c.namespace.cache, c)
-    rv = _opaque_get!(oc, name, nothing; fetch=identity)
+    rv = _opaque_get!(oc, name, nothing; fetch=identity, retry_failed)
     fetch(rv, _opaque_status(oc, name))
 end
 
