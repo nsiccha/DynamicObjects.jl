@@ -165,6 +165,7 @@ end
     @dynamicstruct struct SharedPlumbing
         base::Int
         text(i::Int; a="x", b=1) = string(a, b + base, i)
+        twin(i::Int; a="x", b=1) = (a, b, i)
         pair(i::Int; c=1.0, d=:d) = (c, d, i)
         table(i::Int; e=[1], f=nothing) = Dict(i => e)
         list(i::Int; g='g', h=1//2) = [i]
@@ -184,6 +185,10 @@ end
     object = SharedPlumbing(1)
     @test use(object, :text, (; a="y")) == "y22"
     before = map(instances, shared)
+    # Storing a computed value depends on the type of the key alone.
+    computes = instances(DO._run_cache_compute!)
+    @test use(object, :twin, (; a="y")) == ("y", 1, 2)
+    @test instances(DO._run_cache_compute!) == computes
     @test use(object, :pair, (; d=:e, c=2.0)) == (2.0, :e, 2)
     @test use(object, :table, (; e=[1.5])) == Dict(2 => [1.5])
     @test use(object, :list, (; g="g", h=2)) == [2]

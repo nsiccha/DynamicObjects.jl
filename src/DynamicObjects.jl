@@ -2159,13 +2159,13 @@ end
 Base.@nospecializeinfer _settled!(@nospecialize(f), @nospecialize(value)) = nothing
 Base.@nospecializeinfer _settled!(@nospecialize(s::_Settling), @nospecialize(value)) =
     _property_settled!(s.o, s.name, value, s.args, s.kwargs)
-_failed!(f) = nothing
-_failed!(s::_Settling) = _settled_local!(s, s.local_value)
+_failed!(@nospecialize(f)) = nothing
+_failed!(@nospecialize(s::_Settling)) = _settled_local!(s, s.local_value)
 # A producer that mirrors another process's node owns its terminal progress state.
-_finish_compute_status!(f, status) = _finalize_substatus!(status)
-_fail_compute_status!(f, status, err) = _fail_substatus!(status, err)
-_finish_compute_status!(s::_Settling, status) = _finish_compute_status!(s.f, status)
-_fail_compute_status!(s::_Settling, status, err) = _fail_compute_status!(s.f, status, err)
+_finish_compute_status!(@nospecialize(f), status) = _finalize_substatus!(status)
+_fail_compute_status!(@nospecialize(f), status, err) = _fail_substatus!(status, err)
+_finish_compute_status!(@nospecialize(s::_Settling), status) = _finish_compute_status!(s.f, status)
+_fail_compute_status!(@nospecialize(s::_Settling), status, err) = _fail_compute_status!(s.f, status, err)
 _settled_local!(s::_Settling, ::Nothing) = nothing
 function _settled_local!(s::_Settling, local_value::Base.RefValue{Any})
     value = local_value[]

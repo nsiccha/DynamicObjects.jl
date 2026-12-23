@@ -159,6 +159,7 @@ function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(kwargs), 
         c.owner, Symbol, args...))
     owner_status <: Treebars.ProgressNode && _request_label!(steps, c, owner_status)
     _request!(steps, :body, Tuple{typeof(_run_cache_compute!),cache,key,_MemoLatch,compute,status})
+    _request!(steps, :body, Tuple{compute,status})   # which `_run_cache_compute!` calls untyped
     _request!(steps, :body, _signature(_add_keywords((; __status__=status), K),
         typeof(_computeproperty), c.owner, Symbol, args...))
 end
