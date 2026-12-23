@@ -284,8 +284,9 @@ is responsible for replaying the correct inputs, including any seed or file.
 A disk-cached producer must also support restoring a valid live resource.
 DynamicObjects drops its reference and leaves resource finalization to the owner.
 """
-memo_native_bytes(owner_type, property, value) = _undeclared_native_bytes(value)
-memo_native_bytes(value) = nothing
+memo_native_bytes(@nospecialize(owner_type), @nospecialize(property), @nospecialize(value)) =
+    _undeclared_native_bytes(value)
+memo_native_bytes(@nospecialize(value)) = nothing
 
 # Objects that a declaration made releasable, by identity and held weakly.
 # Only mutable objects have an identity that costs nothing to compare. Each
@@ -305,23 +306,23 @@ function _remember_native!(v, bytes)
 end
 
 # A property declaration never reaches this fallback, so its `nothing` holds.
-function _undeclared_native_bytes(v)
+Base.@nospecializeinfer function _undeclared_native_bytes(@nospecialize(v))
     bytes = memo_native_bytes(v)
     (bytes === nothing && ismutable(v)) || return bytes
-    lock(_MEMO_LOCK) do
+    @lock _MEMO_LOCK begin
         entry = get(_DECLARED_NATIVE, objectid(v), nothing)
         entry !== nothing && entry[1].value === v ? entry[2] : nothing
     end
 end
 
-function _publication_native_bytes(c, key, f, v)
+# Compiled once for all properties, keys and results. `@lock`, because the type of a closure
+# that captures them would bring back one copy for each.
+Base.@nospecializeinfer function _publication_native_bytes(c, @nospecialize(key), @nospecialize(f), @nospecialize(v))
     _memo_retention_enabled() && f isa _Settling || return nothing
     (_plain_memo(v) || _is_dynamic_object(v) || v isa IndexableProperty) && return nothing
     # Constructor seeds, @state and versioned properties never opt in. Run
     # user code outside cache locks and inside the normal compute error path.
-    eligible = lock(c.lock) do
-        lock(() -> _eligible_memo(_MEMO_PROTECTED_NAMES, f, key), _MEMO_LOCK)
-    end
+    eligible = @lock c.lock @lock _MEMO_LOCK _eligible_memo(_MEMO_PROTECTED_NAMES, f, key)
     eligible || return nothing
     bytes = memo_native_bytes(typeof(f.o), Val(f.name), v)
     (bytes === nothing || bytes === missing || (bytes isa Int && bytes >= 0)) ||
@@ -329,9 +330,10 @@ function _publication_native_bytes(c, key, f, v)
     bytes
 end
 
-function _register_publication!(c, key, latch, f, v, native_bytes)
+# Compiled per type of `key`, which indexes the dictionaries, and not per property or result.
+function _register_publication!(c, key, latch, @nospecialize(f), @nospecialize(v), @nospecialize(native_bytes))
     f isa _Settling && (native_bytes !== nothing || _plain_memo_payload(v)) || return
-    eligible = lock(() -> _eligible_memo(_MEMO_PROTECTED_NAMES, f, key), _MEMO_LOCK)
+    eligible = @lock _MEMO_LOCK _eligible_memo(_MEMO_PROTECTED_NAMES, f, key)
     eligible || return
     store = _scope_dict(c.cache, key)
     store isa _MemoValues{<:Any,Any} || return

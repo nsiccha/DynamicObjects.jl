@@ -156,6 +156,45 @@ using TestItemRunner
     @test first_call() == "de810" && BODY_RUNS[] == 1
 end
 
+# snag kb-compile-trace-bf5d1da0: an app's start-up compiled the request builder and the storage
+# path again for every property and set of keywords, though they only pass the types on.
+@testitem "properties and keyword sets share the request builder and the storage path" tags=[:core] begin
+    using DynamicObjects
+    const DO = DynamicObjects
+    const SETTLED = Any[]
+    @dynamicstruct struct SharedPlumbing
+        base::Int
+        text(i::Int; a="x", b=1) = string(a, b + base, i)
+        pair(i::Int; c=1.0, d=:d) = (c, d, i)
+        table(i::Int; e=[1], f=nothing) = Dict(i => e)
+        list(i::Int; g='g', h=1//2) = [i]
+        hooked(i::Int; j="j") = i + base
+        DynamicObjects.property_settled(__self__, ::Val{:hooked}, value, i; j="default") =
+            push!(SETTLED, (value, i, j))
+    end
+    instances(f) = sum(m -> count(!isnothing, Base.specializations(m)), methods(f))
+    shared = (DO._signature, DO._add_keywords, DO._drop_keywords, DO._request_memoized_call!,
+              DO._adopt_source_child, DO._publication_native_bytes, DO._settled!, DO._property_settled!)
+    function use(object, name, keywords)
+        r = DO.precompile_indexed_property!(SharedPlumbing, name, Tuple{Int}; kwargs=typeof(keywords))
+        @test isempty(r.declined) && isempty(r.skipped)
+        getproperty(object, name)(1)
+        getproperty(object, name)(2; keywords...)
+    end
+    object = SharedPlumbing(1)
+    @test use(object, :text, (; a="y")) == "y22"
+    before = map(instances, shared)
+    @test use(object, :pair, (; d=:e, c=2.0)) == (2.0, :e, 2)
+    @test use(object, :table, (; e=[1.5])) == Dict(2 => [1.5])
+    @test use(object, :list, (; g="g", h=2)) == [2]
+    @test map(instances, shared) == before
+
+    # The hook still receives the call's keywords, and a property without one takes any.
+    @test use(object, :hooked, (; j=3)) == 3
+    @test SETTLED == [(2, 1, "default"), (3, 2, 3)]
+    @test DO.property_settled(object, Val(:text), "y", 1; a=1, b=2) === nothing
+end
+
 @testmodule IndexedCallTraces begin
 using Test
 export check_traces

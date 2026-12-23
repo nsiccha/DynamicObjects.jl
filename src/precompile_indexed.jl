@@ -3,6 +3,10 @@
 # `_memoize_linked!`, `_get_or_start!`, `_default_substatus`, `_run_cache_compute!`, `fresh`
 # and `_computeproperty_body`: a change to one of them changes the requests here.
 # `test/precompile_indexed.jl` compares the two with `--trace-compile`.
+#
+# An app requests hundreds of calls at start-up, each with its own argument and keyword types.
+# Those types are only data here, so every function that takes one is `@nospecialize`d on it.
+# Otherwise Julia compiles this file's functions again for each requested call.
 
 """
     DynamicObjects.precompile_indexed_property!(T, name, args; kwargs=@NamedTuple{}, fresh=false,
@@ -56,13 +60,14 @@ calls through dynamic dispatch, reading and writing `@cached` and `@mmap` files,
 the failure of a call that throws, and calls on a [`remount`](@ref) view are not covered.
 Throws an `ArgumentError` when `T` has no indexed property `name` that accepts `args`.
 """
-function precompile_indexed_property!(T::Type, name::Symbol, args::Type{<:Tuple};
+function precompile_indexed_property!(@nospecialize(T::Type), name::Symbol, @nospecialize(args::Type{<:Tuple});
         kwargs::Type{<:NamedTuple}=@NamedTuple{}, fresh::Bool=false,
         owner_status::Union{Nothing,Type}=nothing, status::Union{Nothing,Type}=nothing,
         result_types=nothing)
+    @nospecialize kwargs owner_status status result_types
     info = _checked_indexed_property(T, name, args)
     memoized = !(fresh || info.fresh)
-    call = _IndexedCall(T, name, args, memoized ? _drop_keywords(kwargs, (:fetch, :retry_failed)) : kwargs)
+    call = _IndexedCall(T, name, args, memoized ? _drop_keywords(kwargs, [:fetch, :retry_failed]) : kwargs)
     owner_status = _or_any(something(owner_status, _owner_status_type(T)))
     status = _or_any(something(status, _body_status_type(call, owner_status, memoized)))
     steps = OrderedDict{Symbol,Symbol}()
@@ -90,7 +95,7 @@ end
 _property(c::_IndexedCall) = IndexableProperty{c.name,c.owner,ThreadsafeDict{Any,Any}}
 _key_type(c::_IndexedCall) = _MemoKey{c.args,c.kwargs}
 
-function _checked_indexed_property(T, name, args)
+function _checked_indexed_property(@nospecialize(T), name, @nospecialize(args))
     isconcretetype(T) || throw(ArgumentError("$T is not a concrete type"))
     info = metafirst(T, name)
     flags = info === nothing ? nothing : _materialization_flags(info)
@@ -116,16 +121,17 @@ _request!(steps, step::Symbol, signature::Type) =
                           Base.precompile(signature) ? :accepted : :declined)
 
 # The signature of `f(args...; kwargs...)`, whose keywords reach `Core.kwcall` in order.
-_signature(K::Type{<:NamedTuple}, f, args...) =
+_signature(@nospecialize(K::Type{<:NamedTuple}), @nospecialize(f), @nospecialize(args...)) =
     fieldcount(K) == 0 ? Tuple{f,args...} : Tuple{typeof(Core.kwcall),K,f,args...}
-_add_keywords(added::NamedTuple, K) =
+_add_keywords(@nospecialize(added::NamedTuple), @nospecialize(K)) =
     NamedTuple{(keys(added)..., fieldnames(K)...),Tuple{values(added)...,fieldtypes(K)...}}
-function _drop_keywords(K, dropped)
-    names = filter(!in(dropped), fieldnames(K))
-    NamedTuple{names,Tuple{(fieldtype(K, n) for n in names)...}}
+function _drop_keywords(@nospecialize(K), dropped::Vector{Symbol})
+    kept = Int[i for i in 1:fieldcount(K) if !(fieldname(K, i) in dropped)]
+    NamedTuple{Tuple(Symbol[fieldname(K, i) for i in kept]),Tuple{Any[fieldtype(K, i) for i in kept]...}}
 end
 
-function _request_memoized_call!(steps, c::_IndexedCall, kwargs, owner_status, status)
+function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(kwargs), @nospecialize(owner_status),
+                                 @nospecialize(status))
     args, K, key, cache = fieldtypes(c.args), c.kwargs, _key_type(c), ThreadsafeDict{Any,Any}
     fetch = :fetch in fieldnames(kwargs) ? fieldtype(kwargs, :fetch) : typeof(Base.fetch)
     _request!(steps, :call, _signature(kwargs, _property(c), args...))
@@ -158,7 +164,7 @@ function _request_memoized_call!(steps, c::_IndexedCall, kwargs, owner_status, s
 end
 
 # `_default_substatus` labels the node through `Val(name)`, which it knows only at run time.
-function _request_label!(steps, c::_IndexedCall, owner_status)
+function _request_label!(steps, c::_IndexedCall, @nospecialize(owner_status))
     # Whether the declaration has a docstring is a constant: its keyword body needs no code.
     _request!(steps, :progress, first(_call_signatures(c, _is_property_documented, owner_status)))
     # Only a documented declaration has a description method of its own.
@@ -188,7 +194,8 @@ end
 # The dispatches of `_computeproperty_body`, and the keyword body itself.
 # A fresh call enters `_computeproperty_body` with `__status__=nothing` and reads the
 # object's node there, while a memoized call passes its substatus directly.
-function _request_body!(steps, c::_IndexedCall, status; entry_status=status)
+function _request_body!(steps, c::_IndexedCall, @nospecialize(status); entry_status=status)
+    @nospecialize entry_status
     args = fieldtypes(c.args)
     _request!(steps, :body, _signature(_add_keywords((; __status__=entry_status), c.kwargs),
         typeof(_computeproperty_body), c.owner, Symbol, args...))
@@ -196,7 +203,7 @@ function _request_body!(steps, c::_IndexedCall, status; entry_status=status)
     _request_with_defaults!(steps, :body, c, compute_property, status)
 end
 # `f(object, Val(name), args...; __status__, kwargs...)`, and the keyword body it reaches.
-function _request_with_defaults!(steps, step, c::_IndexedCall, f, status)
+function _request_with_defaults!(steps, step, c::_IndexedCall, f, @nospecialize(status))
     call, body = _call_signatures(c, f, status)
     _request!(steps, step, call)
     body === nothing ? _record!(steps, step, :skipped) : _request!(steps, step, body)
@@ -208,14 +215,14 @@ end
 # A step that needs the value is skipped, as for a value of unknown type.
 _or_any(R) = R === Union{} ? Any : R
 
-_owner_status_type(T) = Base.promote_op(compute_property, T, Val{:__status__})
+_owner_status_type(@nospecialize(T)) = Base.promote_op(compute_property, T, Val{:__status__})
 _executor_types(c::_IndexedCall) =
     Base.uniontypes(_or_any(Base.promote_op(property_executor, c.owner, Val{c.name})))
 
 # The type of the progress node the body receives: its own, created under the object's
 # (`_indexed_substatus_f`), or the object's when the call creates none. The default
 # `__substatus__` reads the object's node from its untyped cache, so infer what it calls.
-function _body_status_type(c::_IndexedCall, owner_status, memoized)
+function _body_status_type(c::_IndexedCall, @nospecialize(owner_status), memoized)
     memoized || return owner_status
     args = fieldtypes(c.args)
     K = _add_keywords((; __status__=owner_status, __pending__=Bool), c.kwargs)
@@ -236,7 +243,7 @@ _return_type(signature) =
 # A body that runs with progress reads its siblings through `_read_threaded`, whose result
 # Julia does not infer. The value has the same type without progress, where the reads are
 # inferred.
-function _result_type(c::_IndexedCall, status)
+function _result_type(c::_IndexedCall, @nospecialize(status))
     local R
     for S in (status, Nothing)
         call, body = _call_signatures(c, compute_property, S)
@@ -248,7 +255,7 @@ end
 
 # The call of `f`, which has one method per declaration, with the given keywords, and the
 # keyword body that call reaches.
-function _call_signatures(c::_IndexedCall, f, status)
+function _call_signatures(c::_IndexedCall, f, @nospecialize(status))
     K = _add_keywords((; __status__=status), c.kwargs)
     call = _signature(K, typeof(f), c.owner, Val{c.name}, fieldtypes(c.args)...)
     call, _keyword_body_signature(c, f, K, call)
@@ -258,7 +265,7 @@ end
 # body. A default that reads a sibling property comes out of the object's untyped cache, so
 # Julia cannot infer that second call and compiles it only when it happens. Its signature
 # needs the type of every keyword, given or default; `nothing` when one is unknown.
-function _keyword_body_signature(c::_IndexedCall, f, K, call)
+function _keyword_body_signature(c::_IndexedCall, f, @nospecialize(K), @nospecialize(call))
     m = which(f, Tuple{c.owner,Val{c.name},fieldtypes(c.args)...})
     body = Base.bodyfunction(m)
     body === nothing && return nothing
@@ -268,7 +275,7 @@ function _keyword_body_signature(c::_IndexedCall, f, K, call)
     defaults = _inferred_arguments(call, body)
     types = Type[]
     for (i, k) in enumerate(names)
-        S = k === slurp ? Base.promote_op(pairs, _drop_keywords(K, Tuple(names))) :
+        S = k === slurp ? Base.promote_op(pairs, _drop_keywords(K, names)) :
             k in fieldnames(K) ? fieldtype(K, k) :
             _default_type(c, k, defaults === nothing ? Any : defaults[i])
         isconcretetype(S) || return nothing
@@ -280,7 +287,7 @@ end
 # The inferred argument types of the one call to `f` in `signature`'s method, or `nothing`.
 # Read before optimization, which can inline `f`. A method with varargs splats them into the
 # call: `Core._apply_iterate(iterate, f, tuples...)`.
-function _inferred_arguments(signature, f)
+function _inferred_arguments(@nospecialize(signature), @nospecialize(f))
     found = nothing
     for (src, _) in Base.code_typed_by_type(signature; optimize=false), statement in src.code
         call = Meta.isexpr(statement, :(=)) ? statement.args[2] : statement
@@ -307,7 +314,7 @@ end
 
 # A default Julia cannot infer is known when it reads a property: the one the declaration
 # names, or the property's own wrapper in the keyword every indexed property carries.
-function _default_type(c::_IndexedCall, k::Symbol, inferred)
+function _default_type(c::_IndexedCall, k::Symbol, @nospecialize(inferred))
     isconcretetype(inferred) && return inferred
     written = unique(Any[a.default for info in metaall(c.owner, c.name)
         for a in map(_signature_argument, last(_split_signature(info.indices)))
@@ -315,7 +322,7 @@ function _default_type(c::_IndexedCall, k::Symbol, inferred)
     read = isempty(written) && k === c.name ? k : length(written) == 1 ? only(written) : nothing
     read isa Symbol ? _property_type(c.owner, read) : Any
 end
-function _property_type(T, name::Symbol)
+function _property_type(@nospecialize(T), name::Symbol)
     info = metafirst(T, name)
     info === nothing && return Any
     flags = _materialization_flags(info)
@@ -324,17 +331,12 @@ function _property_type(T, name::Symbol)
                     Base.promote_op(compute_property, T, Val{name})
 end
 
-# The methods that store a computed value of type `R`, each reached through a value Julia
-# does not infer.
-function _request_store!(steps, c::_IndexedCall, result_types)
+# The method that storing a computed value of type `R` dispatches to: the rest of the storage
+# path takes any value and is compiled with this package.
+function _request_store!(steps, c::_IndexedCall, @nospecialize(result_types))
     isempty(result_types) && return _record!(steps, :store, :skipped)
     # A call that always throws stores nothing, so it misses no request here.
-    result_types = [R for R in result_types if R !== Union{}]
-    key, cache = _key_type(c), ThreadsafeDict{Any,Any}
-    compute = Base.promote_op(_indexed_compute, c.owner, Val{c.name}, key)
     for R in result_types
-        _request!(steps, :store, Tuple{typeof(_adopt_source_child),c.owner,Symbol,key,R})
-        _request!(steps, :store, Tuple{typeof(_publication_native_bytes),cache,key,compute,R})
-        _request!(steps, :store, Tuple{typeof(_settled!),compute,R})
+        R === Union{} || _request!(steps, :store, Tuple{typeof(_plain_memo),R})
     end
 end
