@@ -424,10 +424,24 @@ _publishable(g::_PublishGuard) = lock(g.cache.lock) do
     get(g.cache.computing, g.key, nothing) === g.latch
 end
 
-_with_publish_guard(compute, f, c, key, cnd) = compute()
-function _with_publish_guard(compute, f::_Settling, c, key, cnd)
-    frame = _ActiveMemo(cnd, f.name, _active_computation(), _PublishGuard(c, key, cnd))
-    task_local_storage(compute, _ACTIVE_MEMO, frame)
+# The value of `f(s)` and its declared native size. A property's computation runs under a
+# publish guard. Written without `task_local_storage(body, …)`: the type of a closure over
+# `f` would compile this once per property.
+function _guarded_compute(c, key, cnd, @nospecialize(f), @nospecialize(s))
+    f isa _Settling || return _compute_with_native_bytes(c, key, f, s)
+    storage = task_local_storage()
+    outer = _active_computation()
+    storage[_ACTIVE_MEMO] = _ActiveMemo(cnd, f.name, outer, _PublishGuard(c, key, cnd))
+    try
+        _compute_with_native_bytes(c, key, f, s)
+    finally
+        outer === nothing ? delete!(storage, _ACTIVE_MEMO) : (storage[_ACTIVE_MEMO] = outer)
+    end
+end
+function _compute_with_native_bytes(c, @nospecialize(key), @nospecialize(f), @nospecialize(s))
+    value = f(s)
+    # The native-size hook can itself read properties before publication.
+    value, _publication_native_bytes(c, key, f, value)
 end
 
 function _active_computation()
@@ -480,20 +494,19 @@ end
 # was invalidated, so it publishes nothing: its value (or failure) goes to its own caller only.
 # That caller is the inline one this returns to, or the blocking caller that started it through
 # an executor and waits for `cnd.own` (`_await_own!`).
-function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f, s)
+#
+# Compiled per type of `key`, which indexes the dictionaries, and not per property: `f` and
+# `s` are only passed on, and `@lock` keeps them out of a closure's type.
+function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, @nospecialize(f), @nospecialize(s))
     local v, native_bytes
     _start_substatus!(s)
     try
-        v, native_bytes = _with_publish_guard(f, c, key, cnd) do
-            value = f(s)
-            # The native-size hook can itself read properties before publication.
-            value, _publication_native_bytes(c, key, f, value)
-        end
+        v, native_bytes = _guarded_compute(c, key, cnd, f, s)
     catch e
         # Fail the node before waking waiters: a waiter that shows it under its own
         # node (`_linked`) keeps it there exactly when it reads as failed.
         !isnothing(s) && _fail_compute_status!(f, s, e)
-        lock(c.lock) do
+        @lock c.lock begin
             if get(c.computing, key, nothing) === cnd
                 delete!(c.computing, key)
                 c.errors[key] = e
@@ -507,18 +520,21 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
     # The node must be terminal before releasing waiters: a remote waiter can close
     # its progress mirror as soon as fetch returns.
     !isnothing(s) && _finish_compute_status!(f, s)
-    stored, published = lock(c.lock) do
+    local stored, published
+    @lock c.lock begin
         if get(c.computing, key, nothing) !== cnd
             _own_outcome!(cnd, (:value, v))   # its caller gets it, unstored
             notify(cnd)                # retracted mid-flight (its waiters already woke then)
-            return (v, false)
+            return v
         end
         existing = get(c.cache, key, _missing_sentinel)
         published = existing === _missing_sentinel
         if published
             c.cache[key] = v
             _record_publication_site!(f, key, v)
-            _memo_retention_enabled() && _register_publication!(c, key, cnd, f, v, native_bytes)
+            # Dispatched at run time, so a process without memo retention never compiles it.
+            _memo_retention_enabled() &&
+                Base.inferencebarrier(_register_publication!)(c, key, cnd, f, v, native_bytes)
             existing = v
         else
             _on_hit!(c, key)          # defensive: someone published first
@@ -526,7 +542,7 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
         delete!(c.computing, key)
         _own_outcome!(cnd, (:value, existing))
         notify(cnd)                    # leave c.status[key] finalized — getstatus / the "(cached)" note rely on it
-        (existing, published)
+        stored = existing
     end
     published && _settled!(f, stored)
     published && _memo_retention_enabled() &&
@@ -561,7 +577,7 @@ end
 
 # Hand `cnd`'s outcome to the blocking caller that started its computation through an
 # executor, if one waits (`_MemoLatch.own`). Called under the cache lock, before `notify`.
-_own_outcome!(cnd::_MemoLatch, outcome) = (cnd.own === nothing || (cnd.own = outcome); nothing)
+_own_outcome!(cnd::_MemoLatch, @nospecialize(outcome)) = (cnd.own === nothing || (cnd.own = outcome); nothing)
 
 # Take `cnd`'s own outcome if it has one (under the cache lock); `_missing_sentinel` until then.
 function _take_own!(cnd::_MemoLatch)

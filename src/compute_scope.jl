@@ -179,13 +179,14 @@ end
 # A wrapper or a constructor seed is never claimed. Only the ordinary property
 # producers carry _Settling; state and identity have their existing prune roles.
 _eligible_memo(protected_names, f, key) = false
-function _eligible_memo(protected_names, f::_Settling, key)
+Base.@nospecializeinfer function _eligible_memo(protected_names, @nospecialize(f::_Settling), @nospecialize(key))
     name, o = f.name, f.o
     _is_dunder(name) && return false
     key isa Symbol && haskey(getfield(o, :cache).seed, name) && return false
     # One metadata walk per type in the report, including its deferred jobs.
-    protected = get!(protected_names, typeof(o)) do
-        union!(Set{Symbol}(_state_names(typeof(o))), _computed_version_names(typeof(o)))
+    T = typeof(o)
+    protected = get!(protected_names, T) do
+        union!(Set{Symbol}(_state_names(T)), _computed_version_names(T))
     end
     name ∉ protected
 end

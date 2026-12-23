@@ -173,8 +173,8 @@ end
 
 # Record on a published child where its parent holds it: the parent's indexed
 # property `f.name` under memo key `key`. Called under that property's cache lock.
-_record_publication_site!(f, key, v) = nothing
-function _record_publication_site!(f::_Settling, key::_MemoKey, v)
+_record_publication_site!(@nospecialize(f), @nospecialize(key), @nospecialize(v)) = nothing
+function _record_publication_site!(@nospecialize(f::_Settling), @nospecialize(key::_MemoKey), @nospecialize(v))
     _is_dynamic_object(v) || return nothing
     pc = getfield(v, :cache)
     store = pc.cache

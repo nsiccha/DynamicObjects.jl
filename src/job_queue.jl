@@ -568,8 +568,8 @@ _queued_status(_) = nothing
 # waits its turn there as a `QueuedCall`, and the caller waits for its value; any other
 # executor starts memoized computations only, so a fresh one runs inline. `status` is the
 # call's pending progress node; it starts when the computation runs.
-_fresh_through(executor, compute, status=nothing) = (_start_substatus!(status); compute())
-function _fresh_through(e::QueueExecutor, compute, status=nothing)
+_fresh_through(executor, compute, status) = (_start_substatus!(status); compute())
+function _fresh_through(e::QueueExecutor, compute, status)
     value = fetch(enqueue!(e.queue, QueuedCall(compute; status); e.property, e.tag).work)
     if ccall(:jl_generating_output, Cint, ()) != 0
         # The local workload sees the app's concrete return type. Compile

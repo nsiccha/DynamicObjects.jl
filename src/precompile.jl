@@ -105,6 +105,7 @@ end
         object.value
         object.indexed(3)
         object.indexed(3)
+        DO.property_settled(object, Val(:indexed), 1003, 3; option=true)
         property_options(object, :input)
         property_descriptors(Workload)
         property_descriptor(Workload, :value, DO.metafirst(Workload, :value))

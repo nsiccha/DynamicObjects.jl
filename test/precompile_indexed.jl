@@ -156,6 +156,50 @@ using TestItemRunner
     @test first_call() == "de810" && BODY_RUNS[] == 1
 end
 
+# snag kb-compile-trace-bf5d1da0: an app's start-up compiled the request builder and the storage
+# path again for every property and set of keywords, though they only pass the types on.
+@testitem "properties and keyword sets share the request builder and the storage path" tags=[:core] begin
+    using DynamicObjects
+    const DO = DynamicObjects
+    settled = Any[]
+    @dynamicstruct struct SharedPlumbing
+        base::Int
+        text(i::Int; a="x", b=1) = string(a, b + base, i)
+        twin(i::Int; a="x", b=1) = (a, b, i)
+        pair(i::Int; c=1.0, d=:d) = (c, d, i)
+        table(i::Int; e=[1], f=nothing) = Dict(i => e)
+        list(i::Int; g='g', h=1//2) = [i]
+        hooked(i::Int; j="j") = i + base
+        DynamicObjects.property_settled(__self__, ::Val{:hooked}, value, i; j="default") =
+            push!(settled, (value, i, j))
+    end
+    instances(f) = sum(m -> count(!isnothing, Base.specializations(m)), methods(f))
+    shared = (DO._signature, DO._add_keywords, DO._drop_keywords, DO._request_memoized_call!,
+              DO._adopt_source_child, DO._publication_native_bytes, DO._settled!, DO._property_settled!)
+    function use(object, name, keywords)
+        r = DO.precompile_indexed_property!(SharedPlumbing, name, Tuple{Int}; kwargs=typeof(keywords))
+        @test isempty(r.declined) && isempty(r.skipped)
+        getproperty(object, name)(1)
+        getproperty(object, name)(2; keywords...)
+    end
+    object = SharedPlumbing(1)
+    @test use(object, :text, (; a="y")) == "y22"
+    before = map(instances, shared)
+    # Storing a computed value depends on the type of the key alone.
+    computes = instances(DO._run_cache_compute!)
+    @test use(object, :twin, (; a="y")) == ("y", 1, 2)
+    @test instances(DO._run_cache_compute!) == computes
+    @test use(object, :pair, (; d=:e, c=2.0)) == (2.0, :e, 2)
+    @test use(object, :table, (; e=[1.5])) == Dict(2 => [1.5])
+    @test use(object, :list, (; g="g", h=2)) == [2]
+    @test map(instances, shared) == before
+
+    # The hook still receives the call's keywords, and a property without one takes any.
+    @test use(object, :hooked, (; j=3)) == 3
+    @test settled == [(2, 1, "default"), (3, 2, 3)]
+    @test DO.property_settled(object, Val(:text), "y", 1; a=1, b=2) === nothing
+end
+
 @testmodule IndexedCallTraces begin
 using Test
 export check_traces
@@ -255,7 +299,8 @@ end
                 (:item, Tuple{Int}, (; kwargs=@NamedTuple{lang::String}, fresh=true)),
                 (:item, Tuple{Int}, (;)), (:total, Tuple{}, (;)), (:live, Tuple{Int}, (;)),
                 (:mixed, Tuple{Int}, (;)), (:opaque, Tuple{Int}, (; result_types=(Int,))),
-                (:options, Tuple{Int}, (; kwargs=@NamedTuple{a::Int})), (:queued, Tuple{Int}, (;)))
+                (:options, Tuple{Int}, (; kwargs=@NamedTuple{a::Int})), (:queued, Tuple{Int}, (;)),
+                (:queued, Tuple{Int}, (; fresh=true)))
             r = DynamicObjects.precompile_indexed_property!(TracedCatalog, name, args; owner_status, options...)
             isempty(r.declined) && isempty(r.skipped) || error("incomplete: \$name \$r")
         end
@@ -268,11 +313,12 @@ end
             "live" => (:live, o -> o.live(7)), "mixed" => (:mixed, o -> o.mixed(7)),
             "opaque" => (:opaque, o -> o.opaque(7)),
             "options" => (:options, o -> o.options(7; a=1)), "queued" => (:queued, o -> o.queued(7)),
+            "fresh queued" => (:queued, o -> fresh(o.queued, 7)),
         ]
         trace_calls(TracedCatalog, "progress ")
         trace_calls(TracedCatalog, "none "; __status__=nothing)
     """
-    check_traces("TracedCatalog", catalog, requests, calls; expected=18, controls=9)
+    check_traces("TracedCatalog", catalog, requests, calls; expected=20, controls=10)
 end
 
 # snag precompile-index-146f8706 (and co-report c4757286-b457-4719-ac42-5b27ec2941d6):

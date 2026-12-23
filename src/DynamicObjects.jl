@@ -1219,7 +1219,7 @@ no store).
 """
 fresh(ip::IndexableProperty{name}, args::Vararg{Any,N}; kwargs...) where {name,N} =
     _fresh_through(property_executor(ip.o, Val(name)),
-                   _FreshCompute(ip.o, name, args, (; kwargs...), nothing))
+                   _FreshCompute(ip.o, name, args, (; kwargs...), nothing), nothing)
 include("process_memory.jl")
 include("memo_retention.jl")
 
@@ -2130,7 +2130,11 @@ Keep the hook short and start heavy work on another task. Unlike `BackgroundCach
 there is no `old` value, because a dropped value is gone before its replacement is computed:
 carry whatever a consumer compares in the value itself.
 """
-property_settled(o, ::Val, value, args...; kwargs...) = nothing
+property_settled(@nospecialize(o), @nospecialize(name::Val), @nospecialize(value), @nospecialize(args...)) = nothing
+# The same default for a call with keywords. Written out, because Julia compiles the method it
+# generates for `; kwargs...` once per set of keyword types.
+Core.kwcall(@nospecialize(kwargs::NamedTuple), ::typeof(property_settled), @nospecialize(o),
+            @nospecialize(name::Val), @nospecialize(value), @nospecialize(args...)) = nothing
 
 # A compute closure that reports what it stores to `property_settled`.
 # `_run_cache_compute!` calls `_settled!` only when this computation stored its value.
@@ -2152,15 +2156,16 @@ function (s::_Settling)(status)
     s.f(status)
 end
 
-_settled!(f, value) = nothing
-_settled!(s::_Settling, value) = _property_settled!(s.o, s.name, value, s.args, s.kwargs)
-_failed!(f) = nothing
-_failed!(s::_Settling) = _settled_local!(s, s.local_value)
+Base.@nospecializeinfer _settled!(@nospecialize(f), @nospecialize(value)) = nothing
+Base.@nospecializeinfer _settled!(@nospecialize(s::_Settling), @nospecialize(value)) =
+    _property_settled!(s.o, s.name, value, s.args, s.kwargs)
+_failed!(@nospecialize(f)) = nothing
+_failed!(@nospecialize(s::_Settling)) = _settled_local!(s, s.local_value)
 # A producer that mirrors another process's node owns its terminal progress state.
-_finish_compute_status!(f, status) = _finalize_substatus!(status)
-_fail_compute_status!(f, status, err) = _fail_substatus!(status, err)
-_finish_compute_status!(s::_Settling, status) = _finish_compute_status!(s.f, status)
-_fail_compute_status!(s::_Settling, status, err) = _fail_compute_status!(s.f, status, err)
+_finish_compute_status!(@nospecialize(f), status) = _finalize_substatus!(status)
+_fail_compute_status!(@nospecialize(f), status, err) = _fail_substatus!(status, err)
+_finish_compute_status!(@nospecialize(s::_Settling), status) = _finish_compute_status!(s.f, status)
+_fail_compute_status!(@nospecialize(s::_Settling), status, err) = _fail_compute_status!(s.f, status, err)
 _settled_local!(s::_Settling, ::Nothing) = nothing
 function _settled_local!(s::_Settling, local_value::Base.RefValue{Any})
     value = local_value[]
@@ -2168,9 +2173,13 @@ function _settled_local!(s::_Settling, local_value::Base.RefValue{Any})
     nothing
 end
 
-function _property_settled!(o, name::Symbol, value, args, kwargs)
+# Compiled once: only a hook that applies is compiled for the types it is called with.
+# `Core.kwcall`, because `; kwargs...` compiles a `merge` for each set of keyword types.
+Base.@nospecializeinfer function _property_settled!(@nospecialize(o), name::Symbol, @nospecialize(value),
+                                                      @nospecialize(args::Tuple), @nospecialize(kwargs::NamedTuple))
     try
-        property_settled(o, Val(name), value, args...; kwargs...)
+        nfields(kwargs) == 0 ? property_settled(o, Val(name), value, args...) :
+            Core.kwcall(kwargs, property_settled, o, Val(name), value, args...)
     catch e
         @error "property_settled hook threw; the computed value stays stored" type = typeof(o) property = name exception = (e, catch_backtrace())
     end
@@ -6696,15 +6705,14 @@ the view's own. Inline `@struct` children are resolved on the source by
 # Guard the remount-only dispatch inline: `o.cache` is typed abstract `PropertyCache`, so
 # calling the 5-arg method unconditionally forces a runtime dispatch on ordinary objects
 # whenever `typeof(o)` declares any nested child (`_nested_struct_type` non-nothing).
-function _adopt_source_child(o, name, key, child)
+# Compiled once for all owners, keys and results, since an ordinary object only passes them on.
+Base.@nospecializeinfer function _adopt_source_child(@nospecialize(o), name::Symbol, @nospecialize(key),
+                                                      @nospecialize(child))
     hasfield(typeof(o), :cache) || return child
     pc = getfield(o, :cache)
     pc isa PropertyCache{<:MountedThreadsafeDict} ?
         _adopt_source_child(pc, o, Val(name), key, child) : child
 end
-_adopt_source_child(_, o, name, key, child) = child
-_adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, name::Symbol, key, child) =
-    _adopt_source_child(pc, o, Val(name), key, child)
 function _adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, ::Val{name}, key,
                              child) where {name}
     T = typeof(o)
