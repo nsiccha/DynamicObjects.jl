@@ -518,7 +518,9 @@ function _run_cache_compute!(c::AbstractThreadsafeDict, key, cnd::_MemoLatch, f,
         if published
             c.cache[key] = v
             _record_publication_site!(f, key, v)
-            _memo_retention_enabled() && _register_publication!(c, key, cnd, f, v, native_bytes)
+            # Dispatched at run time, so a process without memo retention never compiles it.
+            _memo_retention_enabled() &&
+                Base.inferencebarrier(_register_publication!)(c, key, cnd, f, v, native_bytes)
             existing = v
         else
             _on_hit!(c, key)          # defensive: someone published first

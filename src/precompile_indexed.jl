@@ -179,7 +179,12 @@ function _request_fresh_call!(steps, c::_IndexedCall, explicit)
     _request!(steps, :call, explicit ? _signature(c.kwargs, typeof(fresh), _property(c), args...) :
                                        _signature(c.kwargs, _property(c), args...))
     # The call above compiles `_fresh_through` too, unless Julia cannot infer the executor.
-    all(isconcretetype, _executor_types(c)) || _record!(steps, :call, :skipped)
+    # A job queue then runs the computation through a value of unknown type.
+    for E in _executor_types(c)
+        isconcretetype(E) || _record!(steps, :call, :skipped)
+        E <: QueueExecutor && _request!(steps, :call,
+            Tuple{typeof(_in_compute_work),_FreshCompute{c.owner,c.args,c.kwargs}})
+    end
     _request!(steps, :body, _signature(_add_keywords((; __status__=Nothing), c.kwargs),
         typeof(_computeproperty), c.owner, Symbol, args...))
 end
