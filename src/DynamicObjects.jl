@@ -1219,7 +1219,7 @@ no store).
 """
 fresh(ip::IndexableProperty{name}, args::Vararg{Any,N}; kwargs...) where {name,N} =
     _fresh_through(property_executor(ip.o, Val(name)),
-                   _FreshCompute(ip.o, name, args, (; kwargs...), nothing))
+                   _FreshCompute(ip.o, name, args, (; kwargs...), nothing), nothing)
 include("process_memory.jl")
 include("memo_retention.jl")
 

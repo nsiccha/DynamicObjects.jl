@@ -77,7 +77,7 @@ function precompile_indexed_property!(@nospecialize(T::Type), name::Symbol, @nos
         _request_fresh_call!(steps, call, fresh)
     end
     _request_owner_status!(steps, call)
-    _request_body!(steps, call, status; entry_status=memoized ? status : Nothing)
+    _request_body!(steps, call, status)
     result_type = _result_type(call, status)
     memoized && _request_store!(steps, call, something(result_types, Base.uniontypes(result_type)))
     outcome(o) = Symbol[step for (step, v) in steps if v === o]
@@ -178,10 +178,8 @@ function _request_fresh_call!(steps, c::_IndexedCall, explicit)
     args = fieldtypes(c.args)
     _request!(steps, :call, explicit ? _signature(c.kwargs, typeof(fresh), _property(c), args...) :
                                        _signature(c.kwargs, _property(c), args...))
-    compute = _FreshCompute{c.owner,c.args,c.kwargs}
-    for E in _executor_types(c)
-        _request!(steps, :call, Tuple{typeof(_fresh_through),E,compute})
-    end
+    # The call above compiles `_fresh_through` too, unless Julia cannot infer the executor.
+    all(isconcretetype, _executor_types(c)) || _record!(steps, :call, :skipped)
     _request!(steps, :body, _signature(_add_keywords((; __status__=Nothing), c.kwargs),
         typeof(_computeproperty), c.owner, Symbol, args...))
 end
@@ -191,14 +189,10 @@ function _request_owner_status!(steps, c::_IndexedCall)
     _request!(steps, :progress, Tuple{typeof(getorcomputeproperty),c.owner,Symbol})
 end
 
-# The dispatches of `_computeproperty_body`, and the keyword body itself.
-# A fresh call enters `_computeproperty_body` with `__status__=nothing` and reads the
-# object's node there, while a memoized call passes its substatus directly.
-function _request_body!(steps, c::_IndexedCall, @nospecialize(status); entry_status=status)
-    @nospecialize entry_status
+# The dispatches of `_computeproperty_body`, and the keyword body itself. Compiling
+# `_computeproperty` compiles `_computeproperty_body` too, so that one needs no request.
+function _request_body!(steps, c::_IndexedCall, @nospecialize(status))
     args = fieldtypes(c.args)
-    _request!(steps, :body, _signature(_add_keywords((; __status__=entry_status), c.kwargs),
-        typeof(_computeproperty_body), c.owner, Symbol, args...))
     _request!(steps, :body, _signature(c.kwargs, typeof(iscached), c.owner, Val{c.name}, args...))
     _request_with_defaults!(steps, :body, c, compute_property, status)
 end
