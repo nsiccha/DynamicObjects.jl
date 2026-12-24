@@ -672,6 +672,9 @@ the handle identifies the cache and key. If `rv isa Pending`, poll again later
 or call `fetch(rv)` to wait for the value. If the computation fails, `fetch`
 rethrows the error. Readiness is independent of the optional progress node.
 
+Neither `isready(rv)`, whether a value is there, nor [`DynamicObjects.has_ended`](@ref),
+whether this computation returned, failed or was invalidated, ever waits.
+
 A handle for a computation started through an executor (a `Deferred` selector, or the
 property's `DynamicObjects.property_executor`) carries that executor, and a blocking
 `fetch` on it waits through `DynamicObjects.await_deferred`.
@@ -707,9 +710,38 @@ function Base.isready(p::Pending)
     end
 end
 
-# Would `fetch(p)` return or throw without waiting?
+# Is no computation of `p`'s key in flight for `fetch(p)` to wait for? This follows the key,
+# not the computation `p` was handed out for (`has_ended`): a retry makes it false again, and
+# after an invalidation `fetch` starts a computation and waits for that one.
 _settled(p::Pending) = isready(p) || lock(p.cache.lock) do
     haskey(p.cache.errors, p.key) || !haskey(p.cache.computing, p.key)
+end
+
+"""
+    DynamicObjects.has_ended(p::Pending)
+
+Whether the computation that `p` was handed out for has ended: it stored its value, it
+failed, or an invalidation dropped it while it ran. Never waits. Once `true`, it stays
+`true` for this handle, also while a retry or another later computation of the same
+property and arguments runs. That one has its own handle.
+
+Use it to release what a program keeps per running computation. `isready(p)` answers
+another question, whether a value is there: it stays `false` after a failure, and it is
+`false` again while the value is computed anew.
+
+`true` does not promise that `fetch(p)` returns at once. `fetch` returns the current value
+or throws the recorded failure, but it computes, or waits for a later computation, when the
+result was invalidated or is being computed again. It also computes when `p` belongs to a
+[`remount`](@ref) view and the computation the views shared turned out to read request data.
+The code of an invalidated computation may still be running, because an invalidation does
+not stop it.
+
+A handle built with `Pending(cache, key, slot)` names no computation. For it, this is
+whether a value or a failure is recorded or no computation of the key runs.
+"""
+function has_ended(p::Pending)
+    p.delivery === nothing && return _settled(p)
+    lock(() -> get(p.cache.computing, p.key, nothing) !== p.delivery, p.cache.lock)
 end
 
 # Block until the value lands (return it) or the compute fails (rethrow). Mirrors

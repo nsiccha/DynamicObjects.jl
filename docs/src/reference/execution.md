@@ -7,6 +7,7 @@ reads and queued work. Queue and worker controls use the `DynamicObjects.` prefi
 
 ```@docs
 Pending
+DynamicObjects.has_ended
 fetchindex
 fetchindex!
 fetchproperty

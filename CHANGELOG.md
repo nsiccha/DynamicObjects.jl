@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.82
+
+- New `DynamicObjects.has_ended(handle)` tells, without waiting, whether the computation a
+  `Pending` handle was given for has returned, failed or been invalidated. It stays `true`
+  while a retry runs. `isready` is only `true` while a value is there, so it never became
+  `true` after a failure.
+
 ## 0.5.81
 
 - **Breaking:** every `remount` view has its own progress tree. Before, the views of an
