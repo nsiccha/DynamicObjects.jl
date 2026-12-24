@@ -41,10 +41,34 @@ end
         "four"
     end
     """
-    @test_logs((:warn, r"several\.jl:3, .*\"one\""), (:warn, r"several\.jl:4, .*two"),
-               (:warn, r"several\.jl:7, .*\"four\""),
+    # Julia 1.12 and 1.13 give a description directly below another one no line of its own,
+    # so the warning places it after the one above.
+    @test_logs((:warn, r"description at several\.jl:3, .*\"one\""),
+               (:warn, r"description (at several\.jl:4|after the one at several\.jl:3), .*two"),
+               (:warn, r"description at several\.jl:7, .*\"four\""),
                include_string(@__MODULE__, source, "several.jl"))
     @test DynamicObjects._property_description(SeveralDropped(1), Val(:y)) == "three"
+end
+
+@testitem "a dropped description without a line of its own is placed after the one above" tags=[:core] begin
+    source = """
+    @dynamicstruct struct NoOwnLine
+        x::Int
+        "one"
+        "two"
+        "three"
+        y = x
+    end
+    """
+    # The body as Julia 1.12 and 1.13 parse it, on every version.
+    ex = Meta.parseall(source; filename="noline.jl").args[end]
+    body = ex.args[end].args[3].args
+    i = findfirst(==("two"), body)
+    body[i-1] isa LineNumberNode && deleteat!(body, i - 1)
+    @test_logs((:warn, r"description at noline\.jl:3, .*\"one\""),
+               (:warn, r"description after the one at noline\.jl:3, .*\"two\""),
+               Core.eval(@__MODULE__, ex))
+    @test DynamicObjects._property_description(NoOwnLine(1), Val(:y)) == "three"
 end
 
 @testitem "a dropped description in a begin body is reported" tags=[:core] begin
