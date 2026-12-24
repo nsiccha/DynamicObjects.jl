@@ -969,6 +969,12 @@ retain the original exception through unwrap_error.
     @test err3.indices == ("xyz",)
     @test DynamicObjects.unwrap_error(err3) isa ErrorException
 
+    # `asyncmap` throws its worker task's error as a `CapturedException`, at every level
+    # it is nested in, also around a property's failure.
+    captured(f) = (@test_throws CapturedException asyncmap(f, 1:2)).value
+    @test DynamicObjects.unwrap_error(captured(_ -> throw(ArgumentError("bad input")))) == ArgumentError("bad input")
+    @test DynamicObjects.unwrap_error(captured(_ -> asyncmap(_ -> pf.will_fail_indexed("abc"), 1:1))) isa ErrorException
+
     # One that another process recorded carries no backtrace; nested, it prints too.
     inner = DynamicObjects.PropertyComputationError("Inner", :a, (), (), (ErrorException("cause"), nothing))
     outer = DynamicObjects.PropertyComputationError("Outer", :b, (), (), (inner, nothing))
