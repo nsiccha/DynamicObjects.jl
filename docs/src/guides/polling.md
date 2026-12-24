@@ -49,7 +49,8 @@ println() # hide
 
 Once a computation has failed, later polls throw its error again instead of
 starting it over. An ordinary read `work.value`, or `retry_failed=true`, computes
-it afresh. This holds for `fetchindex` too.
+it afresh. So does the first poll after `@clear_cache! work.value`, which drops the
+failure. This holds for `fetchindex` too.
 
 To ask a handle without waiting, use `isready(pending)` for "is a value there?" and
 [`DynamicObjects.has_ended`](@ref) for "has this computation ended?". After a failure only
