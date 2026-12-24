@@ -215,7 +215,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # own hash/cache_path/__cache_base__) and forwarding them collides with the
         # automatic machinery (e.g. with our __hash_fields__ prepend, producing
         # duplicate compute_property method definitions).
-        nonforwardable = Set{Symbol}([:__hash_fields__, :__hash__, :__cache_path__, :cache])
+        nonforwardable = Set{Symbol}([:__hash_fields__, :__hash__, :__cache_path__])
         # Forward parent properties that (a) aren't overridden in the child,
         # (b) aren't __status__ (scoped separately), (c) aren't DO-internal
         # cache/identity names, and (d) aren't one of the names we're about
@@ -639,6 +639,13 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         Symbol("@versioned") in info.macros && !isfixed(info) && _is_disk_cached(info.macros) &&
             error("@versioned computed property `$name` may not also be @cached/@mmap: computing its value needs the cache path, which needs the version — a cycle. Make the version dimension a plain computed property.")
     end
+    # An input is a Julia field, and `struct_expr` below adds the field `cache`. A
+    # property with a body has no field, so it may be called `cache` (`_reads_field`).
+    for (name, info) in oproperties
+        name === :cache && isfixed(info) || continue
+        loc = isnothing(info.lnn) ? "" : " (near $(info.lnn.file):$(info.lnn.line))"
+        error("@dynamicstruct $type: `cache` has no right-hand side$loc, so it is a constructor input, and an input cannot be called `cache`: every instance already has a field `cache`, where DynamicObjects keeps the computed values. Give the input another name. Only an input is affected; a property with a body, `cache = …` or `cache(k) = …`, may have this name.")
+    end
     identity_fixed_names = [n for n in fixed_names if !(n in versioned_fixed)]
     identity_overrides = Symbol[n for n in (:__hash__, :__hash_fields__) if n in prop_names]
     versioned_defs = isempty(versioned_names) ? Any[] : Any[
@@ -893,7 +900,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         quote
             $Base.hasproperty(__self__::$type, name::Symbol) = name in $(Tuple(prop_names))
             $Base.@inline $Base.getproperty(__self__::$type, name::Symbol) =
-                hasfield(typeof(__self__), name) ? getfield(__self__, name) :
+                $_reads_field(__self__, name) ? getfield(__self__, name) :
                     $getorcomputeproperty(__self__, name)
             $Base.setproperty!(__self__::$type, name::Symbol, value) = $_reject_setproperty(__self__, name)
             $DynamicObjects.meta(::Type{$type_dispatch}) = $properties
