@@ -39,6 +39,7 @@ _ctx_helper(app, i) = (app.ctx, i)
     # `fetchindex!` reads, which replay an ordinary recorded failure.
     @progress chained(n::Int) = item(n) * 2
     fetched(n::Int) = @fetch!(__status__, chained(n)) + 1
+    mapped(n::Int) = only(asyncmap(i -> item(i), n:n)) + 1
     opaque_item(i::Int) = (_ran!((:opaque, i)); _helper(__self__, i))
     ctx_item(i::Int) = (_ran!((:ctx, i)); _ctx_helper(__self__, i))
 end
@@ -292,6 +293,16 @@ run!(take_one!(r))
 @test o.fetched(5) == 101
 @test fetchindex((rv, s) -> rv, o.fetched, 5) == 101
 @test runs() == [(:item, 5)]
+
+# The same for a memo that read the abandoned computation inside `asyncmap`.
+mapped = caught(() -> fetchindex!(reader(), o.mapped, 6))
+@test next!()
+abandon!(take_one!(r), "abandoned inside asyncmap")
+@test unwrap_error(fetch(mapped)) isa ComputeAbandoned
+mapped = caught(() -> fetchindex!(reader(), o.mapped, 6))
+@test next!()
+run!(take_one!(r))
+@test fetch(mapped) == 61
 
 # An ordinary failure is still replayed to these reads: it is not computed again.
 failing = caught(() -> fetchindex!(reader(), o.boom, 2))

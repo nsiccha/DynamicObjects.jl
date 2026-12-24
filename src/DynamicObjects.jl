@@ -6918,8 +6918,9 @@ _property_error(o, name::Symbol, args::Tuple, kwargs, err, bt=nothing) =
 """
     unwrap_error(e)
 
-Recursively unwrap `TaskFailedException`, `CompositeException`, and
-`PropertyComputationError` wrappers to find the root cause exception. For a
+Recursively unwrap `TaskFailedException`, `CompositeException`,
+`CapturedException` (thrown by `asyncmap`) and `PropertyComputationError`
+wrappers to find the root cause exception. For a
 computation that ran in a worker process (`configure_queue!(; workers=1)`) that
 is the worker's exception itself, of its type and with its fields. An exception
 that could not cross returns a `DynamicObjects.RemoteComputationError` holding
@@ -6927,6 +6928,7 @@ the worker's printout, which says why.
 """
 unwrap_error(e::Base.TaskFailedException) = unwrap_error(e.task.exception)
 unwrap_error(e::CompositeException) = unwrap_error(first(e.exceptions))
+unwrap_error(e::CapturedException) = unwrap_error(e.ex)
 unwrap_error(e::PropertyComputationError) = unwrap_error(_cause_error(e))
 unwrap_error(e) = e
 

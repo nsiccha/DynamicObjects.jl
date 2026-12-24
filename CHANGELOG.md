@@ -14,6 +14,16 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.82
+
+- `unwrap_error` looks inside a `CapturedException`, which is what `asyncmap` throws.
+  Before, it returned that wrapper instead of the error, so a caller that tells errors
+  apart by type did not recognize one thrown inside `asyncmap`.
+- A computation that failed because work it read inside `asyncmap` was abandoned
+  (`ComputeAbandoned`) is computed afresh at the next read. Before, the failure was kept.
+- In a `remount` view, a shared `@include` child can read request data from its parent
+  inside `asyncmap`. Before, this threw `RemountSharedContextError`.
+
 ## 0.5.81
 
 - **Breaking:** every `remount` view has its own progress tree. Before, the views of an

@@ -27,6 +27,7 @@ end
     at(k) = (bump("at"); __parent__.data[k])
     @cached stored = (bump("stored"); sum(__parent__.data))
     label = arg * ":" * __parent__.user
+    mapped = only(asyncmap(_ -> arg * ":" * __parent__.user, 1:1))
     broken = error("broken " * arg)
     greet(word) = word * __parent__.user
     through = user_of(__self__)
@@ -60,6 +61,7 @@ const F = RemountSharedChildFixtures
 
 reads = ["label" => (v -> v.kid.label, u -> "c:$u"), "indexed" => (v -> v.kid.greet("hi "), u -> "hi $u"),
          "handed-out self" => (v -> v.kid.through, u -> u), "derived" => (v -> v.kid.derived, u -> "c:$(u)!"),
+         "inside asyncmap" => (v -> v.kid.mapped, u -> "c:$u"),
          "inline child" => (v -> v.kid.inner.name, u -> "c:$u"), "grandchild" => (v -> v.kid.grand.deep, u -> "g$u"),
          "indexed child" => (v -> v.keyed(1).label, u -> "1:$u"), "same child, other name" => (v -> v.alias.label, u -> "c:$u"),
          "parent property" => (v -> v.title, u -> "title c:$u"), "registered child" => (v -> v.registered.label, u -> "r:$u")]
