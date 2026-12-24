@@ -655,6 +655,19 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         loc = isnothing(info.lnn) ? "" : " (near $(info.lnn.file):$(info.lnn.line))"
         error("@dynamicstruct $type: `cache` has no right-hand side$loc, so it is a constructor input, and an input cannot be called `cache`: every instance already has a field `cache`, where DynamicObjects keeps the computed values. Give the input another name. Only an input is affected; a property with a body, `cache = …` or `cache(k) = …`, may have this name.")
     end
+    # A read takes the field of an input first, so a body declared under the same name
+    # could never run. A dunder body without a line was not written here: a macro around
+    # this one supplied it as a default (HTMXObjects does for `__req__`), and the input wins.
+    for (name, input) in oproperties
+        isfixed(input) || continue
+        i = findfirst(oproperties) do (other, info)
+            other === name && !isfixed(info) && !(isnothing(info.lnn) && _is_dunder(name))
+        end
+        isnothing(i) && continue
+        other_declaration = last(oproperties[i])
+        near(info) = isnothing(info.lnn) ? " (in the signature)" : " (near $(info.lnn.file):$(info.lnn.line))"
+        error("@dynamicstruct $type: `$name` is declared twice, once as a constructor input$(near(input)) and once with a value$(near(other_declaration)). Reading `$name` always returns the input, so the other declaration would have no effect. Remove one of them or give it another name. For an input with a default value, keep only `$name = …` and pass `$name` as a keyword.")
+    end
     identity_fixed_names = [n for n in fixed_names if !(n in versioned_fixed)]
     identity_overrides = Symbol[n for n in (:__hash__, :__hash_fields__) if n in prop_names]
     versioned_defs = isempty(versioned_names) ? Any[] : Any[

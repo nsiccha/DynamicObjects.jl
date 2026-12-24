@@ -12,6 +12,9 @@ an overrideable default whose body runs on its first read.
 A constructor field cannot be called `cache`: every object keeps its computed
 values in a field of that name. A declaration with `=` may use the name.
 
+A constructor field cannot share its name with a declaration with `=`. `x` beside
+`x = 5` or `x(k) = 10k` is refused, because reading `x` would always return the field.
+
 ```@example properties
 using DynamicObjects
 
