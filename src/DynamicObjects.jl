@@ -5808,13 +5808,29 @@ _parse_cache_version(x) =
 # the `if arg isa LineNumberNode … end; if arg isa String || Meta.isexpr
 # (arg, :string) …` chain at the top of the body-args loop. Returns
 # `true` when the arg was absorbed (caller `continue`s) and `false`
-# otherwise. `ctx` is a NamedTuple of `lnn::Ref` / `doc::Ref`.
+# otherwise. `ctx` is a NamedTuple of the struct's `type` name and the refs
+# `lnn`, `doc` and `doc_lnn` (where `doc` was written).
 _absorb_body_metadata!(_, _) = false
 _absorb_body_metadata!(arg::LineNumberNode, ctx) = (ctx.lnn[] = arg; true)
-_absorb_body_metadata!(arg::AbstractString, ctx) = (ctx.doc[] = arg; true)
-function _absorb_body_metadata!(arg::Expr, ctx)
-    arg.head === :string || return false
-    ctx.doc[] = arg; true
+_absorb_body_metadata!(arg::AbstractString, ctx) = _absorb_description!(arg, ctx)
+_absorb_body_metadata!(arg::Expr, ctx) = arg.head === :string && _absorb_description!(arg, ctx)
+function _absorb_description!(doc, ctx)
+    _warn_dropped_description(ctx)
+    ctx.doc[] = doc
+    ctx.doc_lnn[] = ctx.lnn[]
+    true
+end
+
+# A description belongs to the declaration after it. When another description or the end
+# of the body comes first, nothing carries its text, so name the place it was written.
+# A warning, not an error: a file that loaded before this check has to keep loading.
+function _warn_dropped_description(ctx)
+    isnothing(ctx.doc[]) && return
+    lnn = ctx.doc_lnn[]
+    loc = isnothing(lnn) ? "" : " at $(lnn.file):$(lnn.line)"
+    text = first(eachsplit(strip(_doc_to_string(ctx.doc[])), '\n'))
+    @warn "@dynamicstruct $(ctx.type): no declaration follows the description$loc, so no property gets its text. Move it directly above the declaration it describes, or make it a comment. It begins: \"$text\""
+    nothing
 end
 
 # Normalise a `let` binding: a bare Symbol `x` becomes `x = x` (so the
