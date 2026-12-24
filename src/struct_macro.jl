@@ -367,8 +367,10 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `_absorb_body_metadata!` dispatch fills it from LineNumberNode /
     # AbstractString / `:string` Expr args; "real" property args read
     # `metadata.lnn[]` / `.doc[]` at the top of each iteration and the
-    # `doc` ref is reset to `nothing` once that property consumes it.
-    metadata = (lnn = Ref{Any}(nothing), doc = Ref{Any}(nothing))
+    # `doc` ref is reset to `nothing` once that property consumes it. A
+    # description still held when the next one or the end of the body arrives
+    # has no property: `_warn_dropped_description` reports it.
+    metadata = (; type, lnn = Ref{Any}(nothing), doc = Ref{Any}(nothing), doc_lnn = Ref{Any}(nothing))
     docs = []
     oproperties = Pair{Symbol,_DeclarationInfo}[]
     inline_methods = Any[]
@@ -397,7 +399,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         # place — `macros` is the same Set the outer loop uses, so we read
         # it back implicitly; the other two are scalars copied back after
         # the loop.
-        macro_state = _PropertyMacroState(doc, cache_version, macros)
+        macro_state = _PropertyMacroState(nothing, cache_version, macros)
         # `@options(x) = domain` — a PARENTHESIZED macrocall binds only its own
         # arguments, so the marker lands on the LHS of the assignment instead of
         # wrapping it. Normalize to the wrapping form the peel loop expects, so
@@ -416,7 +418,13 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
             mname = _resolve_macro_name(arg.args[1])
             arg = _apply_property_macro!(macro_state, Val(mname), arg)
         end
-        doc = macro_state.doc
+        # In a `begin … end` body Julia's parser has already wrapped the
+        # declaration and the description above it in `@doc`, so a description
+        # still held here belongs to neither.
+        if !isnothing(macro_state.doc)
+            _warn_dropped_description(metadata)
+            doc = macro_state.doc
+        end
         cache_version = macro_state.cache_version
         # `@options(<parameter>) = <domain>` declares which values an input may
         # take — the one fact the structural descriptors cannot infer. It does
@@ -579,6 +587,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         end
         push!(oproperties, name => _declaration(arg, rhs, lnn; macros, dependson, locals, indices, indexed, cache_version, result_type=ext_type, doc))
     end
+    _warn_dropped_description(metadata)
     # `properties` holds the per-declaration list (preserves order AND duplicate
     # names — e.g. a future `@get foo()` + `@include foo(x::String)` pair).
     # Index positions so named and bulk reads share the declaration records.

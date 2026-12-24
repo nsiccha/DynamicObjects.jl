@@ -124,6 +124,9 @@ println() # hide
 
 The child is a grouping of computations, not a copy of the parent's data.
 Property docstrings label progress nodes and appear through reflection.
+Write one directly above its declaration. If another docstring or the end of
+the body follows it instead, no property gets its text, and defining the
+struct warns with the file and line.
 Ordinary Julia helpers that operate only on their arguments can remain
 ordinary functions outside the struct.
 

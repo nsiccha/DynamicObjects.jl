@@ -14,6 +14,12 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.85
+
+- `@dynamicstruct` warns about a description that no declaration follows, with the file and
+  line it was written at. Its text belongs to no property: another description comes next,
+  or the body ends. Before, it was dropped silently. The struct is still defined.
+
 ## 0.5.84
 
 - `@clear_cache! object.property` drops a recorded failure of a bare property and of what
