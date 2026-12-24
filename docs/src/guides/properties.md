@@ -9,6 +9,9 @@ child object and replace inputs without mutating a retained object.
 A declaration without `=` is a constructor field. A declaration with `=` is
 an overrideable default whose body runs on its first read.
 
+A constructor field cannot be called `cache`: every object keeps its computed
+values in a field of that name. A declaration with `=` may use the name.
+
 ```@example properties
 using DynamicObjects
 

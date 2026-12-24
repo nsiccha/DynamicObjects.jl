@@ -14,6 +14,15 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.86
+
+- A property, an indexed property or an `@include` may be named `cache`. Before, the
+  declaration was accepted but `object.cache` still returned the internal storage that every
+  object keeps in a field of that name, so `object.cache(2)` failed with
+  `objects of type DynamicObjects.PropertyCache{...} are not callable`.
+- An input named `cache` is refused with a message that says why. It never worked: Julia
+  refused the struct with `duplicate field name: "cache" is not unique`.
+
 ## 0.5.85
 
 - `@dynamicstruct` warns about a description that no declaration follows, with the file and

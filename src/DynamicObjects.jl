@@ -2727,7 +2727,7 @@ fetchproperty(fetch, o, name::Symbol; retry_failed=false) = begin
     if !(hasfield(typeof(o), :cache) && getfield(o, :cache) isa PropertyCache)
         return fetch(getproperty(o, name), nothing)
     end
-    if hasfield(typeof(o), name)
+    if _reads_field(o, name)
         return fetch(getfield(o, name), nothing)
     end
     pc = getfield(o, :cache)
@@ -3386,7 +3386,7 @@ _peek_hit(c::MountedThreadsafeDict, name::Symbol) =
 
 # The value of property `name`; for an indexed property, its `IndexableProperty`.
 Base.@constprop :aggressive getorcomputeproperty(o, name) =
-    hasfield(typeof(o), name) ? getfield(o, name) : _getorcompute_bare(o, name)
+    _reads_field(o, name) ? getfield(o, name) : _getorcompute_bare(o, name)
 @inline function _getorcompute_bare(o, name::Symbol; link=nothing)
     cache = getfield(o, :cache)
     # The field accepts mounted caches too. Narrow the ordinary constructor's
@@ -3941,8 +3941,8 @@ _call_threaded_ip(progress, ip::IndexableProperty{name}, args...; kwargs...) whe
 # `getorcomputeproperty(o, name)` (what the generated `getproperty` calls) for a bare
 # name, its computation shown under `link`.
 _getorcompute_linked(o, name::Symbol, link) =
-    hasfield(typeof(o), name) ? getfield(o, name) :
-                                _getorcompute_bare(o, name; link)
+    _reads_field(o, name) ? getfield(o, name) :
+                            _getorcompute_bare(o, name; link)
 
 # Call-site `@memo!` / `@fresh` inside a rewritten body expand after the rewrite, so they
 # see `_call_threaded(progress, callee, args…)`. Keep their meaning.
@@ -5410,6 +5410,11 @@ _is_property_documented(o, ::Val{name}, args::Vararg{Any,N}; kwargs...) where {n
     !isnothing(property_doc(metafirst(typeof(o), name)))
 is_generated_property(o, name) = false
 is_indexed_property(o, name) = false
+# Whether `o.name` is a Julia field: an input, or the property cache that every
+# instance holds in its field `cache`. A property declared as `cache` wins over that
+# field, which DO itself reads with `getfield` only.
+@inline _reads_field(o, name) = hasfield(typeof(o), name) &&
+    (name !== :cache || !is_generated_property(o, name))
 _disk_cache(o, name) = nothing
 """    _never_cache(o, ::Val{name})
 
