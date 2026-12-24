@@ -3,7 +3,8 @@ using TestItemRunner
 @testmodule PropertyInvalidationFixtures begin
 using DynamicObjects
 export Ladder, CachedLadder, LadderApp, VersionedLadder, HeldInner, InnerHolder,
-    PI_CALLS, PI_BUILD, PI_CACHE_BASE, PI_SOURCE
+    Fallible, FallibleHolder, FallibleReader,
+    PI_CALLS, PI_BUILD, PI_CACHE_BASE, PI_SOURCE, PI_BROKEN
 
 const PI_CALLS = Dict{Any,Int}()
 _pi!(key) = (PI_CALLS[key] = get(PI_CALLS, key, 0) + 1)
@@ -76,6 +77,37 @@ end
     pinned_total = (_pi!(:pinned_total); pinned.value + 1000)
     listed = [HeldInner(3)]
     listed_total = (_pi!(:listed_total); sum(i.value for i in listed))
+end
+
+# Every property throws while `PI_BROKEN[]`.
+const PI_BROKEN = Ref(false)
+_fallible() = PI_BROKEN[] ? error("broken") : "ok"
+
+@dynamicstruct struct Fallible
+    request = "retained"
+    __cache_base__ = PI_CACHE_BASE[]
+    value = _fallible()
+    derived = value * "!"
+    @cached stored = _fallible()
+    item(i::Int) = _fallible() * string(i)
+    # A view that rebinds `request` holds these two itself.
+    banner = request * _fallible()
+    labelled(i::Int) = request * _fallible() * string(i)
+end
+
+@dynamicstruct struct FallibleHolder
+    @struct child(x::Int) = begin
+        value = _fallible()
+        item(i::Int) = _fallible() * string(i)
+    end
+    total = child(1).value * "!"
+    item_total = child(1).item(1) * "!"
+end
+
+@dynamicstruct struct FallibleReader
+    path::String
+    source = TrackedFile(path; read = p -> read(p, String))
+    parsed = (text = read(source); text == "bad" ? error("cannot parse") : text)
 end
 end
 
@@ -303,4 +335,92 @@ new = @cache_path v.native_build
 @test new != old
 @test dirname(dirname(new)) == dirname(dirname(old))   # same identity, new version
 @test PI_CALLS[:versioned_build] == 2
+end
+
+@testitem "a clear drops a recorded failure" setup=[PropertyInvalidationFixtures] begin
+using DynamicObjects
+using DynamicObjects: clear_cache!, materialization_state, object_version
+
+poll(o, name) = (r = fetchproperty((value, _) -> value, o, name); r isa Pending ? fetch(r) : r)
+
+mktempdir() do dir
+    PI_CACHE_BASE[] = dir
+    # A bare property and what failed because of it, in memory and `@cached`.
+    for (name, dependents) in ((:value, [:derived]), (:stored, Symbol[]))
+        PI_BROKEN[] = true
+        o = Fallible()
+        for n in [name; dependents]
+            @test_throws PropertyComputationError getproperty(o, n)
+            @test materialization_state(o, n) === :failed
+        end
+        PI_BROKEN[] = false
+        @test_throws PropertyComputationError poll(o, name)   # a poll replays the failure
+        version = object_version(o)
+        @test clear_cache!(o, name) == sort([name; dependents])
+        @test all(n -> materialization_state(o, n) === :unmaterialized, [name; dependents])
+        @test object_version(o) > version
+        @test clear_cache!(o, name) == Symbol[]   # nothing left to drop
+        @test poll(o, name) == "ok"                           # and now computes afresh
+    end
+
+    # Every entry of an indexed property.
+    PI_BROKEN[] = true
+    o = Fallible()
+    @test_throws PropertyComputationError o.item(1)
+    @test (@clear_cache! o.item) == [:item]
+    @test materialization_state(o, :item, 1) === :unmaterialized
+end
+end
+
+@testitem "a clear drops a failure a remount view holds itself" setup=[PropertyInvalidationFixtures] begin
+using DynamicObjects
+using DynamicObjects: clear_cache!, materialization_state
+
+PI_BROKEN[] = true
+o = Fallible()
+view = remount(o; request="live")
+@test_throws PropertyComputationError view.banner
+@test_throws PropertyComputationError view.labelled(1)
+@test materialization_state(view, :banner) === :failed
+@test materialization_state(o, :banner) === :unmaterialized
+@test clear_cache!(view, :banner) == [:banner]
+@test clear_cache!(view, :labelled) == [:labelled]
+@test materialization_state(view, :banner) === :unmaterialized
+@test materialization_state(view, :labelled, 1) === :unmaterialized
+end
+
+@testitem "a holder that failed with the object it reads follows a clear of that object" setup=[PropertyInvalidationFixtures] begin
+using DynamicObjects
+using DynamicObjects: clear_cache!, materialization_state
+
+for (name, total, value) in ((:value, :total, "ok!"), (:item, :item_total, "ok1!")),
+        clear in (c -> clear_cache!(c, name), clear_mem_caches!)
+    PI_BROKEN[] = true
+    h = FallibleHolder()
+    @test_throws PropertyComputationError getproperty(h, total)
+    clear(h.child(1))
+    @test sync!(h) == [total]
+    @test materialization_state(h, total) === :unmaterialized
+    PI_BROKEN[] = false
+    @test getproperty(h, total) == value
+    @test sync!(h) == Symbol[]
+end
+end
+
+@testitem "sync! drops a failure whose tracked input changed" setup=[PropertyInvalidationFixtures] begin
+using DynamicObjects
+using DynamicObjects: materialization_state
+
+mktempdir() do dir
+    path = joinpath(dir, "input.txt")
+    write(path, "bad")
+    o = FallibleReader(path)
+    @test_throws PropertyComputationError o.parsed
+    @test sync!(o) == Symbol[]                 # the input did not change
+    @test materialization_state(o, :parsed) === :failed
+    write(path, "good input")
+    @test :parsed in sync!(o)
+    @test materialization_state(o, :parsed) === :unmaterialized
+    @test o.parsed == "good input"
+end
 end

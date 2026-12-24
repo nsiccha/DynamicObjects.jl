@@ -2301,7 +2301,7 @@ function invalidate!(ip::IndexableProperty, indices...; kwargs...)
     _with_worker_invalidation(ip.o) do address
         key = _memo_key(indices, (;kwargs...))
         traced = _trace_scope() !== nothing
-        held = traced && haskey(ip.cache, key)
+        held = traced && lock(() -> haskey(ip.cache.cache, key) || haskey(ip.cache.errors, key), ip.cache.lock)
         maybepop!(ip.cache, key)
         on_disk = _remove_disk_entry!(ip.o, name(ip), indices...; kwargs...)
         traced && _trace_invalidation!(:invalidate!, ip.o, held || on_disk ? (name(ip),) : (), _plain_key(key))
@@ -2915,9 +2915,9 @@ clears. If a bare property returns another object's wrapper, clearing drops only
 the cached reference. Derived child objects are dropped and recreated on demand.
 Children still held elsewhere lose their cached reads of the cleared values.
 
-Dropping derived values advances the object's version. Holders invalidate what
-they derived from it on their next [`sync!`](@ref). To free memory without that
-invalidation, use [`prune_mem_caches!`](@ref).
+Dropping derived values or recorded failures advances the object's version.
+Holders invalidate what they derived from it on their next [`sync!`](@ref). To
+free memory without that invalidation, use [`prune_mem_caches!`](@ref).
 
 In-flight computations that were retracted cannot publish a value; their
 original callers may still receive it and waiters resolve against the current
@@ -2957,11 +2957,14 @@ function _clear_mem_caches_local!(obj)
         running = [(status, computing, name, computing[name], get(status, name, nothing))
                    for (_, status, computing) in parts for name in state if haskey(computing, name)]
         subcaches = [(name, value.cache) for (_, name, value) in kept if !(name in state)]
-        # What a holder may have derived from: the values dropped here, except the
-        # inputs `_restore_seeds!` puts back and DO's own `__…__` entries.
+        # What a holder may have derived from, or failed with: the values and
+        # failures dropped here, except the inputs `_restore_seeds!` puts back and
+        # DO's own `__…__` entries.
         dropped = Symbol[name for (cache, _, _) in parts for (name, value) in cache
                          if !(value isa Pending || name in state || name in inputs ||
                               _own_wrapper(obj, name, value) || _is_dunder(name))]
+        append!(dropped, (name for (_, _, _, errors) in parts for name in keys(errors)
+                          if !(name in state || _is_dunder(name))))
         empty!(c)
         for (cache, name, value) in kept
             cache[name] = value
@@ -2973,7 +2976,7 @@ function _clear_mem_caches_local!(obj)
         dropped, subcaches
     end
     for (name, subcache) in subcaches
-        _holds_entries(subcache) && !_is_dunder(name) && push!(dropped, name)
+        _holds_outcome(subcache) && !_is_dunder(name) && push!(dropped, name)
         empty!(subcache)
     end
     _restore_seeds!(pc)
@@ -2982,26 +2985,28 @@ function _clear_mem_caches_local!(obj)
     nothing
 end
 
-# What a whole-object clear finds, for a compute trace: the names holding a value, and the
-# indexed ones whose wrapper holds entries (a clear empties those, except `@state` ones).
+# What a whole-object clear finds, for a compute trace: the names holding a value or a
+# failure, and the indexed ones whose wrapper does (a clear empties those, except `@state` ones).
 function _trace_held(obj, state)
     c = getfield(obj, :cache).cache
-    entries = lock(c.lock) do
-        [(name, value) for (cache, _, _) in _clear_parts(c) for (name, value) in cache]
+    entries, failed = lock(c.lock) do
+        parts = _clear_parts(c)
+        ([(name, value) for (cache, _, _) in parts for (name, value) in cache],
+         Symbol[name for (_, _, _, errors) in parts for name in keys(errors)])
     end
-    (Set{Symbol}(first(e) for e in entries),
+    (union!(Set{Symbol}(first(e) for e in entries), failed),
      Symbol[name for (name, value) in entries
-            if !(name in state) && _own_wrapper(obj, name, value) && length(value.cache) > 0])
+            if !(name in state) && _own_wrapper(obj, name, value) && _holds_outcome(value.cache)])
 end
 # The names a clear dropped: gone afterwards (seeds come back), or emptied wrappers.
 _trace_cleared((names, filled), obj, state) = union(setdiff(names, first(_trace_held(obj, state))), filled)
 
-# The raw `(values, status, computing)` dictionaries a whole-object clear
+# The raw `(values, status, computing, errors)` dictionaries a whole-object clear
 # empties: a remount view's own and those of its retained object, including
 # entries the view's routing masks (`empty!` of a view clears both).
-_clear_parts(c::ThreadsafeDict) = ((c.cache, c.status, c.computing),)
-_clear_parts(c::MountedThreadsafeDict) = ((c.shared.cache, c.shared.status, c.shared.computing),
-    (c.cache.overlay, c.status.overlay, c.computing.overlay))
+_clear_parts(c::ThreadsafeDict) = ((c.cache, c.status, c.computing, c.errors),)
+_clear_parts(c::MountedThreadsafeDict) = ((c.shared.cache, c.shared.status, c.shared.computing, c.shared.errors),
+    (c.cache.overlay, c.status.overlay, c.computing.overlay, c.errors.overlay))
 
 # A view also clears its retained object's wrappers. Even a matching indexed
 # name can hold a constructor override borrowed from a different instance.
@@ -3014,8 +3019,9 @@ _own_wrapper(obj, name::Symbol, value) =
 _seed_names(pc::PropertyCache) = pc.cache isa MountedThreadsafeDict ?
     union(keys(pc.seed), keys(getfield(pc.cache.source, :cache).seed)) : keys(pc.seed)
 
-# Whether an indexed-property subcache holds a settled entry, as `_drop_property!` counts one.
-_holds_entries(subcache) = lock(() -> !isempty(subcache.cache), subcache.lock)
+# Whether a cache holds an outcome, a value or a recorded failure, as `_drop_property!`
+# counts one: dropping either makes what was derived from it stale.
+_holds_outcome(c) = lock(() -> !(isempty(c.cache) && isempty(c.errors)), c.lock)
 
 # Names of `T`'s `@state` properties: per-instance state that whole-object
 # clears keep and `sync!` never drops. `@dynamicstruct` emits a method for each
@@ -4411,7 +4417,9 @@ it**: `name` and its transitive `dependents` — the memory value (every
 entry of an indexed property), every disk entry of a `@cached` / `@mmap` one
 (including entries an earlier process wrote), and shared remount work — so the
 next read of any of them recomputes. Every other property keeps its value.
-Returns the names that held a value in memory or on disk, sorted.
+A recorded failure is dropped like a value, so a poll computes afresh instead of
+throwing it again. Returns the names that held a value (in memory or on disk) or
+a failure, sorted.
 
 With indices or kwargs it drops exactly that one entry, as
 [`invalidate!`](@ref) does, and returns `nothing`.

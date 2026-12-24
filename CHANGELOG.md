@@ -14,6 +14,17 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.84
+
+- `@clear_cache! object.property` drops a recorded failure of a bare property and of what
+  reads it. Before, only an indexed property lost its failures, so
+  `materialization_state` still answered `:failed` after the clear and
+  `fetchproperty` threw the old error. The same holds for a property that a `remount`
+  view holds itself, and for `sync!` after a tracked input changed.
+- `clear_cache!` and `sync!` also return the names whose failure they dropped, and
+  dropping one with `clear_cache!` or `clear_mem_caches!` moves `object_version`. An
+  object that failed because of the cleared one computes afresh after its next `sync!`.
+
 ## 0.5.83
 
 - New `DynamicObjects.has_ended(handle)` tells, without waiting, whether the computation a

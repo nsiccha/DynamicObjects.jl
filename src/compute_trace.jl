@@ -52,7 +52,7 @@ end
 One invalidation a [`ComputeTrace`](@ref) logged: `at` (seconds since the trace started),
 `verb` (`:clear_mem_caches!`, `:clear_cache!`, `:invalidate!`, `:sync!` or
 `:clear_disk_caches!`), the object's `type`, the property names it `dropped` (that held a
-value), the entry `key` `(indices, kwargs)` of a per-entry `invalidate!` (else `nothing`), and
+value or a failure), the entry `key` `(indices, kwargs)` of a per-entry `invalidate!` (else `nothing`), and
 `issued_from`: `(type, property)` of the traced computation running on the issuing task, or
 `nothing` when it was issued outside one.
 """

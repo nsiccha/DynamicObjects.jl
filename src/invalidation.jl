@@ -57,7 +57,7 @@ function _stamp(record, slot, id)
     stamp !== nothing && stamp.id == id ? stamp : _SyncStamp(id, nothing, nothing)
 end
 
-# An invalidation dropped values of `record`'s object: its version moves, so a
+# An invalidation dropped values or failures of `record`'s object: its version moves, so a
 # holder drops what it derived from the object on its next `sync!`, which from
 # now on has a version to observe. Call under `_SYNC_LOCK`.
 function _version_moved!(record::_SyncRecord)
@@ -86,7 +86,7 @@ end
 
 Monotone count of the changes [`sync!`](@ref) has observed through `o` — a
 tracked value it holds moving, or a nested object it holds changing — and of
-the invalidations that dropped values of `o` (`DynamicObjects.clear_cache!`,
+the invalidations that dropped values or failures of `o` (`DynamicObjects.clear_cache!`,
 [`clear_mem_caches!`](@ref)). The aggregate a holder watches: `sync!` stamps
 each child's version per holder, so a child shared by several parents reports
 its change to each, whenever each looks. A remount view reports its retained
@@ -376,7 +376,7 @@ end
 # keywords, the overrides `remake` kept, `__parent__`) are never dropped, whichever
 # of these steps names them: their declared bodies never ran, and
 # `clear_mem_caches!` restores them. Returns `(dropped, stale)`: the names that
-# held a value (in memory, or on disk with `stored`), and every name now unset.
+# held a value (in memory, or on disk with `stored`) or a failure, and every name now unset.
 function _drop_targets!(o, shared::ThreadsafeDict, record::_SyncRecord, targets;
                         moved=(), stored::Bool=false, repath::Bool=false, verb::Symbol=:sync!, clearing=nothing,
                         facts=IdDict{Type,Any}(), syncwalk=nothing)
@@ -823,15 +823,16 @@ function _drop_view_copies!(view, targets)
     local_dropped = Symbol[]
     for name in targets
         (name in c.local_names && !haskey(pc.seed, name)) || continue
-        value, in_flight = lock(c.lock) do
-            (get(c.cache.overlay, name, _missing_sentinel), haskey(c.computing.overlay, name))
+        value, failed, in_flight = lock(c.lock) do
+            (get(c.cache.overlay, name, _missing_sentinel), haskey(c.errors.overlay, name),
+             haskey(c.computing.overlay, name))
         end
         if _own_wrapper(view, name, value)
-            length(value.cache) > 0 && push!(local_dropped, name)
+            _holds_outcome(value.cache) && push!(local_dropped, name)
             empty!(value.cache)
-        elseif value !== _missing_sentinel || in_flight
+        elseif value !== _missing_sentinel || failed || in_flight
             maybepop!(c, name)   # a computation in flight publishes nothing
-            value !== _missing_sentinel && push!(local_dropped, name)
+            (value !== _missing_sentinel || failed) && push!(local_dropped, name)
         end
     end
     local_dropped
@@ -919,29 +920,31 @@ _container_elements(::Any) = ()
 _may_hold_observable(::Type{T}) where {T} = !isconcretetype(T) || T <: TrackedValue ||
     (hasfield(T, :cache) && fieldtype(T, :cache) <: PropertyCache)
 
-# Drop one property of a retained object: its memory value (every entry of an
-# indexed property, emptied in place so a mounted view or destructured handle
-# sharing the subcache sees it) and any computation of it in flight, its disk
-# entries unless `disk=false`, and its shared opaque-remount work. Memory goes
-# first: a computation in flight then publishes nothing, and a disk entry it
-# saved before noticing is removed here (`_save_if_publishable!`). Returns
-# whether anything was in memory.
+# Drop one property of a retained object: its memory value or recorded failure
+# (every entry of an indexed property, emptied in place so a mounted view or
+# destructured handle sharing the subcache sees it) and any computation of it in
+# flight, its disk entries unless `disk=false`, and its shared opaque-remount
+# work. Memory goes first: a computation in flight then publishes nothing, and a
+# disk entry it saved before noticing is removed here (`_save_if_publishable!`).
+# Returns whether a value or failure was in memory: what read a failure failed
+# with it, so holders must follow that drop too.
 function _drop_property!(o, shared::ThreadsafeDict, name::Symbol; disk::Bool=true)
-    value, in_flight = lock(shared.lock) do
-        (get(shared.cache, name, _missing_sentinel), haskey(shared.computing, name))
+    value, failed, in_flight = lock(shared.lock) do
+        (get(shared.cache, name, _missing_sentinel), haskey(shared.errors, name),
+         haskey(shared.computing, name))
     end
     dropped = if _own_wrapper(o, name, value)
         held, entry_keys = lock(value.cache.lock) do
-            held = collect(keys(value.cache.cache))
+            held = union(keys(value.cache.cache), keys(value.cache.errors))
             (held, union(held, keys(value.cache.computing)))
         end
         empty!(value.cache)
         disk && _drop_disk_entries!(o, shared, name, entry_keys)
         !isempty(held)
-    elseif value !== _missing_sentinel || in_flight
+    elseif value !== _missing_sentinel || failed || in_flight
         maybepop!(shared, name)
         disk && _drop_disk_entries!(o, shared, name, (((), (;)),))
-        value !== _missing_sentinel
+        value !== _missing_sentinel || failed
     else
         false
     end
@@ -974,15 +977,15 @@ function _drop_opaque_work!(shared::ThreadsafeDict, name::Symbol)
         sub = lock(() -> get(ns.subcaches, name, nothing), ns.lock)
         if sub !== nothing
             dropped |= lock(sub.lock) do
-                held = !isempty(sub.cache)
-                # An empty value cache may still hold computations or failures.
-                # Retract those too, so no pre-invalidation work can publish.
+                held = _holds_outcome(sub)
+                # Even one without an outcome may hold computations. Retract
+                # those too, so no pre-invalidation work can publish.
                 empty!(sub)
                 held
             end
         end
         dropped |= lock(ns.cache.lock) do
-            held = haskey(ns.cache.cache, name)
+            held = haskey(ns.cache.cache, name) || haskey(ns.cache.errors, name)
             maybepop!(ns.cache, name)
             held
         end
