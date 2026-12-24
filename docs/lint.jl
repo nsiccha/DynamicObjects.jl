@@ -11,7 +11,7 @@ const QUALIFIED_PUBLIC_DOCS = [
         "RemoteComputationError",
         "carry_to_worker!", "on_requester_message!", "send_to_requester",
         "ComputeTraceEvent", "ComputeTraceInvalidation", "observe_waits!", "unobserve_waits!",
-        "precompile_indexed_property!",
+        "precompile_indexed_property!", "has_ended",
     )
 ]
 

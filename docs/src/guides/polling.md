@@ -51,6 +51,11 @@ Once a computation has failed, later polls throw its error again instead of
 starting it over. An ordinary read `work.value`, or `retry_failed=true`, computes
 it afresh. This holds for `fetchindex` too.
 
+To ask a handle without waiting, use `isready(pending)` for "is a value there?" and
+[`DynamicObjects.has_ended`](@ref) for "has this computation ended?". After a failure only
+the second is true, and it stays true while a retry runs under a new handle. That makes it
+the test for releasing whatever a program keeps for each running computation.
+
 ## Indexed polling
 
 `fetchindex` is the corresponding operation for an argument-taking property.
