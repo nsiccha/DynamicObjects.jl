@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.87
+
+- `@dynamicstruct` refuses a name that is declared both as an input and with a value, such
+  as `x` beside `x(k) = 10k` or `x = 5`, and names both lines. Before, reading `x` always
+  returned the input: `object.x(2)` failed with `objects of type Int64 are not callable`,
+  and `x = 5` had no effect. Rename or remove one of the two. For an input with a default
+  value, keep only `x = 5` and pass `x` as a keyword.
+
 ## 0.5.86
 
 - A property, an indexed property or an `@include` may be named `cache`. Before, the
