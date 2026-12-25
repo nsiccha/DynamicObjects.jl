@@ -370,7 +370,8 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # `doc` ref is reset to `nothing` once that property consumes it. A
     # description still held when the next one or the end of the body arrives
     # has no property: `_warn_dropped_description` reports it.
-    metadata = (; type, lnn = Ref{Any}(nothing), doc = Ref{Any}(nothing), doc_lnn = Ref{Any}(nothing))
+    metadata = (; type, lnn = Ref{Any}(nothing), doc = Ref{Any}(nothing),
+        doc_lnn = Ref{Any}(nothing), doc_after = Ref(false))
     docs = []
     oproperties = Pair{Symbol,_DeclarationInfo}[]
     inline_methods = Any[]

@@ -5822,13 +5822,17 @@ _parse_cache_version(x) =
 # (arg, :string) …` chain at the top of the body-args loop. Returns
 # `true` when the arg was absorbed (caller `continue`s) and `false`
 # otherwise. `ctx` is a NamedTuple of the struct's `type` name and the refs
-# `lnn`, `doc` and `doc_lnn` (where `doc` was written).
+# `lnn`, `doc`, `doc_lnn` (the line node before `doc`) and `doc_after` (that node belongs
+# to the description before `doc`).
 _absorb_body_metadata!(_, _) = false
 _absorb_body_metadata!(arg::LineNumberNode, ctx) = (ctx.lnn[] = arg; true)
 _absorb_body_metadata!(arg::AbstractString, ctx) = _absorb_description!(arg, ctx)
 _absorb_body_metadata!(arg::Expr, ctx) = arg.head === :string && _absorb_description!(arg, ctx)
 function _absorb_description!(doc, ctx)
     _warn_dropped_description(ctx)
+    # Julia 1.12 and 1.13 put no line node between a string in a `struct` body and what is
+    # directly below it. The second of two descriptions then has only the first one's line.
+    ctx.doc_after[] = !isnothing(ctx.lnn[]) && ctx.lnn[] === ctx.doc_lnn[]
     ctx.doc[] = doc
     ctx.doc_lnn[] = ctx.lnn[]
     true
@@ -5840,7 +5844,7 @@ end
 function _warn_dropped_description(ctx)
     isnothing(ctx.doc[]) && return
     lnn = ctx.doc_lnn[]
-    loc = isnothing(lnn) ? "" : " at $(lnn.file):$(lnn.line)"
+    loc = isnothing(lnn) ? "" : "$(ctx.doc_after[] ? " after the one" : "") at $(lnn.file):$(lnn.line)"
     text = first(eachsplit(strip(_doc_to_string(ctx.doc[])), '\n'))
     @warn "@dynamicstruct $(ctx.type): no declaration follows the description$loc, so no property gets its text. Move it directly above the declaration it describes, or make it a comment. It begins: \"$text\""
     nothing
