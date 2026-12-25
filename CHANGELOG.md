@@ -14,6 +14,13 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.88
+
+- A name with two underscores at both ends, such as `__appdata__`, may again be declared both
+  as an input and with a value, and the input wins. 0.5.87 meant to allow this for a default
+  that a surrounding macro adds, but on Julia 1.14 it refused one added by a macro that
+  expands to `@dynamicstruct`.
+
 ## 0.5.87
 
 - `@dynamicstruct` refuses a name that is declared both as an input and with a value, such
