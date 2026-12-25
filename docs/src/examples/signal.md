@@ -122,7 +122,7 @@ plot = data(counts) *
     mapping(:property => "Property", :calls => "Reads (count)";
             color = :outcome => "Outcome", dodge_x = :outcome) *
     visual(BarPlot) *
-    config(height = 260,
+    config(width = "container", height = 260,
            scales = scales(Color = (categories = ["Computed", "Memory hit"],
                                      palette = ["#2a78d6", "#eb6834"]),
                            Y = (zero = true,)),
