@@ -81,7 +81,7 @@ end""")
 end
 
 # HTMXObjects puts `__req__ = …` and other defaults in front of a struct body.
-@testitem "an input wins over a default that a surrounding macro adds" tags=[:core] begin
+@testitem "an input wins over a default that a surrounding macro adds" tags=[:core] setup=[InputAndBodyFixtures] begin
 using DynamicObjects
 macro with_default(ex)
     pushfirst!(ex.args[3].args, :(__appdata__ = nothing))
@@ -92,6 +92,10 @@ end
     doubled = 2 * __appdata__
 end
 @test (Supplied(3).__appdata__, Supplied(3).doubled) == (3, 6)
+# Julia 1.14 gives such a default the line of the statement behind it, as if it stood there.
+for body in ("__appdata__ = nothing; __appdata__::Int", "__appdata__::Int\n__appdata__ = nothing")
+    @test expansion_error("@dynamicstruct struct Lined\n$body\nend") === nothing
+end
 end
 
 @testitem "declarations that only look like such a pair stay accepted" tags=[:core] setup=[InputAndBodyFixtures] begin

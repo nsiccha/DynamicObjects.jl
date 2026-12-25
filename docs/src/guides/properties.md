@@ -14,6 +14,8 @@ values in a field of that name. A declaration with `=` may use the name.
 
 A constructor field cannot share its name with a declaration with `=`. `x` beside
 `x = 5` or `x(k) = 10k` is refused, because reading `x` would always return the field.
+Names such as `__appdata__`, with two underscores at both ends, are exempt: a macro
+around `@dynamicstruct` may add a default for one, and the field then wins.
 
 ```@example properties
 using DynamicObjects

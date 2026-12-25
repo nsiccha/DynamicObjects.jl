@@ -657,13 +657,12 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
         error("@dynamicstruct $type: `cache` has no right-hand side$loc, so it is a constructor input, and an input cannot be called `cache`: every instance already has a field `cache`, where DynamicObjects keeps the computed values. Give the input another name. Only an input is affected; a property with a body, `cache = …` or `cache(k) = …`, may have this name.")
     end
     # A read takes the field of an input first, so a body declared under the same name
-    # could never run. A dunder body without a line was not written here: a macro around
-    # this one supplied it as a default (HTMXObjects does for `__req__`), and the input wins.
+    # could never run. A dunder name is exempt: a macro around this one may supply its body
+    # as a default (HTMXObjects does for `__req__`), and the input wins. A missing source
+    # line does not identify such a default: Julia 1.14 gives it the next statement's line.
     for (name, input) in oproperties
-        isfixed(input) || continue
-        i = findfirst(oproperties) do (other, info)
-            other === name && !isfixed(info) && !(isnothing(info.lnn) && _is_dunder(name))
-        end
+        (isfixed(input) && !_is_dunder(name)) || continue
+        i = findfirst(((other, info),) -> other === name && !isfixed(info), oproperties)
         isnothing(i) && continue
         other_declaration = last(oproperties[i])
         near(info) = isnothing(info.lnn) ? " (in the signature)" : " (near $(info.lnn.file):$(info.lnn.line))"
