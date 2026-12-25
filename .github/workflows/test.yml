@@ -29,37 +29,18 @@ jobs:
         with:
           version: ${{ matrix.julia-version }}
       - uses: julia-actions/cache@v3
-      - name: Develop source dependencies
-        # Clone outside the checkout: TestItemRunner's @run_package_tests scans the
-        # package root recursively, so a dependency cloned inside it has its own
-        # @testitems swept into this suite (without that dependency's test deps).
-        # TOML.print escapes the [sources] path correctly on Windows.
-        # Treebars integrates on `main` (its `dev` is
-        # frozen); the @progress marker needs main's loop-iterator walk (37ea8c7).
-        shell: bash
+      - name: Install pinned test dependencies
+        shell: julia --startup-file=no --project=. {0}
         run: |
-          git clone -b main https://github.com/nsiccha/Treebars.jl.git "$RUNNER_TEMP/ci-deps/Treebars.jl"
-          git clone https://github.com/nsiccha/SelectiveTests.jl.git "$RUNNER_TEMP/ci-deps/SelectiveTests.jl"
-          git clone -b dogfood https://github.com/nsiccha/PrecompileTools.jl.git "$RUNNER_TEMP/ci-deps/PrecompileTools.jl"
-          git clone -b dogfood https://github.com/nsiccha/Malt.jl.git "$RUNNER_TEMP/ci-deps/Malt.jl"
-          julia --project=. -e '
-            using Pkg, TOML
-            treebars = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "Treebars.jl")
-            selective_tests = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "SelectiveTests.jl")
-            precompile_tools = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "PrecompileTools.jl")
-            malt = joinpath(ENV["RUNNER_TEMP"], "ci-deps", "Malt.jl")
-            project_path = Base.active_project()
-            project = TOML.parsefile(project_path)
-            run(`git -C $selective_tests checkout --detach $(project["sources"]["SelectiveTests"]["rev"])`)
-            run(`git -C $precompile_tools checkout --detach $(project["sources"]["PrecompileTools"]["rev"])`)
-            run(`git -C $malt checkout --detach $(project["sources"]["Malt"]["rev"])`)
-            project["sources"]["Treebars"] = Dict("path" => treebars)
-            project["sources"]["SelectiveTests"] = Dict("path" => selective_tests)
-            project["sources"]["PrecompileTools"] = Dict("path" => precompile_tools)
-            project["sources"]["Malt"] = Dict("path" => malt)
-            open(io -> TOML.print(io, project), project_path, "w")
-            Pkg.develop([PackageSpec(path=treebars), PackageSpec(path=selective_tests),
-                         PackageSpec(path=precompile_tools), PackageSpec(path=malt)])
-            Pkg.instantiate()'
+          # DocsFits' shared installer. It installs the commits that Project.toml
+          # and its dependencies pin, on Julia 1.10 too, and stops if two pins disagree.
+          # It clones below RUNNER_TEMP: TestItemRunner scans the whole checkout and
+          # would run the tests of a dependency cloned inside it.
+          # Through git, because raw.githubusercontent.com refuses some runners (503).
+          dir = joinpath(ENV["RUNNER_TEMP"], "DocsFits.jl")
+          run(`git clone --no-checkout https://github.com/nsiccha/DocsFits.jl.git $dir`)
+          run(`git -C $dir checkout --detach 764cc2b6f0de4674fa518ec750e400be3248d474`)
+          include(joinpath(dir, ".github", "install.jl"))
+          install()
       - name: Run tests
         run: julia --project=. --color=yes -e 'using Pkg; Pkg.test(; coverage=true)'

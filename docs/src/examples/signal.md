@@ -122,7 +122,7 @@ plot = data(counts) *
     mapping(:property => "Property", :calls => "Reads (count)";
             color = :outcome => "Outcome", dodge_x = :outcome) *
     visual(BarPlot) *
-    config(height = 260,
+    config(width = "container", height = 260,
            scales = scales(Color = (categories = ["Computed", "Memory hit"],
                                      palette = ["#2a78d6", "#eb6834"]),
                            Y = (zero = true,)),
@@ -131,8 +131,9 @@ nothing # hide
 ```
 
 ```@example signal
-HTML(Main.DocsFigures.figure(plot, "cache-counts", # hide
-    "Repeated reads reuse the scaled arrays while their dependencies compute once.")) # hide
+using DocsFits: fit_figure # hide
+fit_figure(plot; # hide
+    caption="Repeated reads reuse the scaled arrays while their dependencies compute once.") # hide
 ```
 
 ## Fresh access

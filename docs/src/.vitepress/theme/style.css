@@ -361,5 +361,4 @@ mjx-container svg path {
 
 .vp-doc figure { margin: 24px 0; }
 .vp-doc figcaption { font-size: 14px; line-height: 1.6; color: var(--vp-c-text-2); }
-.vp-doc iframe { display: block; }
 pre, code { font-variant-ligatures: none; }

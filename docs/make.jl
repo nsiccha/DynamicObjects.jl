@@ -1,16 +1,14 @@
 using Documenter, DocumenterVitepress, DynamicObjects
-include("figures.jl")
-include("pages.jl")
-include("lint.jl")
+using AlgebraOfVega: write_vitepress_head
+using DocsFits: vitepress_theme_install
 
-# Pages register figure assets while their examples run. This step writes them into
-# the build directory after ExpandTemplates; rendering then moves `public/` into the
-# VitePress source, so `vitepress build` publishes them beside the pages.
-abstract type WriteFigureAssets <: Documenter.Builder.DocumentPipeline end
-Documenter.Selectors.order(::Type{WriteFigureAssets}) = 5.5
-function Documenter.Selectors.runner(::Type{WriteFigureAssets}, doc::Documenter.Document)
-    build = isabspath(doc.user.build) ? doc.user.build : joinpath(doc.user.root, doc.user.build)
-    DocsFigures.write_assets(joinpath(build, "public", "figures"))
+include("lint.jl")  # also defines `DOCS_PAGES`
+
+# Figures: DocsFits' script draws them, and AlgebraOfVega supplies what it loads.
+# Both write into `src`, which Git ignores there. The site serves every script itself.
+let site = joinpath(@__DIR__, "src", ".vitepress")
+    vitepress_theme_install(joinpath(site, "theme"))
+    write_vitepress_head(joinpath(site, "vega-head.mts"), joinpath(@__DIR__, "src", "public"); source=:vendor)
 end
 
 makedocs(
@@ -21,10 +19,7 @@ makedocs(
         devurl = "dev",
         devbranch = "pre-inference",
     ),
-    pages = let pages = DOCS_PAGES
-        lint_docs(pages)
-        pages
-    end,
+    pages = DOCS_PAGES,
     checkdocs = :exports,
     warnonly = false,
 )

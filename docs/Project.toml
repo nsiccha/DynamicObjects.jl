@@ -1,5 +1,6 @@
 [deps]
 AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
+DocsFits = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
@@ -14,13 +15,18 @@ url = "https://github.com/nsiccha/NodeJS.jl.git"
 rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
 
 [sources.AlgebraOfVega]
-rev = "9c981973de4f83272c922ce528baab016cb20e8f"
+rev = "07ece98abb24e401ac9950fd1dd8517a640ca0f3"
 url = "https://github.com/nsiccha/AlgebraOfVega.jl.git"
+
+[sources.DocsFits]
+url = "https://github.com/nsiccha/DocsFits.jl.git"
+rev = "764cc2b6f0de4674fa518ec750e400be3248d474"
 
 [sources.DynamicObjects]
 path = ".."
 [compat]
-AlgebraOfVega = "0.2.96"
+AlgebraOfVega = "0.2.192"
+DocsFits = "0.1.12"
 Documenter = "1.20"
 DocumenterVitepress = "0.3.14"
 DynamicObjects = "0.5.54"
