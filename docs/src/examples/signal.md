@@ -131,8 +131,9 @@ nothing # hide
 ```
 
 ```@example signal
-HTML(Main.DocsFigures.figure(plot, "cache-counts", # hide
-    "Repeated reads reuse the scaled arrays while their dependencies compute once.")) # hide
+using DocsFits: fit_figure # hide
+fit_figure(plot; # hide
+    caption="Repeated reads reuse the scaled arrays while their dependencies compute once.") # hide
 ```
 
 ## Fresh access

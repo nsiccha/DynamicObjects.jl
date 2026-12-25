@@ -20,13 +20,23 @@ The sidebar has four groups. Each page has one purpose:
 Build from the repository root with `julia --project=docs docs/make.jl` after
 instantiating the docs environment. On a managed development host use
 `kb-acquire-compute-token --here --why 'DynamicObjects docs' -- kb-run-compact kb-docs-build`.
-The build executes the examples, enforces exported-docstring coverage and
-generates the figure HTML and Vega-Lite JSON below `docs/build/`. The lint also
-checks the qualified public API entries, which `checkdocs = :exports` cannot
-cover. These include queue/worker controls, executor hooks, cache identity,
+The build executes the examples and enforces exported-docstring coverage. The
+lint also checks the qualified public API entries, which `checkdocs = :exports`
+cannot cover. These include queue/worker controls, executor hooks, cache identity,
 trace records and mmap extension functions. Their authoritative docstrings
 belong on the task-specific reference pages even though they are not exported.
-Neither generated figures nor dependency downloads belong in git.
+Generated files belong in `docs/build/` or the paths in `.gitignore`, never in git.
+
+Three parts are shared with our other documentation sites:
+
+- The lint and the script that draws figures come from DocsFits, at the commit
+  that `Project.toml` pins. `lint.jl` fetches the lint with git, so it needs the
+  network but no installed package. `.github/workflows/test.yml` names the same
+  commit for the installer of the test dependencies. Move both together.
+- AlgebraOfVega writes the figure scripts into `src/public/aov/`, so the site
+  loads none of them from another server.
+- DocumenterVitepress supplies the template files that `src/.vitepress/` and
+  `src/components/` do not have. Add a file there only to change it.
 
 The former `gallery.md` and `api.md` are removed. The gallery depended on an
 unavailable web recording. Its copied embed runtime is removed with it. The

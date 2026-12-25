@@ -2,6 +2,7 @@ import { defineConfig, type HeadConfig } from 'vitepress'
 import { tabsMarkdownPlugin } from 'vitepress-plugin-tabs'
 import { mathjaxPlugin } from './mathjax-plugin.ts'
 import { juliaReplTransformer } from './julia-repl-transformer.ts'
+import vegaHead from './vega-head.mts' // written by docs/make.jl
 import path from 'path'
 
 const mathjax = mathjaxPlugin()
@@ -38,6 +39,7 @@ export default defineConfig({
     ['link', { rel: 'icon', href: 'REPLACE_ME_DOCUMENTER_VITEPRESS_FAVICON' }],
     ...versionsHead,
     ['script', {src: `${baseTemp.base}siteinfo.js`}],
+    ...vegaHead(baseTemp.base),
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
   ],
 

@@ -15,41 +15,14 @@ const QUALIFIED_PUBLIC_DOCS = [
     )
 ]
 
-function lint_docs(pages)
-    first.(pages) == ["Start", "Guides", "Examples", "Reference"] ||
-        error("Documentation navigation must use Start, Guides, Examples, Reference.")
-    listed = String[]
-    documented = Set{String}()
-    for (group, entries) in pages, (_, file) in entries
-        push!(listed, file)
-        source = read(joinpath(@__DIR__, "src", file), String)
-        for block in eachmatch(r"(?ms)^```@docs\s*\n(.*?)^```", source)
-            union!(documented, strip.(split(block.captures[1], '\n')))
-        end
-        occursin(r"(?m)^```(?:julia|jldoctest)\b", source) &&
-            error("Runnable static fence in $file; use @example, @eval or @repl.")
-        prose = replace(source, r"(?ms)^```.*?^```" => "")
-        occursin(r"(?i)\b(seamless|robust|powerful|leverage|delve|crucial|comprehensive|unlock|simply)\b|it's worth noting", prose) &&
-            error("Banned prose in $file.")
-        words = length(split(prose))
-        group == "Guides" && words >= 1500 && error("Guide $file has $words prose words.")
-        if group == "Examples"
-            800 <= words <= 1500 || error("Example $file has $words prose words; expected 800–1500.")
-            occursin("```@example", source) || error("No executed example in $file.")
-            occursin("DocsFigures.figure(", source) || error("No generated figure in $file.")
-        end
-        println("DOCS_PAGE\t", file, '\t', words, " prose words")
-    end
-    actual = [relpath(joinpath(root, file), joinpath(@__DIR__, "src"))
-              for (root, _, files) in walkdir(joinpath(@__DIR__, "src"))
-              for file in files if endswith(file, ".md")]
-    Set(actual) == Set(listed) || error("The navigation and docs/src page inventory differ.")
-    missing = setdiff(QUALIFIED_PUBLIC_DOCS, documented)
-    isempty(missing) || error("Missing qualified public API docstrings: " * join(missing, ", "))
-    println("DOCS_QUALIFIED_API\t", length(QUALIFIED_PUBLIC_DOCS), " contracts covered")
+# The lint that all our documentation sites share, from the DocsFits commit that
+# Project.toml pins. It needs no installed package: `julia docs/lint.jl`.
+# Through git, because raw.githubusercontent.com refuses some GitHub runners (503).
+using TOML
+include("pages.jl")
+let source = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))["sources"]["DocsFits"], dir = mktempdir()
+    run(`git clone -q --no-checkout $(source["url"]) $dir`)
+    run(`git -C $dir checkout -q --detach $(source["rev"])`)
+    include(joinpath(dir, "src", "Lint.jl"))
 end
-
-if abspath(PROGRAM_FILE) == @__FILE__
-    include("pages.jl")
-    lint_docs(DOCS_PAGES)
-end
+Lint.lint_docs(@__DIR__, DOCS_PAGES; figure="fit_figure(", documented=QUALIFIED_PUBLIC_DOCS)
