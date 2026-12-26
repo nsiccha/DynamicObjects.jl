@@ -30,9 +30,9 @@ show(stdout, MIME"text/plain"(), __docs_output__) # hide
 println() # hide
 ```
 
-The macro `@fresh` is the call-site form. A declaration marked `@fresh` uses that
-policy for each call. `@memo!` is retained for explicit cached access; ordinary
-indexed calls already memoize.
+Indexed calls memoize unless declared `@fresh`. Override either default with
+`@fresh transform.scaled(3.0)` or `@memo! transform.scaled(3.0)`, even inside
+bodies marked `@fetch!`, `@progress` or `@PROGRESS`.
 
 Treat returned arrays and other mutable results as read-only. Make a copy
 before changing them. Mutation would also change what later cache hits return.

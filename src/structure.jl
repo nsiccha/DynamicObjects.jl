@@ -14,10 +14,11 @@ const _PRINT_STRUCT_ROUTE_MACROS = Set([
 # (`__self__`, `__parent__`, `__status__`, …) are normally hidden, but
 # `prop::T = rhs` registrations on a dunder name (e.g. `__appdata__::AppData`)
 # represent a real user-declared nested DO subtree the user wants to see:
-# the registered nested type is the signal.
+# the registered nested type is the signal. The storage field is filtered
+# from fieldnames separately. A declaration named `cache` is a user property.
 _print_struct_skip(T::Type, name::Symbol) =
     _is_dunder(name) ? _walk_nested_type(T, name) === nothing :
-    name === :cache || _is_destructure_group(name)
+    _is_destructure_group(name)
 
 # Compact one-line render of a default expression — chops noisy whitespace.
 _print_struct_short(x) = replace(string(x), r"\s+" => " ")

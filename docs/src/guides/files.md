@@ -89,7 +89,10 @@ input changed; [`on_change!`](@ref) registers change listeners.
 Tracked inputs update a retained object's memory values. A disk cache also
 needs an identity that distinguishes file contents across object instances
 and processes. Declare a computed `@versioned` property with `file_version`
-when persisted outputs depend on a file.
+when persisted outputs depend on a file. Derive the version without reading
+the disk cache, and keep it out of `__hash__` and `__hash_fields__`.
+DynamicObjects checks every overload of a property used in these calculations.
+Give an overload that needs the disk cache a separate name.
 
 ```@example files
 @dynamicstruct struct StoredMessage

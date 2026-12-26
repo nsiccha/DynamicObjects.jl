@@ -6,6 +6,27 @@ const _DeclarationInfo = @NamedTuple{
     dependson::Union{Nothing,Set{Symbol}}, locals::Union{Nothing,Set{Symbol}},
     indices::Union{Tuple,Vector{Any}}, indexed::Bool, cache_version, result_type, doc}
 
+# Check each name against its first declaration while building the index.
+# A name may have several methods, in any order.
+function _check_declaration(type, name, info, previous)
+    # An input is a Julia field, and `struct_expr` below adds the field `cache`. A
+    # property with a body has no field, so it may be called `cache` (`_reads_field`).
+    if name === :cache && isfixed(info)
+        loc = isnothing(info.lnn) ? "" : " (near $(info.lnn.file):$(info.lnn.line))"
+        error("@dynamicstruct $type: `cache` has no right-hand side$loc, so it is a constructor input, and an input cannot be called `cache`: every instance already has a field `cache`, where DynamicObjects keeps the computed values. Give the input another name. Only an input is affected; a property with a body, `cache = …` or `cache(k) = …`, may have this name.")
+    end
+    # A read takes the field of an input first, so a body declared under the same name
+    # could never run. A dunder name is exempt: a macro around this one may supply its body
+    # as a default (HTMXObjects does for `__req__`), and the input wins. A missing source
+    # line does not identify such a default: Julia 1.14 gives it the next statement's line.
+    if isfixed(info) != isfixed(previous) && !_is_dunder(name)
+        input, other_declaration = isfixed(info) ? (info, previous) : (previous, info)
+        near(info) = isnothing(info.lnn) ? " (in the signature)" : " (near $(info.lnn.file):$(info.lnn.line))"
+        error("@dynamicstruct $type: `$name` is declared twice, once as a constructor input$(near(input)) and once with a value$(near(other_declaration)). Reading `$name` always returns the input, so the other declaration would have no effect. Remove one of them or give it another name. For an input with a default value, keep only `$name = …` and pass `$name` as a keyword.")
+    end
+    nothing
+end
+
 dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, lint=true) = begin
     # Short-form sugar: `T(arg1::T1, arg2::T2) = begin … end` is shorthand
     # for `struct T; arg1::T1; arg2::T2; … end`. Positional args become
@@ -110,7 +131,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # --- Extract inline struct definitions ---
     # The names every inline child forwards from its parent, inline structs included:
     # a sibling reads them by bare name, and each child forwards its own name too.
-    parent_props = reduce(vcat, map(_declared_names, body.args); init=Symbol[])
+    parent_props = Symbol[name for arg in body.args for name in _declared_names(arg)]
     extracted_structs = Expr[]
     # Parallel record of (parent-property-name => generated-child-type-name) for
     # each inline `@struct` child, used to emit `_nested_struct_type` methods so
@@ -594,8 +615,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # Index positions so named and bulk reads share the declaration records.
     properties = Vector{Pair}(oproperties)
     first_positions = Dict{Symbol,Int}()
-    for (i, (name, _)) in enumerate(oproperties)
-        get!(first_positions, name, i)
+    for (i, (name, info)) in enumerate(oproperties)
+        first_index = get!(first_positions, name, i)
+        _check_declaration(type, name, info, last(oproperties[first_index]))
     end
     prop_names = keys(first_positions)
     # Bare-ref resolution set: user property names PLUS the injected magic
@@ -648,25 +670,6 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     for (name, info) in oproperties
         Symbol("@versioned") in info.macros && !isfixed(info) && _is_disk_cached(info.macros) &&
             error("@versioned computed property `$name` may not also be @cached/@mmap: computing its value needs the cache path, which needs the version — a cycle. Make the version dimension a plain computed property.")
-    end
-    # An input is a Julia field, and `struct_expr` below adds the field `cache`. A
-    # property with a body has no field, so it may be called `cache` (`_reads_field`).
-    for (name, info) in oproperties
-        name === :cache && isfixed(info) || continue
-        loc = isnothing(info.lnn) ? "" : " (near $(info.lnn.file):$(info.lnn.line))"
-        error("@dynamicstruct $type: `cache` has no right-hand side$loc, so it is a constructor input, and an input cannot be called `cache`: every instance already has a field `cache`, where DynamicObjects keeps the computed values. Give the input another name. Only an input is affected; a property with a body, `cache = …` or `cache(k) = …`, may have this name.")
-    end
-    # A read takes the field of an input first, so a body declared under the same name
-    # could never run. A dunder name is exempt: a macro around this one may supply its body
-    # as a default (HTMXObjects does for `__req__`), and the input wins. A missing source
-    # line does not identify such a default: Julia 1.14 gives it the next statement's line.
-    for (name, input) in oproperties
-        (isfixed(input) && !_is_dunder(name)) || continue
-        i = findfirst(((other, info),) -> other === name && !isfixed(info), oproperties)
-        isnothing(i) && continue
-        other_declaration = last(oproperties[i])
-        near(info) = isnothing(info.lnn) ? " (in the signature)" : " (near $(info.lnn.file):$(info.lnn.line))"
-        error("@dynamicstruct $type: `$name` is declared twice, once as a constructor input$(near(input)) and once with a value$(near(other_declaration)). Reading `$name` always returns the input, so the other declaration would have no effect. Remove one of them or give it another name. For an input with a default value, keep only `$name = …` and pass `$name` as a keyword.")
     end
     identity_fixed_names = [n for n in fixed_names if !(n in versioned_fixed)]
     identity_overrides = Symbol[n for n in (:__hash__, :__hash_fields__) if n in prop_names]
@@ -734,9 +737,9 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # needs `__cache_path__` → `__version_tag__` → the prop again (a cycle). The
     # `dependson` graph is populated just above, so reject it at macro time with a
     # precise message instead of a runtime stack overflow.
-    # Fixed fields are leaves: they have no `dependson`.
-    declared_deps = Dict{Symbol,Set{Symbol}}(name => info.dependson
-        for (name, info) in properties if info.dependson !== nothing)
+    # Use the same edges as remake and invalidation. A later overload must
+    # never hide a read of the version or the cache path in an earlier one.
+    declared_deps = _dependency_map(properties)
     if any(n -> !(n in versioned_fixed), versioned_names)
         _forbidden_ver_deps = union(
             Set{Symbol}(name for (name, info) in oproperties if _is_disk_cached(info.macros)),
@@ -789,10 +792,7 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # (snag `include-child-em-c6b53d27`, decision `0e4o8w2`).
     identity_inputs = Symbol[]
     if isempty(identity_overrides)
-        read_names = Set{Symbol}()
-        for (_, info) in properties
-            info.dependson === nothing || union!(read_names, info.dependson)
-        end
+        read_names = Set{Symbol}(Iterators.flatten(values(declared_deps)))
         excluded = union(Set{Symbol}(fixed_names), state_names, versioned_names)
         candidates = Set{Symbol}(name for (name, info) in properties if !isfixed(info) && !info.indexed)
         push!(candidates, :__parent__)
@@ -810,15 +810,10 @@ dynamicstruct(expr; docstring=nothing, child_handler=nothing, is_child=false, li
     # containing every property's transitive closure. One traversal handles a
     # remake's changed inputs; the copy loop has no per-property methods.
     inline_child_names = Set{Symbol}(first(p) for p in inline_child_pairs)
-    direct_deps = Dict{Symbol,Set{Symbol}}()
-    for (name, info) in properties
-        isnothing(info.dependson) && continue
-        union!(get!(() -> Set{Symbol}(), direct_deps, name), info.dependson)
-    end
     carry_names = unique!(Symbol[name for (name, info) in properties
         if !(isfixed(info) || info.indexed || name in inline_child_names ||
              startswith(String(name), "__"))])
-    carry_plan = _CarryPlan(carry_names, direct_deps,
+    carry_plan = _CarryPlan(carry_names, declared_deps,
                            union(Set{Symbol}(fixed_names), identity_inputs), opaque_props)
     carry_plan_expr = :($DynamicObjects._carry_plan(::Type{$type_dispatch}) = $carry_plan)
     # An inner constructor whose signature does not mention the type parameters

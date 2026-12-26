@@ -14,6 +14,18 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.89
+
+- Inside `@fetch!`, `@progress` and `@PROGRESS`, an explicit `@fresh` call now
+  bypasses a cached value and `@memo!` reuses a result even for a property
+  declared `@fresh`. Ordinary calls still follow the declaration.
+- **Breaking:** The checks for a cache version that reads its own cache path and for an
+  identity that reads the version now consider all overloads of a property.
+  Changing their order used to hide a forbidden read. If only one overload
+  needs that read, give it a separate name outside the version or identity.
+- `print_structure` now shows properties named `cache`, including their children.
+  The internal storage field stays hidden.
+
 ## 0.5.88
 
 - A name with two underscores at both ends, such as `__appdata__`, may again be declared both

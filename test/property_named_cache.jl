@@ -7,7 +7,7 @@ using TestItemRunner
 @testmodule PropertyNamedCacheFixtures begin
 using DynamicObjects
 export CacheBare, CacheIndexed, CacheReaders, CacheStored, CacheParent, CacheIncluded,
-    CacheIndexNamed, CacheMounted, CacheUndeclared, BARE_RUNS, expansion_error
+    CacheIndexNamed, CacheMounted, CacheUndeclared, BARE_RUNS
 
 const BARE_RUNS = Ref(0)
 
@@ -71,16 +71,6 @@ end
 @dynamicstruct struct CacheUndeclared
     x::Int
     y = x + 1
-end
-
-# The error `@dynamicstruct` raises while expanding `ex`, or `nothing`.
-function expansion_error(ex)
-    try
-        macroexpand(@__MODULE__, ex)
-        nothing
-    catch e
-        e isa LoadError ? e.error : e
-    end
 end
 end
 
@@ -158,6 +148,10 @@ parent = CacheParent(10)
 @test parent.child(1).up == 22
 @test parent.child(1).cache === parent.cache
 @test CacheMounted(10).cache(3).total == 13
+text = sprint(print_structure, CacheMounted)
+@test occursin("cache(k)", text)
+@test occursin("total", text)
+@test !occursin("only one user property `x`", text)
 @test CacheIndexNamed().entry(:a).label == "entry-a"
 @test CacheIndexNamed().entry(:a).cache === :a
 end
@@ -167,10 +161,11 @@ using DynamicObjects
 o = CacheUndeclared(1)
 @test o.cache === getfield(o, :cache)
 @test o.cache isa DynamicObjects.PropertyCache
+@test !occursin("cache", sprint(print_structure, CacheUndeclared))
 @test CacheParent(1).child(1).up == 4
 end
 
-@testitem "an input named cache is refused by name" tags=[:core] setup=[PropertyNamedCacheFixtures] begin
+@testitem "an input named cache is refused by name" tags=[:core] setup=[DeclarationErrors] begin
 refused = (
     :(@dynamicstruct struct CacheInput; cache; end),
     :(@dynamicstruct struct CacheTypedInput; x; cache::Int; end),
