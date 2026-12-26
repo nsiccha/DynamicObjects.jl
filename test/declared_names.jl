@@ -68,15 +68,16 @@ end
     @test :render ∉ names    # a member method is no property
 end
 
-@testitem "destructured declarations name every property" tags=[:core] setup=[DeclaredNameFixtures] begin
+@testitem "destructured declarations name every property" tags=[:core] setup=[DeclaredNameFixtures, DeclarationErrors] begin
     o = DestructuredNames((a=1, b=2, c=3, d=4, e=5))
     @test (o.a, o.renamed, o.left_c, o.left_d) == (1, 2, 3, 4)
     @test (o.first_item, o.second_item, o.third_item) == (1, 2, 3)
     @test (o.e, o.f) == (5, 4)
-    @test_throws "unsupported destructuring element" @eval @dynamicstruct struct SlurpedNames
+    err = expansion_error(:(@dynamicstruct struct SlurpedNames
         config::Any
         (; a, rest...) = config
-    end
+    end))
+    @test err isa ErrorException && occursin("unsupported destructuring element", err.msg)
 end
 
 @testitem "@options declares no property to forward or to shadow" tags=[:core] setup=[DeclaredNameFixtures] begin

@@ -16,7 +16,7 @@
 Exercises the complete @versioned cache identity contract: fixed and computed
 versions, remake invalidation, cycle rejection, pruning, and retention opt-out.
 """
-@testitem "@versioned marker" tags=[:versioned] begin
+@testitem "@versioned marker" tags=[:versioned] setup=[DeclarationErrors] begin
     using DynamicObjects: remake, has_versioned_fields
 
     @dynamicstruct struct PlainNoVer
@@ -118,39 +118,25 @@ versions, remake invalidation, cycle rejection, pruning, and retention opt-out.
     end
 
     @testset "computed @versioned rejects a cache-path cycle (acyclicity guard)" begin
-        # (a) version derived from a @cached property → transitive cycle
-        e1 = try
-            @eval @dynamicstruct struct BadVerCachedDep
+        for (body, message) in (
+            (:(@dynamicstruct struct BadVerCachedDep
                 x::Int
                 @cached expensive() = x * 2
                 @versioned v = expensive() + 1
-            end
-            nothing
-        catch e; e end
-        @test e1 !== nothing
-        @test occursin("cycle", lowercase(sprint(showerror, e1)))
-
-        # (b) the version property itself marked @cached → self-cycle
-        e2 = try
-            @eval @dynamicstruct struct BadVerSelfCache
+            end), "cycle"),
+            (:(@dynamicstruct struct BadVerSelfCache
                 x::Int
                 @versioned @cached v() = x
-            end
-            nothing
-        catch e; e end
-        @test e2 !== nothing
-        @test occursin("@cached", sprint(showerror, e2))
-
-        # (c) version reads the cache-path machinery directly
-        e3 = try
-            @eval @dynamicstruct struct BadVerCachePath
+            end), "@cached"),
+            (:(@dynamicstruct struct BadVerCachePath
                 x::Int
                 @versioned v = length(__cache_path__)
-            end
-            nothing
-        catch e; e end
-        @test e3 !== nothing
-        @test occursin("cycle", lowercase(sprint(showerror, e3)))
+            end), "cycle"),
+        )
+            err = expansion_error(body)
+            @test err isa ErrorException
+            @test occursin(message, sprint(showerror, err))
+        end
     end
 
     @testset "hold only the most recent — a new version prunes the old" begin
@@ -200,7 +186,7 @@ A versioned type that declares `__hash_fields__` or `__hash__` keeps its
 type does, and the declaration may not read the version (snag
 `cache-a-versione-5429048f`).
 """
-@testitem "@versioned identity follows a declared __hash_fields__ or __hash__" tags=[:versioned] begin
+@testitem "@versioned identity follows a declared __hash_fields__ or __hash__" tags=[:versioned] setup=[DeclarationErrors] begin
     using DynamicObjects: canonical_hash
 
     const FIT_RUNS = Ref(0)
@@ -301,18 +287,12 @@ type does, and the declaration may not read the version (snag
     # below identity; an identity override that reads it gives every version its
     # own identity directory, so hold-most-recent never prunes (snag
     # `cache-a-versione-5429048f`).
-    refusal(ex) = try
-        Core.eval(@__MODULE__, ex)
-        nothing
-    catch e
-        sprint(showerror, e)
-    end
+    refusal(ex) = sprint(showerror, expansion_error(ex))
     fixed_in_fields = refusal(:(@dynamicstruct struct IdBadFixed
         path::String
         @versioned content_version::String
         __hash_fields__ = (path, content_version)
     end))
-    @test fixed_in_fields !== nothing
     @test occursin("`__hash_fields__` (transitively) reads `@versioned` property `content_version`", fixed_in_fields)
 
     computed_via_sibling = refusal(:(@dynamicstruct struct IdBadComputed
@@ -331,6 +311,30 @@ type does, and the declaration may not read the version (snag
     end))
     @test hash_over_default_fields !== nothing
     @test occursin("`__hash__` (transitively) reads `@versioned` property `content_version`", hash_over_default_fields)
+end
+
+# Both guards follow property names, just like invalidation. An overload
+# without the forbidden read used to erase an earlier overload's edges.
+@testitem "version checks see every overload in either order" tags=[:versioned] setup=[DeclarationErrors] begin
+    for (source, client, read, reason) in (
+        (:(@cached table() = 1), :(@versioned ver = pick(1)), :(table()), "depends on `table`"),
+        (:(@versioned ver::Int), :(__hash_fields__ = (pick(1),)), :ver, "reads `@versioned` property `ver`"),
+    )
+        function check_order(methods)
+            expansion_error(:(@dynamicstruct struct Overloaded
+                $source
+                $client
+                $(methods...)
+            end))
+        end
+        bad = :(pick(i::Int) = $read)
+        good = :(pick(i::String) = 0)
+        for methods in ((bad, good), (good, bad))
+            err = check_order(methods)
+            @test err isa ErrorException && occursin(reason, err.msg)
+        end
+        @test check_order((:(pick(i::Int) = 1), good)) === nothing
+    end
 end
 
 @testitem "with_cache_entry prunes only after a validated disk read" tags=[:versioned] begin

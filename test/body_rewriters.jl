@@ -6,7 +6,7 @@ using TestItemRunner
 @testmodule BodyRewriterFixtures begin
 using DynamicObjects
 using DynamicObjects: Treebars
-export FetchBody, ProgressBody, AllProgressBody, DynamicProgressBody, Slot, body_results
+export marked_types, Slot
 
 mutable struct Slot
     v::Any
@@ -19,6 +19,11 @@ macro marked_struct(name, marker)
         @dynamicstruct struct $name
             x::Int
             step(k) = k + x
+            draw(n; k=0) = Ref(n + k)
+            @fresh uncached(n) = Ref(n)
+            $(mark(:(both = ((@memo! draw(1)), (@fresh draw(1)), (@memo! draw(1)),
+                             (@memo! uncached(1)), (@memo! uncached(1)),
+                             draw(1; k=2)[], map(v -> draw(v)[], [1, 1])))))
             $(mark(:(short = begin
                 h(v, w=x) = v + w + step(1)
                 h(2)
@@ -69,10 +74,11 @@ end
 @marked_struct ProgressBody var"@progress"
 @marked_struct AllProgressBody var"@PROGRESS"
 @marked_struct DynamicProgressBody var"@dynamic_progress"
+const marked_types = (FetchBody, ProgressBody, AllProgressBody, DynamicProgressBody)
 end
 
 @testitem "body rewriters leave signatures, targets and macro names alone" tags=[:core] setup=[BodyRewriterFixtures] begin
-    for T in (FetchBody, ProgressBody, AllProgressBody, DynamicProgressBody)
+    for T in marked_types
         @testset "$T" begin
             o = T(1)
             @test o.short == 5
@@ -108,19 +114,21 @@ end
     end) == 6
 end
 
-@testitem "stacked markers still reach the indexed property" tags=[:core] begin
-    using DynamicObjects
-    # `@memo!` / `@fresh` expand after the enclosing marker and keep their meaning.
-    for marker in (Symbol("@dynamic_progress"), Symbol("@fetch!"), Symbol("@PROGRESS"), Symbol("@progress"))
-        T = gensym(:Stacked)
-        body = Expr(:macrocall, marker, LineNumberNode(1, :none),
-            :(both = ((@memo! draw(1)), (@fresh draw(1)), draw(1; k=2), map(v -> draw(v), [1, 1]))))
-        @eval @dynamicstruct struct $T
-            calls = Ref(0)
-            draw(n; k=0) = (calls[] += 1; n + k)
-            $body
-        end
-        o = Base.invokelatest(getfield(@__MODULE__, T))
-        @test Base.invokelatest(getproperty, o, :both) == (1, 1, 3, [1, 1])
+@testitem "stacked markers still reach the indexed property" tags=[:core] setup=[BodyRewriterFixtures] begin
+    using DynamicObjects: Treebars
+    # Construct and read in the same function. Equal values alone cannot
+    # distinguish a fresh result from a cache hit.
+    function first_read(T, status)
+        o = T(1; __status__=status)
+        a, b, c, d, e, kw, mapped = o.both
+        @test (a[], b[], c[], d[], e[], kw, mapped) == (1, 1, 1, 1, 1, 3, [1, 1])
+        @test a !== b
+        @test a === c
+        @test d === e
+        @test o.uncached(1) !== d
+    end
+    @testset "$T" for T in marked_types
+        first_read(T, nothing)
+        first_read(T, Treebars.initialize_progress!(:state; description="reader"))
     end
 end

@@ -6,8 +6,7 @@ using TestItemRunner
 
 @testmodule RhsLessFixtures begin
 using DynamicObjects
-export RhsLessFixture, MarkedRhsLessFixture, ShadowingFixture, SignatureFixture,
-    expansion_error
+export RhsLessFixture, MarkedRhsLessFixture, ShadowingFixture, SignatureFixture
 
 # `transform(i)` and `lookup(…)` have no body: the implementations are passed
 # in at construction. Sibling bodies read them as they read any property,
@@ -49,16 +48,6 @@ end
     nullary() = a
     lookup(key::Symbol; fallback::Int=0) = fallback
     splat(xs...; kw...) = length(xs)
-end
-
-# The error `@dynamicstruct` raises while expanding `ex`, or `nothing`.
-function expansion_error(ex)
-    try
-        macroexpand(@__MODULE__, ex)
-        nothing
-    catch e
-        e isa LoadError ? e.error : e
-    end
 end
 end
 
@@ -165,7 +154,7 @@ o = MarkedRhsLessFixture(:r, key -> key, 1)
 @test (o.root, o.mount(:x), o.plain) == (:r, :x, 1)
 end
 
-@testitem "DynamicObjects' own body-acting markers are refused without a body" tags=[:core] setup=[RhsLessFixtures] begin
+@testitem "DynamicObjects' own body-acting markers are refused without a body" tags=[:core] setup=[DeclarationErrors] begin
 using DynamicObjects
 
 # Each changes how a body is computed, cached, queued or stored, so on a

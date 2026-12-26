@@ -17,15 +17,6 @@ dependents(T::Type, name::Symbol) = sort!(collect(_dependents_of(T, (name,))))
 # a different changed one is stale like any other dependent.
 _dependents_of(T::Type, names) = _dependents_in(_dependency_map(T), names)
 
-function _dependency_map(T::Type)
-    dependencies = Dict{Symbol,Set{Symbol}}()
-    for (name, info) in meta(T)
-        deps = get(info, :dependson, nothing)
-        deps === nothing || union!(get!(() -> Set{Symbol}(), dependencies, name), deps)
-    end
-    dependencies
-end
-
 # A targeted clear can invalidate a child between syncs. For a container, keep
 # the exact generation changes the holder has already handled until the next
 # comparison. A combined stamp alone cannot be advanced one element at a time.

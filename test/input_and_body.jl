@@ -5,7 +5,7 @@ using TestItemRunner
 
 @testmodule InputAndBodyFixtures begin
 using DynamicObjects
-export OptionsBeside, SameNameBodies, ChildOwnName, expansion_error
+export OptionsBeside, SameNameBodies, ChildOwnName
 
 # `@options` declares the values of an input. It is stored under `__options__`.
 @dynamicstruct struct OptionsBeside
@@ -29,24 +29,15 @@ end
         y(j) = x + j
     end
 end
-
-# The error `@dynamicstruct` raises while expanding `source`, or `nothing`.
-function expansion_error(source)
-    try
-        macroexpand(@__MODULE__, Meta.parseall(source; filename="pair.jl").args[end])
-        nothing
-    catch e
-        e isa LoadError ? e.error : e
-    end
-end
 end
 
-@testitem "a body under an input's name is refused with both lines" tags=[:core] setup=[InputAndBodyFixtures] begin
+@testitem "a body under an input's name is refused with both lines" tags=[:core] setup=[DeclarationErrors] begin
 # (body, name, line of the input, line of the body)
 refused = (
     ("x\nx(k) = 10k", "x", 2, 3),
     ("x(k) = 10k\nx", "x", 3, 2),
     ("x::Int\nx = 5", "x", 2, 3),
+    ("x(i::Int) = i\nx(i::String) = i\nx", "x", 4, 2),
     ("x(k)\nx(k) = 10k", "x", 2, 3),
     ("x(k::Int)\nother = 1\nx(k::String) = k", "x", 2, 4),
     ("pair\nx\n(; x) = pair", "x", 3, 4),
@@ -68,7 +59,7 @@ err = expansion_error("@dynamicstruct Short(x::Int) = begin\n    x = 5\nend")
     occursin("`x` is declared twice, once as a constructor input (in the signature)", err.msg)
 end
 
-@testitem "an index argument of a child cannot also be its input" tags=[:core] setup=[InputAndBodyFixtures] begin
+@testitem "an index argument of a child cannot also be its input" tags=[:core] setup=[DeclarationErrors] begin
 err = expansion_error("""
 @dynamicstruct struct Outer
     @struct entry(k) = begin
@@ -81,7 +72,7 @@ end""")
 end
 
 # HTMXObjects puts `__req__ = …` and other defaults in front of a struct body.
-@testitem "an input wins over a default that a surrounding macro adds" tags=[:core] setup=[InputAndBodyFixtures] begin
+@testitem "an input wins over a default that a surrounding macro adds" tags=[:core] setup=[DeclarationErrors] begin
 using DynamicObjects
 macro with_default(ex)
     pushfirst!(ex.args[3].args, :(__appdata__ = nothing))

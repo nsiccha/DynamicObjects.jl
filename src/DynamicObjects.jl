@@ -3737,9 +3737,7 @@ calls. The specialization for `IndexableProperty` routes through
 """
 maybememoize!(f, args...; kwargs...) = f(args...; kwargs...)
 maybememoize!(p::IndexableProperty, args...; kwargs...) = memoize!(p, args...; kwargs...)
-# `maybememoize!(::typeof(maybeprogress!), …)` stacking arms live below
-# `maybeprogress!`'s definition — they reference `typeof(maybeprogress!)`,
-# which has to exist at parse time.
+# The progress helpers have their own methods below, after they are defined.
 
 """
     maybefresh(f, args...; kwargs...)
@@ -4332,16 +4330,15 @@ maybeprogress!(progress, f, args...; kwargs...) = f(args...; kwargs...)
 maybeprogress!(progress, ::typeof(noprogress), f, args...; kwargs...) =
     f(args...; kwargs...)
 
-# `@memo!` expands after `@dynamic_progress`'s `_call_rewrite`, so a
-# `@memo! foo(x)` inside a `@dynamic_progress` body lands at runtime as
-# `maybememoize!(maybeprogress!, __progress__, callee, args…)` — i.e. with
-# `maybeprogress!` swallowed as the first positional arg. These dispatch arms
-# undo that nesting: an IP callee goes through `fetchindex!` (cached + progress);
-# a plain callee runs without caching but still under the progress context.
-maybememoize!(::typeof(maybeprogress!), progress, f::IndexableProperty, args...; kwargs...) =
-    fetchindex!(progress, f, args...; kwargs...)
-maybememoize!(::typeof(maybeprogress!), progress, f, args...; kwargs...) =
-    maybeprogress!(progress, f, args...; kwargs...)
+# Call-site markers expand after the progress rewrite. The first argument
+# is then the progress helper, and the indexed property follows the node.
+# Keep the node while applying the explicit cache policy. Plain callees
+# already pass through the generic methods above.
+maybememoize!(::Union{typeof(maybeprogress!),typeof(maybefetchindex!)}, progress,
+              ip::IndexableProperty, args...; kwargs...) =
+    fetchindex!(progress, ip, args...; kwargs...)
+maybefresh(::typeof(maybefetchindex!), progress, ip::IndexableProperty, args...; kwargs...) =
+    maybeprogress!(progress, ip, args...; kwargs...)
 
 maybeprogress!(progress, ip::IndexableProperty{name}, indices...; kwargs...) where {name} = begin
     o = ip.o
@@ -5892,7 +5889,7 @@ function _named_members(a::Expr)
     [Symbol(target, field) => field for field in source.args]
 end
 _named_destructure(lhs) = Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) ?
-    reduce(vcat, map(_named_members, lhs.args[1].args); init=Pair{Symbol,Symbol}[]) : nothing
+    Pair{Symbol,Symbol}[pair for arg in lhs.args[1].args for pair in _named_members(arg)] : nothing
 
 # Every name a (nested) destructuring declares.
 _destructured_names(e) = error("unsupported destructuring element: $e")
@@ -5901,7 +5898,7 @@ function _destructured_names(e::Expr)
     Meta.isexpr(e, :(::), 2) && return _destructured_names(e.args[1])
     Meta.isexpr(e, :tuple) || error("unsupported destructuring element: $e")
     members = _named_destructure(e)
-    members === nothing ? reduce(vcat, map(_destructured_names, e.args); init=Symbol[]) : first.(members)
+    members === nothing ? Symbol[n for arg in e.args for n in _destructured_names(arg)] : first.(members)
 end
 
 # The statements of a block; any other expression is one statement.
@@ -6264,15 +6261,9 @@ end
 # With `refusing`, the retained object refuses request context by itself, so what
 # reads its parent or a nested child is opaque: shared unless it is refused.
 function _compute_remount_context(::Type{T}, changed, forced_local, parent_context, kept, refusing) where {T}
-    dependencies = Dict{Symbol,Set{Symbol}}()
-    computed = Set{Symbol}()
-    names = Set{Symbol}()
-    for (name, info) in meta(T)
-        push!(names, name)
-        get(info, :rhs, nothing) === nothing || push!(computed, name)
-        deps = get(info, :dependson, nothing)
-        deps === nothing || union!(get!(() -> Set{Symbol}(), dependencies, name), deps)
-    end
+    declarations = meta(T)
+    dependencies = _dependency_map(declarations)
+    names = Set{Symbol}(name for (name, _) in declarations)
 
     invalidated = union(Set{Symbol}(changed), Set{Symbol}(forced_local))
     # Progress/status is request-scoped state even when the caller doesn't pass
@@ -6292,7 +6283,9 @@ function _compute_remount_context(::Type{T}, changed, forced_local, parent_conte
     end
     declared_opaque = _remount_opaque_properties(T)
     # An older expansion carries no opacity data: every computed property is context.
-    declared_opaque === nothing && union!(invalidated, computed)
+    if declared_opaque === nothing
+        union!(invalidated, (name for (name, info) in declarations if get(info, :rhs, nothing) !== nothing))
+    end
     # A kept keyword supplies its value even if its default is a child, an
     # alias, or opaque. No dependency of that unevaluated default reaches it.
     kept_names = Set{Symbol}(kept)

@@ -1,3 +1,15 @@
+# A read of an overloaded property can reach any of its methods. Keep a fresh
+# set per name so that a remount can prune edges without changing meta(T).
+_dependency_map(T::Type) = _dependency_map(meta(T))
+function _dependency_map(declarations)
+    dependencies = Dict{Symbol,Set{Symbol}}()
+    for (name, info) in declarations
+        deps = get(info, :dependson, nothing)
+        deps === nothing || union!(get!(() -> Set{Symbol}(), dependencies, name), deps)
+    end
+    dependencies
+end
+
 # Direct edges and their reverse, shared by reflection and invalidation. Keep only
 # the declared edges: storing every node's transitive closure grows quadratically
 # even for a chain. These objects are local to one analysis, never a global cache
