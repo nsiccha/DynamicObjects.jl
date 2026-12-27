@@ -14,6 +14,14 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.90
+
+- A `remount` view can now be the first to read a registered external
+  `@include` child, including an indexed one, and share its memoized and
+  in-flight work with the retained object and later views. This applies to
+  direct constructors whose arguments are independent of request context.
+  Each view keeps its own parent, request, prefix and progress.
+
 ## 0.5.89
 
 - Inside `@fetch!`, `@progress` and `@PROGRESS`, an explicit `@fresh` call now

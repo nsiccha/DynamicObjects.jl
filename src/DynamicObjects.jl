@@ -5466,10 +5466,8 @@ _nested_struct_type(::Type, ::Val) = nothing
 `true` when the inline child under `name` is built through [`_inline_child`],
 so a [`remount`](@ref) view resolves it on the retained source on first
 access. `@dynamicstruct` emits it for every non-`@fresh` inline `@struct`
-child; external `@include` children and older expansions keep the default
-`false`: a view builds them with its own constructor call and reuses a child
-already settled on the source only when that call constructs it alike
-(`_adopt_source_child`).
+child. External `@include` children keep the default `false`: a view runs its
+own constructor and checks for a matching source child (`_adopt_source_child`).
 """
 _source_shared_child(::Type, ::Val) = false
 
@@ -5998,6 +5996,8 @@ _kwarg_name(_) = nothing
 # shorthand — so only an `Expr(:kw, …)` names a kwarg.
 _positional_kwarg_name(a) = Meta.isexpr(a, :kw) ? a.args[1] : nothing
 
+_include_status(name) = Expr(:call, compute_property, :__self__, :(Val(:__substatus__)), QuoteNode(name))
+
 function _inject_include_kwargs!(call_expr, prop_name)
     params_idx = findfirst(a -> Meta.isexpr(a, :parameters), call_expr.args)
     if params_idx === nothing
@@ -6026,8 +6026,7 @@ function _inject_include_kwargs!(call_expr, prop_name)
     # the PropertyCache, and that is how every property override works here.
     # `has_status` means the call site already said what it wants, so it wins:
     # `@include kid = Child(; __status__ = nothing)` silences the subtree.
-    has_status || push!(params.args, Expr(:kw, :__status__,
-        Expr(:call, compute_property, :__self__, :(Val(:__substatus__)), QuoteNode(prop_name))))
+    has_status || push!(params.args, Expr(:kw, :__status__, _include_status(prop_name)))
     call_expr
 end
 
@@ -6241,17 +6240,22 @@ end
 const _REMOUNT_CONTEXTS = IdDict{Any,Dict{Any,Any}}()
 const _REMOUNT_CONTEXTS_LOCK = ReentrantLock()
 function _remount_context(::Type{T}, changed, forced_local, parent_context, kept, refusing::Bool=false) where {T}
-    declaration = meta(T)
     kept_key = isempty(kept) ? () : sort!(collect(Symbol, kept))
     key = (sort!(collect(Symbol, changed)), sort!(collect(Symbol, forced_local)), kept_key, parent_context, refusing)
+    _remount_plan(meta(T), key) do
+        context = _compute_remount_context(T, changed, forced_local, parent_context, kept, refusing)
+        stored = (key[1], key[2], kept_key, parent_context === nothing ? nothing : copy(parent_context), refusing)
+        stored, context
+    end
+end
+function _remount_plan(build, declaration, key)
     known = lock(_REMOUNT_CONTEXTS_LOCK) do
         contexts = get(_REMOUNT_CONTEXTS, declaration, nothing)
         contexts === nothing ? nothing : get(contexts, key, nothing)
     end
     known === nothing || return known
     # Outside the lock: computing recurses into child types. A race computes twice.
-    context = _compute_remount_context(T, changed, forced_local, parent_context, kept, refusing)
-    stored = (key[1], key[2], kept_key, parent_context === nothing ? nothing : copy(parent_context), refusing)
+    stored, context = build()
     lock(_REMOUNT_CONTEXTS_LOCK) do
         get!(() -> Dict{Any,Any}(), _REMOUNT_CONTEXTS, declaration)[stored] = context
     end
@@ -6715,6 +6719,50 @@ _source_child(ip, ::Val{true}, args, kwargs) = ip(args...; kwargs...)
 _inline_child_seed(ctor::NamedTuple{names}) where {names} =
     :__status__ in names ? (; __status__=ctor.__status__) : (;)
 
+# A registered child is always local in the remount partition because it
+# holds its parent. To decide whether we can also construct it on the source,
+# check its arguments against that partition. Cache only the direct reads of
+# each constructor, never a request, a key or a constructed value.
+function _can_realize_child(c::MountedThreadsafeDict, name)
+    T = typeof(c.source)
+    (c.refusing || _remount_opaque_properties(T) === nothing) && return false
+    declarations = meta(T)
+    constructors = _remount_plan(declarations, :constructors) do
+        inputs = _dependency_map(declarations)
+        for (n, info) in declarations
+            haskey(inputs, n) || continue
+            if _nested_struct_type(T, Val(n)) === nothing || !_direct_constructor(n, info)
+                delete!(inputs, n)
+            end
+        end
+        :constructors, inputs
+    end
+    deps = get(constructors, name, nothing)
+    deps !== nothing && isdisjoint(deps, c.invalidated)
+end
+
+# Exempt just the parent and progress wiring of the outer call. A helper
+# receiving __self__ in any other argument or default can read request data.
+function _direct_constructor(name, info)
+    info.rhs === nothing && return false
+    Symbol("@fresh") in info.macros && return false
+    body = _statements(info.rhs)
+    length(body) == 1 && Meta.isexpr(only(body), :call) || return false
+    deps = Set{Symbol}()
+    any(arg -> _collect_self_deps!(deps, arg), info.indices) && return false
+    for arg in only(body).args
+        for input in (Meta.isexpr(arg, :parameters) ? arg.args : (arg,))
+            if Meta.isexpr(input, :kw, 2)
+                key, value = input.args
+                key === :__parent__ && value === :__self__ && continue
+                key === :__status__ && value == _include_status(name) && continue
+            end
+            _collect_self_deps!(deps, input) && return false
+        end
+    end
+    true
+end
+
 """    _adopt_source_child(o, name, key, child)
 
 The nested child `o` stores for property `name` (memo `key` for an indexed one,
@@ -6723,7 +6771,8 @@ built. On an ordinary object that is `child`. On a `remount` view, a child
 registered through `_nested_struct_type` (an external `@include`) is the
 retained source's settled child for the same key, rebound to the view with
 `_remount_child`, when the two were constructed alike (`_same_construction`):
-the view then shares that child's caches. A child that the view's context
+the view then shares that child's caches. A direct, context-independent
+constructor can realize that child on the source on first read. A child that the view's context
 constructs differently — a constructor argument read rebound context — stays
 the view's own. Inline `@struct` children are resolved on the source by
 `_inline_child` instead.
@@ -6745,18 +6794,23 @@ function _adopt_source_child(pc::PropertyCache{<:MountedThreadsafeDict}, o, ::Va
     (_nested_struct_type(T, Val(name)) === nothing || _source_shared_child(T, Val(name))) &&
         return child
     c = pc.cache
-    settled = _settled_source_child(c, name, key)
-    settled === _missing_sentinel && return child
+    _is_dynamic_object(child) || return child
+    get(getfield(child, :cache).seed, :__parent__, o) === o || return child
+    settled = _source_entry(c, name, key)
+    if settled === _missing_sentinel && _can_realize_child(c, name)
+        # Use the normal retained read to join a concurrent constructor and
+        # respect its publication and invalidation rules. Never publish a view.
+        settled = _source_child(getproperty(c.source, name), key)
+    end
+    _is_dynamic_object(settled) || return child
     _same_construction(child, settled, o, c.source) || return child
     _remount_child(settled, o, _child_context_seed(child))
 end
 
-# The retained source's settled child for `name`: a value, never an in-flight
-# construction, which is still bound to the source parent.
-function _settled_source_child(c::MountedThreadsafeDict, name::Symbol, key)
-    value = _source_entry(c, name, key)
-    _is_dynamic_object(value) ? value : _missing_sentinel
-end
+_source_child(child, ::Nothing) = child
+_source_child(ip, key::_MemoKey) = ip(key.args...; key.kwargs...)
+
+# Probe without running a constructor that may require request context.
 _source_entry(c::MountedThreadsafeDict, name::Symbol, ::Nothing) = get(c.shared, name, _missing_sentinel)
 function _source_entry(c::MountedThreadsafeDict, name::Symbol, key::_MemoKey)
     ip = get(c.shared, name, _missing_sentinel)
@@ -6853,11 +6907,12 @@ child that an opaque property builds with `__parent__ = __self__`, as an
 view reads its own view of that child: work that reads rebound context through
 the parent is computed for the view, and all other work is shared. An external
 `@include` child that is registered as nested, as `@htmx` does, is what its
-constructor call builds under the view:
-the view runs that call on first access and reuses the retained source's
-settled child only when both calls passed the same arguments (the parent and
-request-scoped `__status__`, `__req__` and `__prefix__` aside), so a constructor
-argument derived from rebound context gives the view its own child. Inside the remounted
+constructor call builds under the view. If the arguments are independent of
+context, the first view can also realize the retained child for that key.
+When an argument may read request data, the view only checks an already settled
+child. In either case it shares work only if the constructions match (the
+parent and request-scoped `__status__`, `__req__` and `__prefix__` aside).
+Inside the remounted
 child, a `__parent__.<name>` alias (every bare parent name an inline child
 reads) of a parent property the view shares is still shared, so child work
 built on context-independent parent state is reused too.

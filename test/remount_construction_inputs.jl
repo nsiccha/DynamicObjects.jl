@@ -156,7 +156,7 @@ for req in 1:3
 end
 @test source.kid.b == 4.0
 @test RIN_CALLS[:kid_b] == 1
-# A child the source never realized is the view's own and was constructed with the keyword.
+# A first read through a view also keeps the constructor keyword.
 unrealized = remount(InParent(); __req__ = 1)
 @test unrealized.kid.a == 0.4 && unrealized.kid.b == 4.0
 end
