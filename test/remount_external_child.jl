@@ -18,8 +18,17 @@ end
 
 @dynamicstruct struct ExtChild
     __parent__ = nothing
+    __req__ = nothing
+    __prefix__ = __parent__.__prefix__ * "/" * arg
     arg::String = ""
     work = (_rec_bump!("child:" * arg); Ref(arg))
+    result(stage) = (_rec_bump!(arg * ":" * stage); Ref((arg, stage)))
+    slow(started, release) = begin
+        _rec_bump!("slow")
+        put!(started, nothing)
+        wait(release)
+        Ref(arg)
+    end
     @include grand = ExtGrand(; label = arg * "/grand")
 end
 
@@ -31,6 +40,7 @@ _rec_self_url(o) = o.__prefix__ * "/self"
 # `__prefix__` is the context each view rebinds.
 @dynamicstruct struct ExtRoot
     __prefix__ = ""
+    __req__ = nothing
     url = __prefix__ * "/openapi"
     @include through_property = ExtChild(; arg = url)
     @include direct = ExtChild(; arg = __prefix__)
@@ -39,10 +49,14 @@ _rec_self_url(o) = o.__prefix__ * "/self"
     @include constant = ExtChild(; arg = "constant")
     @include elsewhere = ExtChild(; __parent__ = REC_ELSEWHERE, arg = "other parent")
     keyed(k) = ExtChild(; __parent__ = __self__, arg = url * "/" * string(k))
+    mounted(k; suffix="") = ExtChild(; __parent__ = __self__, arg = k * suffix)
+    defaulted(k; path=url) = ExtChild(; __parent__ = __self__, arg = path * "/" * k)
+    @fresh uncached(k) = ExtChild(; __parent__ = __self__, arg = k)
 end
 
 # The registration `@htmx` emits for every external `@include`.
-for name in (:through_property, :direct, :through_self, :constant, :elsewhere, :keyed)
+for name in (:through_property, :direct, :through_self, :constant, :elsewhere, :keyed,
+             :mounted, :defaulted, :uncached)
     @eval DynamicObjects._nested_struct_type(::Type{ExtRoot}, ::Val{$(QuoteNode(name))}) = ExtChild
 end
 DynamicObjects._nested_struct_type(::Type{ExtChild}, ::Val{:grand}) = ExtGrand
@@ -156,16 +170,86 @@ end
 @test REC_CALLS["grand:/p/A/openapi/grand"] == 1
 end
 
-@testitem "an external child never realized on the source is the view's own" setup=[RemountExternalFixtures] begin
+@testitem "a first external child read through a view shares work with the retained root" setup=[RemountExternalFixtures] begin
 using DynamicObjects
 
 rec_reset!()
 source = ExtRoot(; __prefix__="/first")
-views = [remount(source; __prefix__="/first") for _ in 1:2]
-@test views[1].constant.work !== views[2].constant.work
-@test REC_CALLS["child:constant"] == 2
-# Reading through a view does not realize the child on the source.
-@test !haskey(DynamicObjects._remount_source(source)[2], :constant)
+views = [remount(source; __prefix__="/$i", __req__=i) for i in 1:3]
+children = [v.mounted("foo") for v in views]
+values = [c.result("stage") for c in children]
+@test all(x -> x === first(values), values)
+@test REC_CALLS["foo:stage"] == 1
+@test source.mounted("foo").result("stage") === first(values)
+@test source.mounted("foo").__parent__ === source
+@test children[1] !== children[2]
+for (i, v) in enumerate(views)
+    @test v.mounted("foo") === children[i]
+    @test children[i].__parent__ === v
+    @test children[i].__req__ == i
+    @test children[i].__prefix__ == "/$i/foo"
+    @test v.constant.__status__.parent === v.__status__
+    @test v.constant.grand.__parent__ === v.constant
+    @test v.constant.work[] == "constant"
+    @test v.constant.grand.work[] == "constant/grand"
+end
+@test REC_CALLS["child:constant"] == REC_CALLS["grand:constant/grand"] == 1
+@test source.constant.__status__.parent === source.__status__
+
+a, b = views
+bar = a.mounted("bar").work
+@test bar[] == "bar"
+@test b.mounted("bar").work === bar
+@test a.mounted("foo"; suffix="!").work === b.mounted("foo"; suffix="!").work
+@test a.mounted("foo"; suffix="!").work[] == "foo!"
+@test remount(ExtRoot()).mounted("bar").work !== bar
+invalidate!(source.mounted, "foo")
+later = remount(source)
+@test later.mounted("foo").result("stage") !== first(values)
+@test later.mounted("bar").work === bar
+@test REC_CALLS["foo:stage"] == 2
+end
+
+@testitem "overlapping first reads join one external child's running computation" setup=[RemountExternalFixtures] begin
+using DynamicObjects
+
+rec_reset!()
+source = ExtRoot()
+started, release = Channel{Nothing}(Inf), Base.Event()
+poll(view) = fetchindex((value, _) -> value, view.mounted("foo").slow, started, release)
+first = poll(remount(source; __req__=1))
+second = try
+    @test first isa Pending
+    @test timedwait(() -> isready(started), 20) === :ok
+    poll(remount(source; __req__=2))
+finally
+    notify(release)
+end
+@test second isa Pending
+@test fetch(first) === fetch(second)
+@test REC_CALLS["slow"] == 1
+end
+
+@testitem "a view does not prime request-dependent, opaque or fresh external children" setup=[RemountExternalFixtures] begin
+using DynamicObjects
+
+source = ExtRoot(; __prefix__="/retained")
+for prefix in ("/a", "/b")
+    v = remount(source; __prefix__=prefix)
+    @test v.direct.arg == prefix
+    @test v.through_property.arg == prefix * "/openapi"
+    @test v.through_self.arg == prefix * "/self"
+    @test v.keyed(1).arg == prefix * "/openapi/1"
+    @test v.defaulted("x").arg == prefix * "/openapi/x"
+    @test v.uncached("foo") !== v.uncached("foo")
+    @test fresh(v.mounted, "foo") !== fresh(v.mounted, "foo")
+end
+for name in (:direct, :through_property, :through_self)
+    @test materialization_state(source, name) === :unmaterialized
+end
+for ip in (source.keyed, source.defaulted, source.uncached, source.mounted)
+    @test isempty(entries(ip))
+end
 end
 
 @testitem "an external child passed another parent stays the view's own" setup=[RemountExternalFixtures] begin
