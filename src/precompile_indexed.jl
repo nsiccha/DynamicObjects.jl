@@ -154,7 +154,8 @@ function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(options),
         _request!(steps, :call, _signature(K, _property(c), args...))
     else
         # With options given, Julia compiles its keyword method for them on the first call.
-        _request!(steps, :call, _signature(K, Type{PropertyCall}, args...))
+        # Julia 1.14 no longer dispatches a type argument as `Type{...}`: `Core.Typeof` names its type.
+        _request!(steps, :call, _signature(K, Core.Typeof(PropertyCall), args...))
         _request!(steps, :call, _signature(options, typeof(memoize!), _property(c), call))
         _request!(steps, :call, _signature(@NamedTuple{fetch::fetch, retry_failed::Bool},
             typeof(_memoize_linked!), Nothing, _property(c), call))
@@ -168,7 +169,10 @@ function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(options),
         options = _add_keywords((; fetch=selector, substatus, retry_failed=Bool, trace_t0=UInt64,
                                    link=Nothing), @NamedTuple{})
         _request!(steps, :lookup, _signature(options, typeof(get!), compute, cache, key))
-        _request!(steps, :lookup, Tuple{typeof(_get_or_start!),compute,cache,key,fieldtypes(options)...})
+        # On Julia 1.14 the first call compiles `_get_or_start_once!` even with `_get_or_start!` requested.
+        for f in (_get_or_start!, _get_or_start_once!)
+            _request!(steps, :lookup, Tuple{typeof(f),compute,cache,key,fieldtypes(options)...})
+        end
     end
     K_status = _add_keywords((; __status__=owner_status, __pending__=Bool), K)
     _request!(steps, :progress, _signature(K_status, typeof(compute_property), c.owner,
