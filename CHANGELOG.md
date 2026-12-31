@@ -30,6 +30,7 @@ failing or silently behaving differently at run time.
   arguments. Use it when a property has a keyword named `fetch`, `retry_failed` or `force`,
   or to forward keywords of any name.
 - `fetchindex!(nothing, ip, ...)` accepts `force=true`, as it does with a progress node.
+- A call that finds its value in memory no longer allocates. It took 64 bytes or more.
 - **Breaking:** `precompile_indexed_property!` takes the types of `fetch` and `retry_failed`
   in its new `options` keyword, for a `memoize!` call with a `PropertyCall`. `kwargs` holds
   only the property's own keywords.

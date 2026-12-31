@@ -150,18 +150,15 @@ function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(options),
     fetch = options !== nothing && :fetch in fieldnames(options) ? fieldtype(options, :fetch) : typeof(Base.fetch)
     call = PropertyCall{c.args,K}
     if options === nothing
+        # `_memoize_linked!` is inlined into this call, so it needs no request of its own.
         _request!(steps, :call, _signature(K, _property(c), args...))
-        linked = Tuple{typeof(_memoize_linked!),Nothing,_property(c),call}
     else
+        # With options given, Julia compiles its keyword method for them on the first call.
         _request!(steps, :call, _signature(K, Type{PropertyCall}, args...))
         _request!(steps, :call, _signature(options, typeof(memoize!), _property(c), call))
-        linked = _signature(@NamedTuple{fetch::fetch, retry_failed::Bool},
-            typeof(_memoize_linked!), Nothing, _property(c), call)
+        _request!(steps, :call, _signature(@NamedTuple{fetch::fetch, retry_failed::Bool},
+            typeof(_memoize_linked!), Nothing, _property(c), call))
     end
-    # Julia widens `fetch` in this method's keyword body, so the call does not compile it.
-    _request!(steps, :call, linked)
-    body = Base.bodyfunction(which(_memoize_linked!, Tuple{Nothing,_property(c),call}))
-    _request!(steps, :call, Tuple{typeof(body),something(_inferred_arguments(linked, body), (Any,))...})
     _request!(steps, :lookup, Tuple{typeof(_memo_key),call})
     _request!(steps, :lookup, Tuple{typeof(_peek_hit),cache,key})
     substatus = Base.promote_op(_indexed_substatus_f, c.owner, Val{c.name}, key)

@@ -1250,7 +1250,7 @@ convenience macro [`@memo!`](@ref) wraps every call-site in
 `maybememoize!(callee, args...; kwargs...)` so cached IPs and plain functions can share the
 same syntax.
 """
-memoize!(ip::IndexableProperty, args::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {N} =
+@inline memoize!(ip::IndexableProperty, args::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {N} =
     _memoize_linked!(nothing, ip, _property_call(args, (; kwargs...)); fetch, retry_failed)
 
 # The one memoized read. Its keywords are the options and `call` holds the property's own
@@ -1688,7 +1688,10 @@ n_running(c::AbstractThreadsafeDict) = lock(c.lock) do; length(c.computing); end
 Base.show(io::IO, c::ThreadsafeDict{K,V}) where {K,V} = lock(c.lock) do
     print(io, "ThreadsafeDict{", K, ",", V, "}(", length(c.cache), " cached, ", length(c.computing), " running)")
 end
-_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, call::PropertyCall; fetch=Base.fetch, retry_failed=true) where {name} = begin
+# `@inline`, here and on `memoize!`, answers a hit in the caller's own code, where it allocates
+# nothing. A property's body can call other properties, so Julia infers this function as part of
+# a recursion and calls its keyword body with boxed arguments, on a hit too.
+@inline _memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, call::PropertyCall; fetch=Base.fetch, retry_failed=true) where {name} = begin
     (;o, cache) = ip
     t0 = _trace_clock()   # traced hits include key construction and hashing
     args_key = _memo_key(call)

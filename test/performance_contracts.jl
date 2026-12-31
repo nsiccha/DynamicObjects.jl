@@ -140,6 +140,24 @@ end
     @test read_value(view) == read_value(object) == 1001
 end
 
+@testitem "calls of an indexed property that hit memory do not allocate" tags=[:core] begin
+    using DynamicObjects
+    @dynamicstruct struct MemoryHits
+        base::Int
+        item(i::Int; scale=1) = base + i * scale
+        pair(i::Int, s::String) = i
+        total(n::Int) = sum(item(i) for i in 1:n)
+    end
+    least_allocated(f, o) = (f(o); f(o); minimum(_ -> (@allocated f(o)), 1:5))
+    for o in (MemoryHits(1), MemoryHits(1; __status__=nothing))
+        o.total(3)
+        for read in (o -> o.item(1), o -> o.item(1; scale=2), o -> o.pair(1, "a"),
+                     o -> memoize!(o.item, 1), o -> memoize!(o.item, PropertyCall(1; scale=2)))
+            @test least_allocated(read, o) == 0
+        end
+    end
+end
+
 @testitem "worker child lookup retains only the matching key" tags=[:core] setup=[PerformanceFixtures] begin
     DO = DynamicObjects
     parent = AddressLookup(; __status__=nothing)
