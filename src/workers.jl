@@ -896,8 +896,9 @@ function _worker_control(::Val{:submit}, id::Int, address, name::Symbol, args, k
                         mirror = mirrored ? _mirror(id, node) : nothing
                         (o, Threads.@spawn(_fresh_in_worker(o, name, args, kwargs, node)), node, mirror)
                     else
-                        rv = memoize!(ip, args...; fetch=identity, kwargs...)
-                        node = rv isa Pending ? getstatus(ip, args...; kwargs...) : nothing
+                        property_call = _property_call_of(args, kwargs)
+                        rv = memoize!(ip, property_call; fetch=identity)
+                        node = rv isa Pending ? getstatus(ip, property_call) : nothing
                         (o, rv, node, mirrored ? _mirror(id, node) : nothing)
                     end
                 end

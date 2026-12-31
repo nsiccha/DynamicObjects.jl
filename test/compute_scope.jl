@@ -140,7 +140,7 @@ with_worker() do
     @test prune_worker_mem_caches!(Returns(false), report).evicted == 1
     mktempdir() do dir
         toy = Toy(2, dir)
-        pending = toy.gated(7; dir, fetch=identity)
+        pending = memoize!(toy.gated, 7; dir, fetch=identity)
         @test waitfor(joinpath(dir, "started_7_1"))
         try
             @test with_compute_scope(() -> report.render(1)) == 1024^2
@@ -296,7 +296,7 @@ mktempdir() do dir
     @test isfile(DynamicObjects.get_cache_path(o, :saved, 2))
     @test o.saved(2) == [2]
     pending = with_compute_scope() do
-        handle = o.slow(3; fetch=identity)
+        handle = memoize!(o.slow, 3; fetch=identity)
         @test timedwait(() -> isfile(joinpath(dir, "started")), 30) === :ok
         handle
     end
@@ -329,7 +329,7 @@ end
 o = Delayed(2)
 jobs = Channel{Any}(1)
 handle = with_compute_scope() do
-    p = o.result(2; fetch=Deferred(job -> put!(jobs, job)))
+    p = memoize!(o.result, 2; fetch=Deferred(job -> put!(jobs, job)))
     DynamicObjects.run!(take!(jobs))
     @test isready(p)
     p

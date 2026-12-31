@@ -1,7 +1,8 @@
 # Execution
 
 The [polling and progress guide](../guides/polling.md) introduces nonblocking
-reads and queued work. Queue and worker controls use the `DynamicObjects.` prefix.
+reads and queued work, and explains how [read options](../guides/polling.md#Read-options)
+stay apart from a property's own keywords. Queue and worker controls use the `DynamicObjects.` prefix.
 
 ## Polling
 

@@ -231,7 +231,7 @@ with_worker() do
     dir = mktempdir()
     DynamicObjects.configure_queue!(; max_running=2)
     peer = try
-        pending = t.gated(1; dir, fetch=identity)
+        pending = memoize!(t.gated, 1; dir, fetch=identity)
         waitfor(joinpath(dir, "started_1_1")) || error("peer did not reach the worker")
         n = DynamicObjects._WORKER_REPLY_BYTES + 17
         large = t.byte_pattern(n)
@@ -485,7 +485,7 @@ with_worker() do
     dir = mktempdir()
     t = Toy(1, mktempdir())
     reset_settled!()
-    p = t.gated(1; dir, fetch=identity)
+    p = memoize!(t.gated, 1; dir, fetch=identity)
     @test p isa Pending
     @test waitfor(joinpath(dir, "started_1_1"))
     # The clear retracts this process's computation and, forwarded, the worker's: the
@@ -514,7 +514,7 @@ with_worker() do
 
     # Retract an in-flight disk write. Hold the replacement so that an old writer
     # publishing after invalidation cannot be hidden by a new successful write.
-    p = t.gated_disk(9; dir, fetch=identity)
+    p = memoize!(t.gated_disk, 9; dir, fetch=identity)
     @test waitfor(joinpath(dir, "disk_started_9_1"))
     path = DynamicObjects.get_cache_path(t, :gated_disk, 9; dir)
     invalidate!(t.gated_disk, 9; dir)
@@ -540,7 +540,7 @@ using DynamicObjects
 with_worker() do
     dir = mktempdir()
     t = Toy(3, mktempdir())
-    p = t.gated(7; dir, fetch=identity)
+    p = memoize!(t.gated, 7; dir, fetch=identity)
     @test waitfor(joinpath(dir, "started_7_1"))
     pid = worker_pid()
     run(Sys.iswindows() ? `taskkill /F /PID $pid` : `kill -9 $pid`)
@@ -560,9 +560,9 @@ with_worker() do
     @test r.pid == worker_pid() != pid
 
     # Both requests are running when the queue asks this worker to exit.
-    p = t.gated(8; dir, fetch=identity)
+    p = memoize!(t.gated, 8; dir, fetch=identity)
     @test waitfor(joinpath(dir, "started_8_1"))
-    other = t.gated(9; dir, fetch=identity)
+    other = memoize!(t.gated, 9; dir, fetch=identity)
     @test waitfor(joinpath(dir, "started_9_2"))
     old = worker_pid()
     stopped = @elapsed status = DynamicObjects.restart_worker!()
@@ -579,7 +579,7 @@ with_worker() do
 
     # Stop the process without restart_worker!'s fallback notification. Only the
     # event pump can wake this requester, regardless of scheduler timing.
-    p = t.gated(10; dir, fetch=identity)
+    p = memoize!(t.gated, 10; dir, fetch=identity)
     @test waitfor(joinpath(dir, "started_10_2"))
     conn = DynamicObjects.job_queue().conns[1]
     old = worker_pid()
@@ -646,7 +646,7 @@ with_worker() do
     @test t.square(1).pid == worker_pid()
     pid = worker_pid()
     dir = mktempdir()
-    other = t.gated(40; dir, fetch=identity)
+    other = memoize!(t.gated, 40; dir, fetch=identity)
     @test waitfor(joinpath(dir, "started_40_1"))
     err = abandoned(() -> t.crashes(1))
     @test err isa ComputeAbandoned && err.started
@@ -953,7 +953,7 @@ with_worker() do
 
     # An interrupt requested on this process's node reaches the worker's.
     dir = mktempdir()
-    p = t.stoppable(1; dir, fetch=identity)
+    p = memoize!(t.stoppable, 1; dir, fetch=identity)
     @test waitfor(joinpath(dir, "stoppable_1"))
     node = getstatus(t.stoppable, 1; dir)
     @test node isa Treebars.ProgressNode
@@ -1003,7 +1003,7 @@ faults(t) = map((
     () -> t.reads_refusal(3),               # a property the body reads
     () -> t.reads_refused(4),               # a `@queued` property the body reads
     () -> t.unmarked_refused(5),            # read by an unmarked property in this process
-    () -> fetch(t.refused(6; fetch=identity)),  # polled
+    () -> fetch(memoize!(t.refused, 6; fetch=identity)),  # polled
 )) do read
     inner = unwrap_error(failure(read))
     inner isa ToyFault ? (inner.status, inner.message) : inner
@@ -1089,7 +1089,7 @@ with_worker() do
     t = Toy(4, mktempdir())
     dir = mktempdir()
     for n in (12, 14)   # the first run includes the mirror's first-use compilation
-        p = t.counted(n; dir, fetch=identity)
+        p = memoize!(t.counted, n; dir, fetch=identity)
         @test waitfor(joinpath(dir, "half_$n"))
         node = getstatus(t.counted, n; dir)
         # The replica rebuilds the worker's tree live under this process's node.
@@ -1138,7 +1138,7 @@ with_worker() do
     t = Toy(5, mktempdir())
     dir = mktempdir()
     # The first computation starts the worker: its node says so while it waits.
-    p = t.counted(10; dir, fetch=identity)
+    p = memoize!(t.counted, 10; dir, fetch=identity)
     node() = getstatus(t.counted, 10; dir)
     @test settles(() -> (n = node(); n !== nothing &&
         occursin("▶ — Starting the worker process", Treebars.render_text(n))))

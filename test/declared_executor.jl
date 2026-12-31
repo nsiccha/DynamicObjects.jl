@@ -150,7 +150,7 @@ first = Threads.@spawn o.item(1)
 # A second blocking caller and a poller share the queued compute: nothing new is queued.
 second = Threads.@spawn o.item(1)
 @test timedwait(() -> waits(r) == 2, 5.0; pollint=0.01) === :ok
-p = o.item(1; fetch=identity)
+p = memoize!(o.item, 1; fetch=identity)
 @test p isa Pending
 @test p.executor === r
 @test only(e.value for e in entries(o.item) if e.state === :running).executor === r
@@ -181,7 +181,7 @@ import DynamicObjects: run!
 reset_runs!()
 r = Recorder(); EXECUTOR[] = r
 o = DXApp()
-p = o.item(2; fetch=identity)
+p = memoize!(o.item, 2; fetch=identity)
 @test p isa Pending
 waiter = Threads.@spawn fetch(p)
 @test timedwait(() -> waits(r) == 1, 5.0; pollint=0.01) === :ok
@@ -190,7 +190,7 @@ run!(take_one!(r))
 
 # A caller's own `Deferred` takes precedence over the declaration.
 other = Recorder()
-q = o.item(3; fetch=Deferred(other))
+q = memoize!(o.item, 3; fetch=Deferred(other))
 @test q isa Pending
 @test queued(other) == 1
 @test queued(r) == 0
@@ -213,7 +213,7 @@ DynamicObjects.await_deferred(wait, ::Inline) = error("no wait expected")
 EXECUTOR[] = Inline()
 o = DXApp()
 @test o.item(7) == 70
-@test o.item(8; fetch=identity) == 80
+@test memoize!(o.item, 8; fetch=identity) == 80
 @test runs() == [(:item, 7), (:item, 8)]
 EXECUTOR[] = nothing
 end

@@ -144,10 +144,10 @@ recording() do rec
     jobs = Channel{Any}(Inf)
     # A poll that starts the computation through an executor gets its own computation's
     # handle: fetching it is that computation's time, not a wait.
-    own = SV.with(() -> o.work(1; fetch=Deferred(d -> put!(jobs, d))), TAG => :own)
+    own = SV.with(() -> memoize!(o.work, 1; fetch=Deferred(d -> put!(jobs, d))), TAG => :own)
     @test own isa Pending && !own.joined
     # A poll that finds it running gets a joining handle, and a hand-made one joins nothing.
-    joined = SV.with(() -> o.work(1; fetch=identity), TAG => :joined)
+    joined = SV.with(() -> memoize!(o.work, 1; fetch=identity), TAG => :joined)
     @test joined isa Pending && joined.joined
     handmade = Pending(own.cache, own.key, nothing)
     fetchers = [SV.with(() -> Threads.@spawn(fetch(p)), TAG => tag)

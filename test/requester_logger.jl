@@ -65,7 +65,7 @@ worker_log, caller_log = TestLogger(), TestLogger()
 returned = Base.Event()
 worker = with_logger(() -> Threads.@spawn((wait(returned); foreach(run!, jobs))), worker_log)
 value = with_logger(caller_log) do
-    p = o.work(1; fetch=Deferred(d -> put!(jobs, d)))
+    p = memoize!(o.work, 1; fetch=Deferred(d -> put!(jobs, d)))
     @test p isa Pending
     notify(returned)
     fetch(p)

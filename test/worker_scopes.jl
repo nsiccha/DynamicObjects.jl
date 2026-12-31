@@ -54,9 +54,9 @@ with_worker() do
     dir = mktempdir()
     try
         t = Toy(1, mktempdir())
-        blocker = t.gated(1; dir, fetch=identity)
+        blocker = memoize!(t.gated, 1; dir, fetch=identity)
         waitfor(joinpath(dir, "started_1_1")) || error("blocking worker did not start")
-        pending = scoped(() -> t.context(2; fetch=identity))
+        pending = scoped(() -> memoize!(t.context, 2; fetch=identity))
         fresh = scoped(() -> Threads.@spawn t.fresh_context(3))
         settles(() -> DynamicObjects.queue_settings().queued == 2) || error("context calls did not queue")
         touch(joinpath(dir, "go_1"))
@@ -79,8 +79,8 @@ with_worker() do
     dir = mktempdir()
     try
         t = Toy(1, mktempdir())
-        private = scoped(() -> t.gated_context(1; dir, fetch=identity))
-        public = t.gated_context(2; dir, fetch=identity)
+        private = scoped(() -> memoize!(t.gated_context, 1; dir, fetch=identity))
+        public = memoize!(t.gated_context, 2; dir, fetch=identity)
         all(x -> waitfor(joinpath(dir, "context_$x")), (1, 2)) || error("concurrent contexts did not start")
         touch(joinpath(dir, "context_go_2"))
         @test fetch(public).context == default_context

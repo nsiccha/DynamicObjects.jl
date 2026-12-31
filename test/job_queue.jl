@@ -56,7 +56,7 @@ end
 function run_items(o, b::Int, n::Int, release::Bool)
     total = Threads.Atomic{Int}(0)
     Threads.@threads for i in 1:n
-        handle = o.item(b, i; fetch=identity)
+        handle = memoize!(o.item, b, i; fetch=identity)
         if !release && handle isa Pending
             while !isready(handle)
                 sleep(0.01)
@@ -354,8 +354,8 @@ try
     blocker = Threads.@spawn w.item(-3, 1)
     @test settles(() -> DynamicObjects.queue_settings().running == 1, 10.0)
     # Poll handles of waiting computations know their positions.
-    p2 = w.item(50, 2; fetch=identity)
-    p3 = w.item(50, 3; fetch=identity)
+    p2 = memoize!(w.item, 50, 2; fetch=identity)
+    p3 = memoize!(w.item, 50, 3; fetch=identity)
     @test p2 isa Pending && p3 isa Pending
     @test DynamicObjects.queue_position(p2) == 1
     @test DynamicObjects.queue_position(p3) == 2

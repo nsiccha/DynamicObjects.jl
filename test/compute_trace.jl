@@ -247,7 +247,7 @@ app = CTApp(2)
 jobs, go = Channel{Any}(Inf), Base.Event()
 worker = Threads.@spawn (wait(go); foreach(run!, jobs))   # started outside any trace
 _, trace = with_compute_trace() do
-    p = app.work(1; fetch=Deferred(d -> put!(jobs, d)))
+    p = memoize!(app.work, 1; fetch=Deferred(d -> put!(jobs, d)))
     @test p isa Pending
     notify(go)
     fetch(p)
@@ -269,7 +269,7 @@ traced = Threads.@spawn with_compute_trace() do
     wait(inner)
 end
 wait(started)
-p = app.work(2; fetch=Deferred(d -> put!(inner_jobs, d)))
+p = memoize!(app.work, 2; fetch=Deferred(d -> put!(inner_jobs, d)))
 @test fetch(p) == 20
 notify(finish)
 _, other = fetch(traced)

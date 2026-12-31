@@ -96,7 +96,7 @@ withenv("DO_WORKER_PRELOAD_GATE" => dir) do
         waitfor(joinpath(dir, "started")) || error("background package initializer did not start")
         @test !isfile(joinpath(dir, "finished"))
         t = Toy(2, mktempdir())
-        p = t.square(3; fetch=identity)
+        p = memoize!(t.square, 3; fetch=identity)
         @test settles(() -> (node = getstatus(t.square, 3); node !== nothing &&
             occursin(r"Loading packages: [^\n]*WorkerPreloadGate", TB.render_text(node))))
         @test !isready(p)
@@ -242,13 +242,13 @@ withenv("DO_WORKER_PRELOAD_GATE" => dir) do
         @test settles(() -> DO.worker_status().pid == newpid)
         @test DO.worker_status().in_flight == 0
         t = Toy(3, mktempdir())
-        p = t.square(2; fetch=identity)
+        p = memoize!(t.square, 2; fetch=identity)
         @test settles(() -> DO.worker_status().in_flight == 1)
         @test !isready(p)
         touch(gate)
         @test settles(() -> isready(p), 120.0) && fetch(p).pid == newpid
 
-        p = t.gated(7; dir, fetch=identity)
+        p = memoize!(t.gated, 7; dir, fetch=identity)
         waitfor(joinpath(dir, "started_7_1")) || error("computation did not start")
         kill(q.conns[1].worker.handle.proc, Base.SIGKILL)
         settles(() -> DO._settled(p)) || error("lost computation did not settle")
@@ -275,7 +275,7 @@ try
     DO.configure_queue!(; workers=2, worker_start=:now, worker_preload=[WorkerToy], worker_idle_timeout=Inf)
     first, second = q.conns
     settles(() -> ready(first) && ready(second), 120.0) || error("pool did not preload")
-    survivor = Toy(2, dir).gated(1; dir, fetch=identity)
+    survivor = memoize!(Toy(2, dir).gated, 1; dir, fetch=identity)
     waitfor(joinpath(dir, "started_1_1")) || error("sibling request did not start")
     pids = [p.pid for p in DO.worker_status().processes]
     @test [p.in_flight for p in DO.worker_status().processes] == [1, 0]

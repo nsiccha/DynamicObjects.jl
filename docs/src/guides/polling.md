@@ -81,6 +81,39 @@ Repeated requests for the same entry share its in-flight computation.
 `force=true` on `fetchindex` invalidates the requested entry before requesting
 it again; use the [cache guide](caches.md) to choose the invalidation scope.
 
+## Read options
+
+A call passes every keyword to the property. The functions that read a property
+take options too: `fetchindex` has `force` and `retry_failed`, `memoize!` has
+`fetch` and `retry_failed`, and `fetchindex!` has all three. For example,
+`memoize!(work.scaled, 2; fetch=identity)` returns a handle, while
+`work.scaled(2; fetch=identity)` throws because `scaled` has no such keyword.
+
+If a property has a keyword with one of these names, put its arguments in a
+[`PropertyCall`](@ref). Do the same when forwarding keywords you did not choose,
+such as the parameters of a web request.
+
+```@example polling
+@dynamicstruct struct Exports
+    report(format; retry_failed=false) = "$format, retry_failed = $retry_failed"
+end
+
+exports = Exports()
+call = PropertyCall("pdf"; retry_failed=true)
+result = fetchindex(exports.report, call; retry_failed=false) do value, status
+    value isa Pending ? fetch(value) : value
+end
+@assert result == exports.report("pdf"; retry_failed=true) == "pdf, retry_failed = true" # hide
+__docs_output__ = begin # hide
+result
+end # hide
+show(stdout, MIME"text/plain"(), __docs_output__) # hide
+println() # hide
+```
+
+`getstatus(exports.report, call)` and `invalidate!(exports.report, call)` find the
+same entry, which is the one `exports.report("pdf"; retry_failed=true)` uses.
+
 ## Progress
 
 An object supplies a Treebars progress root by default. A property's docstring
@@ -221,7 +254,8 @@ its own part too.
 
 ## Executors and errors
 
-Framework code can supply a [`Deferred`](@ref) executor, with
+Framework code can supply a [`Deferred`](@ref) executor as the `fetch` option of
+[`memoize!`](@ref), with
 [`property_executor`](@ref DynamicObjects.property_executor) selecting it for
 a declaration. [`await_deferred`](@ref DynamicObjects.await_deferred) lets its
 blocking waits cooperate with the scheduler. Keep synchronous computations as
