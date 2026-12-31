@@ -14,6 +14,15 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.92
+
+- A property's keyword named `transient` now reaches only the property. On an object with a
+  progress node, the node took it as a setting of its own. A value other than `true` or
+  `false` then threw `TypeError: non-boolean ... used in boolean context`, and a `@queued`
+  call never returned. A documented property that requires the keyword always threw, and
+  `false` kept every finished node in the tree. A label such as `"Shows $transient"` now
+  shows the given value.
+
 ## 0.5.91
 
 - **Breaking:** A call of an indexed property now passes every keyword to the property.
