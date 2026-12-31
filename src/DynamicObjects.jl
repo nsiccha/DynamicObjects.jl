@@ -943,15 +943,17 @@ end
 # `displayed = !isnothing(doc)` rule: undocumented properties add no labelled
 # noise to the tree, documented ones do — concisely.
 #
-# `transient` is consumed here (default true → substatus auto-detaches on finalize);
-# it does not reach the property body. Pass transient=false to keep finished substatuses
-# pinned to the parent tree (e.g. for historical "N finished" pill display).
+# The node's own settings are `__transient__` and `__pending__`. Every other keyword is the
+# property's, whatever its name, so a setting needs a name with two underscores at both ends.
 #
-# `__pending__` is consumed here too: `true` creates the node pending (`·`, no clock), for a
+# `__transient__=true`, the default, detaches the node from its parent when it finishes. A
+# `__substatus__` that passes `false` keeps finished nodes in the tree.
+#
+# `__pending__=true` creates the node pending (`·`, no clock), for a
 # node made before its computation runs — DO's compute paths pass it and start the node
 # (`_start_substatus!`) when the body begins, so a computation waiting for an executor or a
 # job-queue slot does not look like running work. The default creates a running node.
-function _default_substatus(status::Treebars.ProgressNode, o, name, args::Vararg{Any,N}; transient=true, __pending__=false, kwargs...) where {N}
+function _default_substatus(status::Treebars.ProgressNode, o, name, args::Vararg{Any,N}; __transient__::Bool=true, __pending__=false, kwargs...) where {N}
     # Gate the label PER CALL SIGNATURE: `_is_property_documented` dispatches on
     # `args...` (one method emitted per declaration — `true` if documented,
     # `false` if not), so a property with multiple signatures resolves its OWN
@@ -977,7 +979,7 @@ function _default_substatus(status::Treebars.ProgressNode, o, name, args::Vararg
     else
         ""
     end
-    _substatus_node(status, desc, transient, __pending__)
+    _substatus_node(status, desc, __transient__, __pending__)
 end
 # On its own because the node's type does not depend on the description's, which is often
 # not inferred: `precompile_indexed_property!` infers the node from here.

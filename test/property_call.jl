@@ -212,9 +212,76 @@ end
     @test t.inner == t.fetched == "PropertyCall(1; fetch=2)"
 end
 
+# snag property-keyword-b7ffcd52: a progress node had a setting named `transient`, read from the
+# same keyword list as the property's arguments. A property's keyword of that name failed unless
+# it was a `Bool`, a `@queued` call then never returned, and `false` kept the finished node in
+# the tree.
+@testitem "a keyword named `transient` is the property's, with or without progress" tags=[:core] begin
+    using DynamicObjects
+    using DynamicObjects.Treebars: ProgressNode
+    label(node::ProgressNode) = node.impl.description
+    label(::Nothing) = nothing
+    escapes(app) = nothing
+    @dynamicstruct struct Transient
+        ctx = nothing
+        "Shows $transient"
+        shown(; transient="unset") = (transient, label(__status__))
+        "Needs $transient"
+        needed(; transient) = (transient, label(__status__))
+        bare(; transient="unset") = transient
+        "Collects"
+        rest(; kw...) = NamedTuple(kw)
+        @queued queued(; transient="unset") = transient
+        @fresh live(; transient="unset") = transient
+        opaque(; transient="unset") = (escapes(__self__); transient)
+        @struct child(; transient="unset") = begin
+            value = transient
+        end
+        unmarked() = bare(; transient="given")
+        fetched() = @fetch! __status__ bare(; transient="given")
+        @progress marked() = (bare(; transient="given"), @memo!(bare(; transient="given")), @fresh(bare(; transient="given")))
+    end
+    for options in ((;), (; __status__=nothing))
+        o = Transient(; options...)
+        shows(text) = o.__status__ === nothing ? nothing : text
+        @test o.shown() == ("unset", shows("Shows unset"))
+        for given in ("given", 5, true, false, nothing)
+            @test o.shown(; transient=given) == (given, shows("Shows $given"))
+            @test o.needed(; transient=given) == (given, shows("Needs $given"))
+            @test o.rest(; transient=given) == (; transient=given)
+            for ip in (o.bare, o.queued, o.live)
+                @test ip(; transient=given) === fresh(ip; transient=given) === given
+            end
+            @test o.child(; transient=given).value === given
+            for view in (remount(o; ctx=1), remount(o; ctx=2))
+                @test view.opaque(; transient=given) === view.bare(; transient=given) === given
+            end
+        end
+        @test o.unmarked() == o.fetched() == "given"
+        @test o.marked() == ("given", "given", "given")
+    end
+    # A finished node leaves the tree whatever the keyword's value.
+    o = Transient()
+    for given in (true, false)
+        o.shown(; transient=given)
+        @test isempty(o.__status__.children)
+    end
+
+    # The node's own setting, which a `__substatus__` can pass, does not meet the keyword.
+    @dynamicstruct struct KeepsNodes
+        __substatus__(name, args...; kw...) =
+            DynamicObjects._default_substatus(__status__, __self__, name, args...; __transient__=false, kw...)
+        "Kept $transient"
+        kept(; transient=0) = transient
+    end
+    o = KeepsNodes()
+    @test (o.kept(; transient=true), o.kept(; transient="b")) == (true, "b")
+    @test sort!(map(label, collect(o.__status__.children))) == ["Kept b", "Kept true"]
+end
+
 @testitem "a worker process passes every keyword to the property" tags=[:core, :workers] setup=[WorkerFixtures] begin
     using DynamicObjects
-    all = (; again=1, force=2, retry_failed=3, fetch=4)
+    all = (; again=1, force=2, retry_failed=3, fetch=4, transient=5)
     call = PropertyCall(; all...)
     with_worker() do
         t = Toy(1, mktempdir())
