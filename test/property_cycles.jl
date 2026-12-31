@@ -88,7 +88,7 @@ end
 
 # A deferred body can run on a different task from the one registering its latch.
 queue = Channel{DeferredCompute}(1)
-p = o.loop(1; fetch=Deferred(d -> put!(queue, d)))
+p = memoize!(o.loop, 1; fetch=Deferred(d -> put!(queue, d)))
 @test p isa Pending
 @test result(reader(() -> DynamicObjects.run!(take!(queue)))) === true
 err = result(reader(() -> fetch(p)))

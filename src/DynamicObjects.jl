@@ -6,7 +6,7 @@ Scalar and indexed properties share dependency tracking, memory caching, and
 optional disk storage.
 """
 module DynamicObjects
-export @dynamicstruct, @cache_status, @is_cached, @cache_path, @clear_cache!, invalidate!, @persist, @memo!, @fresh, fresh, @fetch!, @dynamic_progress, memoize!, maybememoize!, maybefresh, maybefetchindex!, maybefetchproperty!, maybeprogress!, noprogress, remake, remount, file_version, fetchindex, fetchindex!, fetchproperty, fetchproperty!, getstatus, PropertyComputationError, unwrap_error, entries, cached_entries, clear_all_caches!, clear_mem_caches!, clear_disk_caches!, mem_cache_entries, prune_mem_caches!, PersistentSet, LazyPersistentDict, KeyTracker, SharedFileTracker, NoKeyTracker, key_tracker, record!, load_keys, Pending, Deferred, DeferredCompute, ComputeAbandoned, BackgroundCache
+export @dynamicstruct, @cache_status, @is_cached, @cache_path, @clear_cache!, invalidate!, @persist, @memo!, @fresh, fresh, @fetch!, @dynamic_progress, memoize!, PropertyCall, maybememoize!, maybefresh, maybefetchindex!, maybefetchproperty!, maybeprogress!, noprogress, remake, remount, file_version, fetchindex, fetchindex!, fetchproperty, fetchproperty!, getstatus, PropertyComputationError, unwrap_error, entries, cached_entries, clear_all_caches!, clear_mem_caches!, clear_disk_caches!, mem_cache_entries, prune_mem_caches!, PersistentSet, LazyPersistentDict, KeyTracker, SharedFileTracker, NoKeyTracker, key_tracker, record!, load_keys, Pending, Deferred, DeferredCompute, ComputeAbandoned, BackgroundCache
 
 using OrderedCollections: OrderedDict
 
@@ -1075,6 +1075,58 @@ end
 name(::IndexableProperty{N}) where {N} = N
 Base.show(io::IO, ip::IndexableProperty{N}) where {N} = print(io, "IndexableProperty :", N, " (", ip.cache, ")")
 
+"""
+    PropertyCall(args...; kwargs...)
+
+The arguments of one indexed-property call, kept apart from the options of the function
+that reads it.
+
+`object.report(; retry_failed=true)` passes every keyword to the property `report`.
+[`memoize!`](@ref), [`fetchindex`](@ref), [`fetchindex!`](@ref) and
+`DynamicObjects.execute_materialization` have options of their own (`fetch`, `retry_failed`,
+`force`), and with loose arguments they take a keyword of that name for themselves. Pass a
+`PropertyCall` in place of the arguments when the property has such a keyword, or when the
+keywords come from elsewhere and could have any name:
+
+```julia
+call = PropertyCall(; retry_failed=true)         # the property's own arguments
+fetchindex(f, object.report, call; retry_failed=false)   # the options of the read
+getstatus(object.report, call)
+invalidate!(object.report, call)
+```
+
+[`fresh`](@ref), [`getstatus`](@ref) and [`invalidate!`](@ref) have no options and accept one
+too, so a caller can use the same value for all of them. It addresses the entry that
+`object.report(args...; kwargs...)` does. All of the property's keywords belong inside the
+`PropertyCall`: one next to it that is not an option throws an `ArgumentError`.
+
+An ordinary call `object.report(call)` passes the `PropertyCall` itself as an argument.
+"""
+struct PropertyCall{A<:Tuple,K<:NamedTuple}
+    args::A
+    kwargs::K
+    PropertyCall{A,K}(args::A, kwargs::K) where {A<:Tuple,K<:NamedTuple} = new{A,K}(args, kwargs)
+end
+PropertyCall(args::Vararg{Any,N}; kwargs...) where {N} = _property_call_of(args, (; kwargs...))
+_property_call_of(args::A, kwargs::K) where {A<:Tuple,K<:NamedTuple} = PropertyCall{A,K}(args, kwargs)
+function Base.show(io::IO, call::PropertyCall)
+    print(io, "PropertyCall(")
+    join(io, (repr(x; context=io) for x in call.args), ", ")
+    isempty(call.kwargs) || print(io, "; ")
+    join(io, ("$k=$(repr(v; context=io))" for (k, v) in pairs(call.kwargs)), ", ")
+    print(io, ")")
+end
+
+# What a named function (`memoize!`, `getstatus`, ...) was asked for: its loose arguments, or
+# the one `PropertyCall` given instead of them.
+_property_call(args::Tuple, kwargs::NamedTuple) = _property_call_of(args, kwargs)
+function _property_call(args::Tuple{PropertyCall}, kwargs::NamedTuple)
+    isempty(kwargs) || throw(ArgumentError(
+        "unexpected keyword$(length(kwargs) == 1 ? "" : "s") $(join(keys(kwargs), ", ")) next to a " *
+        "PropertyCall: pass the property's own keywords inside it, `PropertyCall(args...; kwargs...)`"))
+    only(args)
+end
+
 # --- Memo keys ---------------------------------------------------------------------------
 #
 # An indexed property memoizes per `(args, kwargs)`: two calls share an entry exactly when
@@ -1099,6 +1151,7 @@ struct _MemoKey{A<:Tuple,K<:NamedTuple}
 end
 _memo_key(args::Tuple, kwargs::NamedTuple) =
     _MemoKey(args, kwargs, _key_hash(kwargs, _key_hash(args, 0x6d656d6f5f6b6579 % UInt)))
+_memo_key(call::PropertyCall) = _memo_key(call.args, call.kwargs)
 Base.hash(k::_MemoKey, h::UInt) = hash(k.hash, h)
 Base.isequal(a::_MemoKey, b::_MemoKey) =
     a.hash == b.hash && _key_isequal(a.args, b.args) && _key_isequal(a.kwargs, b.kwargs)
@@ -1162,11 +1215,14 @@ end
 # positional arguments do not widen to `(arg1, Vararg{Any})`, which otherwise breaks
 # inlining/precompilation across `memoize!`, `_memoize_linked!`, `fresh`, `_computeproperty`,
 # `_computeproperty_body`, and `_default_substatus` (snag precompile-index-146f8706).
+# Every argument is the property's own: a read option is given to a named function instead.
 (ip::IndexableProperty{name})(indices::Vararg{Any,N}; kwargs...) where {name,N} =
-    _never_cache(ip.o, Val(name)) ? fresh(ip, indices...; kwargs...) :
-                                    memoize!(ip, indices...; kwargs...)
+    _call_property(ip, _property_call_of(indices, (; kwargs...)))
+_call_property(ip::IndexableProperty{name}, call::PropertyCall) where {name} =
+    _never_cache(ip.o, Val(name)) ? _fresh(ip, call) : _memoize_linked!(nothing, ip, call)
 """
-    memoize!(ip::IndexableProperty, args...; kwargs...)
+    memoize!(ip::IndexableProperty, args...; fetch=Base.fetch, retry_failed=true, kwargs...)
+    memoize!(ip::IndexableProperty, call::PropertyCall; fetch=Base.fetch, retry_failed=true)
 
 Cached call into an `IndexableProperty`'s per-key dict. Returns the cached
 value if `(args, kwargs)` was seen before; otherwise computes the value
@@ -1177,36 +1233,37 @@ content-hashed once per object and remembered by identity, so repeated calls
 passing the same large container do not re-hash it; never mutate an argument
 after passing it.
 
-The bare call form `o.prop(args...; kwargs...)` now routes through `memoize!`
-(caching by default), so `memoize!` is the explicit, exported equivalent of a
-bare indexed-property call — and the form to use whenever you'd previously have
-written `ip[args...]`, *especially* in kwargs-only call sites (`memoize!(ip; k=v)`)
-which the legacy bracket syntax couldn't express at all (`ip[; k=v]` doesn't
-parse as Julia). For the uncached (fresh) call, use [`fresh`](@ref) / [`@fresh`](@ref).
+The bare call form `o.prop(args...; kwargs...)` caches by default and passes every
+keyword to the property. `memoize!` is the same read with options:
 
-For two-phase access (returning a [`Pending`](@ref) handle while computing) on
-`ThreadsafeDict`-backed IPs, see [`fetchindex`](@ref). Inside a
-`@dynamicstruct` body, the convenience macro [`@memo!`](@ref) wraps every
-call-site in `maybememoize!(callee, args...; kwargs...)` so cached IPs and
-plain functions can share the same syntax.
+- `fetch=identity` returns a [`Pending`](@ref) handle while the value is computed in the
+  background, and `fetch=Deferred(executor)` starts the computation through `executor`
+  (see [`Deferred`](@ref)). The default waits for the value.
+- `retry_failed=false` throws a recorded failure again instead of computing afresh.
+
+Both names are taken by `memoize!` itself. Pass a [`PropertyCall`](@ref) when the property
+has a keyword of its own named `fetch` or `retry_failed`.
+
+For the uncached (fresh) call, use [`fresh`](@ref) / [`@fresh`](@ref). For two-phase access
+with the progress node, see [`fetchindex`](@ref). Inside a `@dynamicstruct` body, the
+convenience macro [`@memo!`](@ref) wraps every call-site in
+`maybememoize!(callee, args...; kwargs...)` so cached IPs and plain functions can share the
+same syntax.
 """
-memoize!(ip::IndexableProperty{name}, args::Vararg{Any,N}; fetch=Base.fetch, kwargs...) where {name,N} = begin
-    args_key = _memo_key(args, (;kwargs...))
-    rv = get!(ip.cache, args_key) do
-        # Compute via `_computeproperty` directly, NOT the call form `ip(args...)`:
-        # the bare call form `o.prop(args)` now routes THROUGH `memoize!` (cached by
-        # default), so `ip(args...)` here would recurse into `memoize!` → stack
-        # overflow on first use. This mirrors the `ThreadsafeDict`-backed `memoize!`
-        # below, which already computes via `_computeproperty` (for the
-        # 0-arg-wrapper-trap reason documented there). After this, BOTH `memoize!`
-        # methods compute via `_computeproperty`, never via the call form.
-        v = _computeproperty(ip.o, name, args...; kwargs...)
-        v
-    end
-    rv
-end
+@inline memoize!(ip::IndexableProperty, args::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {N} =
+    _memoize_linked!(nothing, ip, _property_call(args, (; kwargs...)); fetch, retry_failed)
+
+# The one memoized read. Its keywords are the options and `call` holds the property's own
+# arguments, so neither can be mistaken for the other. A blocking computation or wait also
+# shows under `link` (see `get!`), which a threaded read passes (`_call_threaded`).
+#
+# Every method computes through `_computeproperty`, never through the call form
+# `ip(args...)`, which would come straight back here.
+_memoize_linked!(link, ip::IndexableProperty{name}, call::PropertyCall; fetch=Base.fetch, retry_failed=true) where {name} =
+    get!(() -> _computeproperty(ip.o, name, call.args...; call.kwargs...), ip.cache, _memo_key(call))
 """
     fresh(ip::IndexableProperty, args...; kwargs...)
+    fresh(ip::IndexableProperty, call::PropertyCall)
 
 Uncached call into an `IndexableProperty`: computes the value fresh on every
 call, never reading or writing the per-key cache. This is the public, exported
@@ -1215,11 +1272,13 @@ opt-out from the now-default memoized call form — the mirror of [`memoize!`](@
 The bare call form `o.prop(args...; kwargs...)` caches by default; use
 `fresh(o.prop, args...; kwargs...)` (or the call-site macro [`@fresh`](@ref))
 when you specifically need to recompute and bypass the cache entirely (no read,
-no store).
+no store). Every keyword reaches the property.
 """
-fresh(ip::IndexableProperty{name}, args::Vararg{Any,N}; kwargs...) where {name,N} =
+fresh(ip::IndexableProperty, args::Vararg{Any,N}; kwargs...) where {N} =
+    _fresh(ip, _property_call(args, (; kwargs...)))
+_fresh(ip::IndexableProperty{name}, call::PropertyCall) where {name} =
     _fresh_through(property_executor(ip.o, Val(name)),
-                   _FreshCompute(ip.o, name, args, (; kwargs...), nothing), nothing)
+                   _FreshCompute(ip.o, name, call.args, call.kwargs, nothing), nothing)
 include("process_memory.jl")
 include("memo_retention.jl")
 
@@ -1629,19 +1688,17 @@ n_running(c::AbstractThreadsafeDict) = lock(c.lock) do; length(c.computing); end
 Base.show(io::IO, c::ThreadsafeDict{K,V}) where {K,V} = lock(c.lock) do
     print(io, "ThreadsafeDict{", K, ",", V, "}(", length(c.cache), " cached, ", length(c.computing), " running)")
 end
-memoize!(ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {name,N} =
-    _memoize_linked!(nothing, ip, indices...; fetch, retry_failed, kwargs...)
-# `memoize!` whose blocking computation or wait also shows under `link` (see `get!`): the
-# memoized call a threaded read makes (`_call_threaded`).
-_memoize_linked!(link, ip::IndexableProperty, indices::Vararg{Any,N}; kwargs...) where {N} = memoize!(ip, indices...; kwargs...)
-_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, indices::Vararg{Any,N}; fetch=Base.fetch, retry_failed=true, kwargs...) where {name,N} = begin
+# `@inline`, here and on `memoize!`, answers a hit in the caller's own code, where it allocates
+# nothing. A property's body can call other properties, so Julia infers this function as part of
+# a recursion and calls its keyword body with boxed arguments, on a hit too.
+@inline _memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:AbstractThreadsafeDict}, call::PropertyCall; fetch=Base.fetch, retry_failed=true) where {name} = begin
     (;o, cache) = ip
     t0 = _trace_clock()   # traced hits include key construction and hashing
-    args_key = _memo_key(indices, (;kwargs...))
+    args_key = _memo_key(call)
     fetch = _declared_fetch(fetch, o, Val(name))
     hit = _peek_hit(cache, args_key)
     if hit !== _missing_sentinel
-        t0 == 0 || _trace_read!(o, name, _trace_args(indices, args_key.kwargs), Val(:hit), t0)
+        t0 == 0 || _trace_read!(o, name, _trace_args(call.args, call.kwargs), Val(:hit), t0)
         _link_hit!(link, cache, args_key, hit)
         return hit
     end
@@ -2011,7 +2068,9 @@ end
 
 A nonblocking fetch selector that schedules work through
 `executor(work::DeferredCompute)`. The first caller receives a [`Pending`](@ref)
-handle while the work waits or runs. Use it where `fetch=identity` is accepted.
+handle while the work waits or runs. Pass it as the `fetch` option of [`memoize!`](@ref),
+[`fetchindex!`](@ref) or `DynamicObjects.execute_materialization`:
+`memoize!(object.work, 1; fetch=Deferred(executor))`.
 
 The executor is called after registering the in-flight entry, with no cache lock
 held. It should enqueue promptly, then eventually run or abandon the work under
@@ -2034,9 +2093,9 @@ Declaration-site executor of indexed property `name`. When it returns an executo
 memoized computation of the property starts through `executor(d::DeferredCompute)`, whichever
 task triggers it and however it is called: a blocking call `o.name(args...)`, a
 progress-threaded call under `@progress` / `@fetch!` (both computed inline otherwise), or a
-poll (`fetchindex`, `fetch=identity`). It is `fetch=Deferred(executor)` chosen
-by the declaration instead of by each caller; a caller's own `fetch=Deferred(other)` takes
-precedence. The default, `nothing`, keeps the per-call behavior.
+poll (`fetchindex`, or `memoize!` with `fetch=identity`). It is the `fetch=Deferred(executor)`
+option of [`memoize!`](@ref) chosen by the declaration instead of by each caller; a caller's
+own `fetch=Deferred(other)` takes precedence. The default, `nothing`, keeps the per-call behavior.
 
 A macro layered on `@dynamicstruct` declares it next to the property:
 
@@ -2060,9 +2119,9 @@ property_executor(o, ::Val) = nothing
     DynamicObjects.await_deferred(wait, executor)
 
 Wraps every blocking wait of a call that carries `executor` (any call of a property whose
-[`property_executor`](@ref DynamicObjects.property_executor) returns it, or a call with
-`fetch=Deferred(executor)`), including a blocking `fetch` of a [`Pending`](@ref) such a call
-returned. For a property with a
+[`property_executor`](@ref DynamicObjects.property_executor) returns it, or a
+[`memoize!`](@ref) call with `fetch=Deferred(executor)`), including a blocking `fetch` of a
+[`Pending`](@ref) such a call returned. For a property with a
 declared executor that is every blocking wait on it: a caller waiting for the compute it
 handed to the executor, and a caller that finds the computation already queued or running.
 Waits that would not block (the value or failure is already recorded) do not call it.
@@ -2252,6 +2311,7 @@ end
 
 """
     getstatus(ip::IndexableProperty, indices...; kwargs...)
+    getstatus(ip::IndexableProperty, call::PropertyCall)
 
 Return the status object associated with an in-flight computation for the given
 key, or `nothing` if no status exists (computation not started, already finished,
@@ -2261,7 +2321,7 @@ Only meaningful for `IndexableProperty` backed by a `ThreadsafeDict`.
 """
 getstatus(ip::IndexableProperty{<:Any,<:Any,<:AbstractThreadsafeDict}, indices...; kwargs...) = begin
     lock(ip.cache.lock) do
-        get(ip.cache.status, _memo_key(indices, (;kwargs...)), nothing)
+        get(ip.cache.status, _memo_key(_property_call(indices, (; kwargs...))), nothing)
     end
 end
 getstatus(::IndexableProperty, indices...; kwargs...) = nothing
@@ -2273,6 +2333,7 @@ getstatus(::IndexableProperty, indices...; kwargs...) = nothing
 
 """
     invalidate!(ip::IndexableProperty, indices...; kwargs...)
+    invalidate!(ip::IndexableProperty, call::PropertyCall)
 
 Drop exactly one indexed-property cache entry — the in-memory value (plus any
 in-flight latch, recorded error, and status node) and the on-disk payload
@@ -2298,14 +2359,15 @@ This holds wherever the invalidation is issued from, including the body of a
 computation of the same object.
 """
 function invalidate!(ip::IndexableProperty, indices...; kwargs...)
+    call = _property_call(indices, (; kwargs...))
     _with_worker_invalidation(ip.o) do address
-        key = _memo_key(indices, (;kwargs...))
+        key = _memo_key(call)
         traced = _trace_scope() !== nothing
         held = traced && lock(() -> haskey(ip.cache.cache, key) || haskey(ip.cache.errors, key), ip.cache.lock)
         maybepop!(ip.cache, key)
-        on_disk = _remove_disk_entry!(ip.o, name(ip), indices...; kwargs...)
+        on_disk = _remove_disk_entry!(ip.o, name(ip), call.args...; call.kwargs...)
         traced && _trace_invalidation!(:invalidate!, ip.o, held || on_disk ? (name(ip),) : (), _plain_key(key))
-        _forward_entry_invalidation(address, name(ip), indices, (; kwargs...))
+        _forward_entry_invalidation(address, name(ip), call.args, call.kwargs)
         nothing
     end
 end
@@ -2664,6 +2726,7 @@ end
 
 """
     fetchindex(callback, ip, indices...; force=false, retry_failed=force, kwargs...)
+    fetchindex(callback, ip, call::PropertyCall; force=false, retry_failed=force)
 
 Request an indexed property without blocking. The callback receives
 `(result, status)`: `result` is a [`Pending`](@ref) handle while work is in flight,
@@ -2677,25 +2740,32 @@ failure caused by one, is never thrown again: the next request computes afresh.
 
 `force=true` first calls [`invalidate!`](@ref) for the requested entry, removing
 its memory and disk value. See that function for in-flight behavior.
+
+Every other keyword is the property's own. Pass a [`PropertyCall`](@ref) when the property
+has one named `force` or `retry_failed`, or when the keywords come from elsewhere.
 """
 function fetchindex(fetch, ip::IndexableProperty{<:Any,<:Any,<:AbstractThreadsafeDict}, indices...;
                     force=false, retry_failed=force, kwargs...)
-    if force
-        invalidate!(ip, indices...; kwargs...)
-    end
-    rv = memoize!(ip, indices...; fetch=identity, retry_failed, kwargs...)
-    status = getstatus(ip, indices...; kwargs...)
-    fetch(rv, status)
+    call = _property_call(indices, (; kwargs...))
+    force && invalidate!(ip, call)
+    rv = _memoize_linked!(nothing, ip, call; fetch=identity, retry_failed)
+    fetch(rv, getstatus(ip, call))
 end
-# Fallback for non-ThreadsafeDict IPs (1-arg callback, no status)
-fetchindex(fetch, ip::IndexableProperty, indices...; kwargs...) = memoize!(ip, indices...; fetch, kwargs...)
+# A wrapper over a plain dictionary has neither handles nor progress nodes: the value itself.
+function fetchindex(fetch, ip::IndexableProperty, indices...; force=false, retry_failed=force, kwargs...)
+    call = _property_call(indices, (; kwargs...))
+    force && maybepop!(ip.cache, _memo_key(call))
+    _memoize_linked!(nothing, ip, call; retry_failed)
+end
 
 """
-    fetchindex!(callback, ip, indices...; fetch=Base.fetch, kwargs...)
+    fetchindex!(callback, ip, indices...; fetch=Base.fetch, force=false, retry_failed, kwargs...)
+    fetchindex!(callback, ip, call::PropertyCall; fetch=Base.fetch, force=false, retry_failed)
 
-In-place variant of [`fetchindex`](@ref). When `callback` is `nothing`, falls
-through to a plain `memoize!(ip, indices...; fetch, kwargs...)` — useful for
-sites that opt out of the two-phase fetch dance without changing call shape.
+In-place variant of [`fetchindex`](@ref). When `callback` is `nothing`, this is
+`memoize!(ip, indices...; fetch, retry_failed, kwargs...)`, after
+[`invalidate!`](@ref) with `force=true` — useful for sites that opt out of the
+two-phase fetch dance without changing call shape.
 
 When `callback` is a `Treebars.ProgressNode`, the call blocks for the value. It
 computes inline on the caller's task, as a plain call does, and attaches the
@@ -2704,8 +2774,17 @@ cache hit attaches the entry's node noted "(cached)". With `fetch=identity`
 it polls instead and returns a [`Pending`](@ref) while the computation runs.
 [`fetchproperty!`](@ref) with a progress node is the blocking form for a bare
 property; `@fetch!` and `@progress` thread their reads through both.
+
+`retry_failed` defaults to `force` with a progress node, as for `fetchindex`, and to `true`
+with `nothing`, as for `memoize!`. Every keyword other than these three is the property's
+own. Pass a [`PropertyCall`](@ref) when the property has one of these names itself, or when
+the keywords come from elsewhere.
 """
-fetchindex!(::Nothing, ip, indices...; fetch=Base.fetch, kwargs...) = memoize!(ip, indices...; fetch, kwargs...)
+function fetchindex!(::Nothing, ip, indices...; fetch=Base.fetch, force=false, retry_failed=true, kwargs...)
+    call = _property_call(indices, (; kwargs...))
+    force && invalidate!(ip, call)
+    memoize!(ip, call; fetch, retry_failed)
+end
 
 """
     fetchproperty(fetch, o, name::Symbol; retry_failed=false)
@@ -2810,10 +2889,11 @@ fetchindex!(status::Treebars.ProgressNode, ip, indices...; fetch=Base.fetch, kwa
 # background and returns a `Pending`.
 function fetchindex!(status::Treebars.ProgressNode, ip::IndexableProperty{<:Any,<:Any,<:AbstractThreadsafeDict},
                      indices...; fetch=Base.fetch, force=false, retry_failed=force, kwargs...)
+    call = _property_call(indices, (; kwargs...))
     _is_blocking(fetch) || return invoke(fetchindex!, Tuple{Treebars.ProgressNode,Any,Vararg{Any}},
-                                         status, ip, indices...; fetch, force, retry_failed, kwargs...)
-    force && invalidate!(ip, indices...; kwargs...)
-    _memoize_linked!(_Attached(status), ip, indices...; fetch, retry_failed, kwargs...)
+                                         status, ip, call; fetch, force, retry_failed)
+    force && invalidate!(ip, call)
+    _memoize_linked!(_Attached(status), ip, call; fetch, retry_failed)
 end
 
 fetchproperty!(status::Treebars.ProgressNode, o, name::Symbol) =
@@ -3732,11 +3812,13 @@ end
 
 Dispatch helper used by `@memo!`. The default just calls `f(args...; kwargs...)`,
 so non-IP callees (functions, types, callable structs) behave like normal
-calls. The specialization for `IndexableProperty` routes through
-[`memoize!`](@ref), hitting the in-memory cache.
+calls. The specialization for `IndexableProperty` reads through the in-memory
+cache as [`memoize!`](@ref) does. It stands for a call written in the source, so
+every keyword reaches the property: it takes no read options.
 """
 maybememoize!(f, args...; kwargs...) = f(args...; kwargs...)
-maybememoize!(p::IndexableProperty, args...; kwargs...) = memoize!(p, args...; kwargs...)
+maybememoize!(p::IndexableProperty, args...; kwargs...) =
+    _memoize_linked!(nothing, p, _property_call_of(args, (; kwargs...)))
 # The progress helpers have their own methods below, after they are defined.
 
 """
@@ -3749,7 +3831,7 @@ through [`fresh`](@ref) — the uncached call — so the indexed property is
 recomputed and the cache is bypassed. The dual of [`maybememoize!`](@ref).
 """
 maybefresh(f, args...; kwargs...) = f(args...; kwargs...)
-maybefresh(p::IndexableProperty, args...; kwargs...) = fresh(p, args...; kwargs...)
+maybefresh(p::IndexableProperty, args...; kwargs...) = _fresh(p, _property_call_of(args, (; kwargs...)))
 
 """
     @memo! expression
@@ -3888,12 +3970,14 @@ Dispatch helper used by `@fetch!` for call sites. The default just calls
 the property's declaration-site cache policy while attaching progress:
 ordinary properties route through [`fetchindex!`](@ref) (memoized + progress),
 while `@fresh` properties route through [`maybeprogress!`](@ref) (fresh +
-progress, with no cache read or write).
+progress, with no cache read or write). It stands for a call written in the
+source, so every keyword reaches the property. For a read with options, call
+[`fetchindex!`](@ref) itself.
 """
 maybefetchindex!(progress, f, args...; kwargs...) = f(args...; kwargs...)
 maybefetchindex!(progress, p::IndexableProperty{name}, args...; kwargs...) where {name} =
     _never_cache(p.o, Val(name)) ? maybeprogress!(progress, p, args...; kwargs...) :
-                                   fetchindex!(progress, p, args...; kwargs...)
+                                   fetchindex!(progress, p, _property_call_of(args, (; kwargs...)))
 
 """
     maybefetchproperty!(progress, o, name::Symbol)
@@ -3934,7 +4018,7 @@ end
 # own node under `progress`, as under `@fetch!`.
 _call_threaded_ip(progress, ip::IndexableProperty{name}, args...; kwargs...) where {name} =
     _never_cache(ip.o, Val(name)) ? maybeprogress!(progress, ip, args...; kwargs...) :
-                                    _memoize_linked!(progress, ip, args...; kwargs...)
+                                    _memoize_linked!(progress, ip, _property_call_of(args, (; kwargs...)))
 
 # `getorcomputeproperty(o, name)` (what the generated `getproperty` calls) for a bare
 # name, its computation shown under `link`.
@@ -3945,8 +4029,8 @@ _getorcompute_linked(o, name::Symbol, link) =
 # Call-site `@memo!` / `@fresh` inside a rewritten body expand after the rewrite, so they
 # see `_call_threaded(progress, callee, args…)`. Keep their meaning.
 maybememoize!(::typeof(_call_threaded), progress, ip::IndexableProperty, args...; kwargs...) =
-    progress isa Treebars.ProgressNode ? _memoize_linked!(progress, ip, args...; kwargs...) :
-                                         memoize!(ip, args...; kwargs...)
+    _memoize_linked!(progress isa Treebars.ProgressNode ? progress : nothing, ip,
+                     _property_call_of(args, (; kwargs...)))
 maybememoize!(::typeof(_call_threaded), progress, f, args...; kwargs...) =
     _call_threaded(progress, f, args...; kwargs...)
 maybefresh(::typeof(_call_threaded), progress, ip::IndexableProperty, args...; kwargs...) =
@@ -4336,7 +4420,7 @@ maybeprogress!(progress, ::typeof(noprogress), f, args...; kwargs...) =
 # already pass through the generic methods above.
 maybememoize!(::Union{typeof(maybeprogress!),typeof(maybefetchindex!)}, progress,
               ip::IndexableProperty, args...; kwargs...) =
-    fetchindex!(progress, ip, args...; kwargs...)
+    fetchindex!(progress, ip, _property_call_of(args, (; kwargs...)))
 maybefresh(::typeof(maybefetchindex!), progress, ip::IndexableProperty, args...; kwargs...) =
     maybeprogress!(progress, ip, args...; kwargs...)
 
@@ -6428,8 +6512,8 @@ end
 _opaque_local!(oc::_OpaqueBare, key; fetch=Base.fetch, retry_failed=true, link=nothing) =
     _local_bare!(oc.requester, oc.name; fetch, retry_failed, link)
 _opaque_local!(oc::_OpaqueSubcache, (indices, kwargs); fetch=Base.fetch, retry_failed=true, link=nothing) =
-    _memoize_linked!(link, IndexableProperty(oc.name, oc.requester, oc.local_dict), indices...;
-                     fetch, retry_failed, kwargs...)
+    _memoize_linked!(link, IndexableProperty(oc.name, oc.requester, oc.local_dict),
+                     _property_call_of(indices, kwargs); fetch, retry_failed)
 # Opaque names are view-local, so a bare value lands in the requester's overlay.
 # Returns whether it stored `value` (a value already there is kept).
 function _store_local!(oc::_OpaqueSubcache, key, value)
@@ -6613,19 +6697,16 @@ function _mounted_fetchproperty(fetch, c::MountedThreadsafeDict, o, name::Symbol
     fetch(rv, _opaque_status(oc, name))
 end
 
-memoize!(ip::IndexableProperty{name,<:Any,<:_OpaqueSubcache}, indices...;
-         fetch=Base.fetch, retry_failed=true, kwargs...) where {name} =
-    _memoize_linked!(nothing, ip, indices...; fetch, retry_failed, kwargs...)
-_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:_OpaqueSubcache}, indices...;
-                 fetch=Base.fetch, retry_failed=true, kwargs...) where {name} = begin
+_memoize_linked!(link, ip::IndexableProperty{name,<:Any,<:_OpaqueSubcache}, call::PropertyCall;
+                 fetch=Base.fetch, retry_failed=true) where {name} = begin
     t0 = _trace_clock()   # before the key, so a traced hit's time includes hashing it
-    value = _opaque_get!(ip.cache, _memo_key(indices, (;kwargs...)), _remount_probe(ip.o);
+    value = _opaque_get!(ip.cache, _memo_key(call), _remount_probe(ip.o);
                          fetch=_declared_fetch(fetch, ip.o, Val(name)), retry_failed, trace_t0=t0, link)
     _own_child(ip.o, name, value)
 end
 
 getstatus(ip::IndexableProperty{<:Any,<:Any,<:_OpaqueSubcache}, indices...; kwargs...) =
-    _opaque_status(ip.cache, _memo_key(indices, (;kwargs...)))
+    _opaque_status(ip.cache, _memo_key(_property_call(indices, (; kwargs...))))
 
 function Base.fetch(p::Pending{<:_OpaqueSubcache})
     oc = p.cache
@@ -7361,9 +7442,11 @@ end
 function _execute_materialization_target(target, name::Symbol, descriptor,
         args, kwargs::NamedTuple, fetch)
     if descriptor.indexed
-        return fetch === Base.fetch ?
-            getproperty(target, name)(args...; kwargs...) :
-            getproperty(target, name)(args...; fetch, kwargs...)
+        property, call = getproperty(target, name), _property_call_of(Tuple(args), kwargs)
+        fetch === Base.fetch && return _call_property(property, call)
+        _never_cache(target, Val(name)) && error(
+            "property `$name` is declared `@fresh` and does not accept a fetch selector")
+        return memoize!(property, call; fetch)
     end
     fetch === Base.fetch || error(
         "non-indexed property `$name` does not accept a fetch selector")
@@ -7676,6 +7759,8 @@ end
     end
     execute_materialization(context, root, target, property, args...; kwargs...)
     execute_materialization(context, object, property, args...; kwargs...)
+    execute_materialization(context, root, target, property, call::PropertyCall; fetch)
+    execute_materialization(context, object, property, call::PropertyCall; fetch)
 
 Execute a DynamicObjects property under framework-owned storage governance.
 `context` is the pure-data `(; scope, key, retention)` record supplied by a
@@ -7686,7 +7771,8 @@ For example, `execute_materialization(context, root, :result, :draft)` executes
 `root.result(:draft)` under the same policy as the explicit root-and-target form.
 For indexed properties, `fetch` selects synchronous or deferred execution;
 it reaches the property cache without entering the application argument key
-or automatic storage path.
+or automatic storage path. Pass a [`PropertyCall`](@ref) when the property has a
+keyword of its own named `fetch`.
 
 The executor adds an active lease around the existing DO property machinery.
 For an ordinary property on a retained root it observes the actual result and
@@ -7737,8 +7823,9 @@ function _execute_materialization(context, root, target, name, args;
     descriptor = property_descriptor(typeof(target), name)
     descriptor === nothing && error(
         "$(typeof(target)) has no DynamicObjects property `$name`")
+    call = _property_call(args, (; kwargs...))
+    args, property_kwargs = call.args, call.kwargs
     _with_materialization_owner(context, root) do owner
-        property_kwargs = (;kwargs...)
         automatic = _load_automatic_materialization!(
             owner, target, name, descriptor, args, property_kwargs)
         if automatic !== nothing

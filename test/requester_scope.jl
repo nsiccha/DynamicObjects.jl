@@ -75,7 +75,7 @@ jobs = Channel{Any}(Inf)
 returned = Base.Event()
 worker = tagged(() -> Threads.@spawn((wait(returned); foreach(run!, jobs))), :worker)
 value = tagged(:caller) do
-    p = o.work(1; fetch=Deferred(d -> put!(jobs, d)))
+    p = memoize!(o.work, 1; fetch=Deferred(d -> put!(jobs, d)))
     @test p isa Pending
     notify(returned)
     fetch(p)

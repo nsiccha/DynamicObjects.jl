@@ -14,6 +14,27 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.91
+
+- **Breaking:** A call of an indexed property now passes every keyword to the property.
+  Before, `fetch` and `retry_failed` were taken as read options, so a property with a
+  keyword of that name ran with its default or threw. Inside `@fetch!` and
+  `@progress`, `force` was taken too. This also holds for `maybememoize!` and
+  `maybefetchindex!`.
+  Change a call that passes an option: `object.work(1; fetch=Deferred(executor))`
+  becomes `memoize!(object.work, 1; fetch=Deferred(executor))`. An unchanged one throws an
+  unsupported keyword error, unless the property collects keywords with `kw...`.
+- `PropertyCall(args...; kwargs...)` holds a property's own arguments apart from the options
+  of the function that reads it. `memoize!`, `fetchindex`, `fetchindex!`, `fresh`,
+  `getstatus`, `invalidate!` and `execute_materialization` accept one in place of loose
+  arguments. Use it when a property has a keyword named `fetch`, `retry_failed` or `force`,
+  or to forward keywords of any name.
+- `fetchindex!(nothing, ip, ...)` accepts `force=true`, as it does with a progress node.
+- A call that finds its value in memory no longer allocates. It took 64 bytes or more.
+- **Breaking:** `precompile_indexed_property!` takes the types of `fetch` and `retry_failed`
+  in its new `options` keyword, for a `memoize!` call with a `PropertyCall`. `kwargs` holds
+  only the property's own keywords.
+
 ## 0.5.90
 
 - A `remount` view can now be the first to read a registered external

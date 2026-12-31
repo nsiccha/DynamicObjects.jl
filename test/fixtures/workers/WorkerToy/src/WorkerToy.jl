@@ -95,6 +95,9 @@ end
     __prefix__ = ""
     "Memory-tier item"
     @queued square(x::Int) = (pid=getpid(), n=computed!(:square), value=base * x^2)
+    # Keywords named like the read options of the functions behind a property call.
+    @queued named(; again=0, force=0, retry_failed=0, fetch=0) =
+        (pid=getpid(), n=computed!(:named), given=(; again, force, retry_failed, fetch))
     @queued byte_pattern(n::Int) = (pid=getpid(), bytes=UInt8[mod(i, 251) for i in 1:n])
     "Disk-tier item"
     @queued @cached cube(x::Int) = (pid=getpid(), n=computed!(:cube), value=base * x^3)

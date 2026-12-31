@@ -439,10 +439,10 @@ end
 A [`Deferred`](@ref) executor that [`enqueue!`](@ref DynamicObjects.enqueue!)s each
 `DeferredCompute` on `queue`, carrying `property` and `tag` to its
 [`QueuedItem`](@ref DynamicObjects.QueuedItem). A `@queued` property's declared
-`property_executor` is one, with its own name as `property`; pass one as
-`fetch=Deferred(QueueExecutor(...))` to queue a single call. Every blocking wait on a
-computation it started gives back the slot of the queued computation the waiting task works
-for (see [`await_deferred`](@ref DynamicObjects.await_deferred)).
+`property_executor` is one, with its own name as `property`; pass one to
+[`memoize!`](@ref) as `fetch=Deferred(QueueExecutor(...))` to queue a single call. Every
+blocking wait on a computation it started gives back the slot of the queued computation the
+waiting task works for (see [`await_deferred`](@ref DynamicObjects.await_deferred)).
 """
 struct QueueExecutor
     queue::JobQueue

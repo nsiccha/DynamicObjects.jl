@@ -37,9 +37,10 @@ using TestItemRunner
 
     for owner_status in (nothing, Nothing)
         # A keyword default that reads a sibling property, a literal one, and a given keyword.
-        for K in (@NamedTuple{}, @NamedTuple{lang::String}, @NamedTuple{lang::String, limit::Int},
-                  @NamedTuple{fetch::typeof(Base.fetch), lang::String})
-            r = precompile_property!(T, :item, Tuple{Int}; kwargs=K, owner_status)
+        for K in (@NamedTuple{}, @NamedTuple{lang::String}, @NamedTuple{lang::String, limit::Int}),
+                options in (nothing, @NamedTuple{}, @NamedTuple{fetch::typeof(identity)},
+                            @NamedTuple{retry_failed::Bool, fetch::typeof(Base.fetch)})
+            r = precompile_property!(T, :item, Tuple{Int}; kwargs=K, options, owner_status)
             @test gaps(r) == none
             @test r.result_type === String
             @test sort(r.accepted) == sort(memoized)
@@ -84,6 +85,11 @@ using TestItemRunner
         @test gaps(precompile_property!(T, :required, Tuple{Int}; owner_status,
                                         kwargs=@NamedTuple{v::Int})) == none
     end
+
+    # Only a memoized call has read options, and only these two.
+    @test_throws ArgumentError precompile_property!(T, :item, Tuple{Int}; options=@NamedTuple{lang::String})
+    @test_throws ArgumentError precompile_property!(T, :item, Tuple{Int}; options=@NamedTuple{}, fresh=true)
+    @test_throws ArgumentError precompile_property!(T, :live, Tuple{Int}; options=@NamedTuple{fetch::typeof(identity)})
 
     r = precompile_property!(T, :mixed, Tuple{Int})
     @test gaps(r) == none
@@ -342,6 +348,7 @@ end
             two(v::RouteVerb{:GET}, i::Int) = string(v, i + base)
             two_kw(v::RouteVerb{:GET}, i::Int; lang=language) = string(lang, i + base)
             three(v::RouteVerb{:GET}, i::Int, s::String) = string(s, i + base)
+            keyed(v::RouteVerb{:GET}; fetch=0) = string(fetch, base)
             save(v::RouteVerb{:POST}, i::Int) = string("saved ", i + base)
             save1(v::RouteVerb{:POST}) = string("saved1 ", base)
             @fresh live_two(v::RouteVerb{:POST}, i::Int) = string("live ", i + base)
@@ -352,10 +359,11 @@ end
     # Request 2-arg `save` before 1-arg `save1` to catch `Vararg{Any}` subsumption.
     requests = """
         for (name, args, options) in (
-                (:one, Tuple{RouteVerb{:GET}}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
-                (:two, Tuple{RouteVerb{:GET}, Int}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:one, Tuple{RouteVerb{:GET}}, (; options=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:two, Tuple{RouteVerb{:GET}, Int}, (; options=@NamedTuple{fetch::typeof(Base.fetch)})),
                 (:two_kw, Tuple{RouteVerb{:GET}, Int}, (;)),
-                (:three, Tuple{RouteVerb{:GET}, Int, String}, (; kwargs=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:three, Tuple{RouteVerb{:GET}, Int, String}, (; options=@NamedTuple{fetch::typeof(Base.fetch)})),
+                (:keyed, Tuple{RouteVerb{:GET}}, (; kwargs=@NamedTuple{fetch::Int}, options=@NamedTuple{fetch::typeof(Base.fetch)})),
                 (:save, Tuple{RouteVerb{:POST}, Int}, (; fresh=true)),
                 (:save1, Tuple{RouteVerb{:POST}}, (; fresh=true)),
                 (:live_two, Tuple{RouteVerb{:POST}, Int}, (;)))
@@ -365,19 +373,20 @@ end
     """
     calls = raw"""
         const CALLS = [
-            "one(fetch)" => (:one, o -> o.one(RouteVerb{:GET}(); fetch=Base.fetch)),
+            "one(fetch)" => (:one, o -> memoize!(o.one, PropertyCall(RouteVerb{:GET}()); fetch=Base.fetch)),
             "two(fetch) splat" => (:two, o -> begin
                 p = Base.inferencebarrier(o.two)
                 a = Any[RouteVerb{:GET}(), 3]
-                p(a...; fetch=Base.fetch)
+                memoize!(p, PropertyCall(a...); fetch=Base.fetch)
             end),
             "two_kw" => (:two_kw, o -> o.two_kw(RouteVerb{:GET}(), 3)),
-            "three(fetch)" => (:three, o -> o.three(RouteVerb{:GET}(), 3, "x"; fetch=Base.fetch)),
+            "three(fetch)" => (:three, o -> memoize!(o.three, PropertyCall(RouteVerb{:GET}(), 3, "x"); fetch=Base.fetch)),
+            "keyed(fetch)" => (:keyed, o -> memoize!(o.keyed, PropertyCall(RouteVerb{:GET}(); fetch=4); fetch=Base.fetch)),
             "fresh save" => (:save, o -> fresh(o.save, RouteVerb{:POST}(), 2)),
             "fresh save1" => (:save1, o -> fresh(o.save1, RouteVerb{:POST}())),
             "live_two" => (:live_two, o -> o.live_two(RouteVerb{:POST}(), 2)),
         ]
         trace_calls(MultiCatalog)
     """
-    check_traces("MultiCatalog", catalog, requests, calls; expected=7)
+    check_traces("MultiCatalog", catalog, requests, calls; expected=8)
 end

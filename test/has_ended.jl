@@ -96,7 +96,7 @@ using DynamicObjects
 using DynamicObjects: has_ended, abandon!
 app = ended_app()
 queue = DeferredCompute[]
-handle = app.indexed(1; fetch=Deferred(d -> push!(queue, d)))
+handle = memoize!(app.indexed, 1; fetch=Deferred(d -> push!(queue, d)))
 @test !has_ended(handle)
 @test abandon!(only(queue), "client went away")
 @test has_ended(handle) && !isready(handle)

@@ -8,7 +8,7 @@ root = mktempdir()
 t = Toy(2, root)
 other = Toy(3, mktempdir())
 slots() = DO.worker_status().processes
-gate(obj, x) = obj.gated(x; dir, fetch=identity)
+gate(obj, x) = memoize!(obj.gated, x; dir, fetch=identity)
 release(x) = touch(joinpath(dir, "go_$x"))
 started(x) = settles(() -> any(startswith("started_$(x)_"), readdir(dir)), 120.0)
 Base.@noinline function release_lazy_queue()
@@ -149,7 +149,7 @@ toy = Toy(1, dir)
 slots() = DO.worker_status().processes
 function fill_both(round)
     @test report.render(10round) == 10round * 1024^2
-    hold = toy.gated(round; dir, fetch=identity)
+    hold = memoize!(toy.gated, round; dir, fetch=identity)
     settles(() -> any(startswith("started_$(round)_"), readdir(dir)), 120.0) || error("gate did not open")
     try
         @test report.render(10round+1) == (10round+1) * 1024^2
@@ -193,7 +193,7 @@ function await_task(task, operation)
 end
 try
     DO.configure_queue!(; workers=2)
-    hold = t.gated(1; dir, fetch=identity)
+    hold = memoize!(t.gated, 1; dir, fetch=identity)
     waitfor(joinpath(dir, "started_1_1")) || error("fit did not start")
     prior = await_task(Threads.@spawn(t.square(5)), "the initial square")
     @test prior.pid == DO.worker_status().processes[2].pid
@@ -206,7 +206,7 @@ try
     key = DO._memo_key((5,), (;))
     clear = Threads.@spawn invalidate!(ip, 5)
     settles(() -> !haskey(ip.cache, key)) || error("requester entry was not retracted")
-    replacement = ip(5; fetch=identity)
+    replacement = memoize!(ip, 5; fetch=identity)
     @test replacement isa Pending
     blocked_submit() = lock(() -> !isempty(DO._INVALIDATION_CHANGED.waitq), DO._INVALIDATION_CHANGED)
     @test settles(() -> isready(replacement) || blocked_submit())

@@ -247,7 +247,7 @@ mktempdir() do dir
     DO.configure_queue!(; workers=1, worker_start=:now, worker_preload=[WorkerToy],
                         worker_exeflags=["--threads=1,1"])
     t = Toy(2, mktempdir())
-    p = t.gated(1; dir=$(repr(gate_dir)), fetch=identity)
+    p = memoize!(t.gated, 1; dir=$(repr(gate_dir)), fetch=identity)
     t0 = time()
     while !isfile(joinpath($(repr(gate_dir)), "started_1_1"))
         time() - t0 < 60 || error("gated computation did not start")

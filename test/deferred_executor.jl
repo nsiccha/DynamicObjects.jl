@@ -44,7 +44,7 @@ sel = Deferred(executor)
 o = DeferredApp()
 
 # First arriver: a Pending comes back and the compute sits in the queue unstarted.
-p = o.work(1; fetch=sel)
+p = memoize!(o.work, 1; fetch=sel)
 @test p isa Pending
 @test !isready(p)
 @test length(queue) == 1
@@ -52,7 +52,7 @@ p = o.work(1; fetch=sel)
 
 # While queued the key is in flight: a second poller dedupes onto it (no second
 # enqueue) and shows up as :running in `entries`.
-p2 = o.work(1; fetch=sel)
+p2 = memoize!(o.work, 1; fetch=sel)
 @test p2 isa Pending
 @test length(queue) == 1
 @test any(e -> e.state === :running, entries(o.work))
@@ -78,7 +78,7 @@ release_deferred!(1)
 @test DEFERRED_RUNS == [1]
 @test run!(d) === false            # only the first claim takes effect
 @test abandon!(d) === false
-@test o.work(1; fetch=sel) == 10   # cached: no executor call
+@test memoize!(o.work, 1; fetch=sel) == 10   # cached: no executor call
 @test length(queue) == 1
 end
 
@@ -91,7 +91,7 @@ queue = DeferredCompute[]
 sel = Deferred(d -> push!(queue, d))
 o = DeferredApp()
 
-p = o.work(2; fetch=sel)
+p = memoize!(o.work, 2; fetch=sel)
 waiter = Threads.@spawn try
     fetch(p)
 catch err
@@ -122,10 +122,10 @@ o = DeferredApp()
 release_deferred!(3)
 # Running synchronously inside the executor makes the call blocking: the value,
 # not a Pending, comes back.
-@test o.work(3; fetch=inline) == 30
+@test memoize!(o.work, 3; fetch=inline) == 30
 
 # A failing deferred compute is recorded, not thrown from the worker.
-p = o.boom(1; fetch=inline)
+p = memoize!(o.boom, 1; fetch=inline)
 @test_throws Exception fetch(p)
 @test any(e -> e.state === :failed, entries(o.boom))
 
@@ -142,7 +142,7 @@ function bounded_executor(n)
     d -> put!(queue, d)
 end
 pool = Deferred(bounded_executor(1))
-handles = [o.work(x; fetch=pool) for x in 10:12]
+handles = [memoize!(o.work, x; fetch=pool) for x in 10:12]
 @test all(h -> h isa Pending, handles)
 @test timedwait(() -> length(DEFERRED_RUNS) == 1, 5.0; pollint=0.01) === :ok
 sleep(0.1)

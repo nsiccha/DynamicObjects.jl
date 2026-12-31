@@ -10,7 +10,7 @@
 
 """
     DynamicObjects.precompile_indexed_property!(T, name, args; kwargs=@NamedTuple{}, fresh=false,
-        owner_status=nothing, status=nothing, result_types=nothing)
+        options=nothing, owner_status=nothing, status=nothing, result_types=nothing)
 
 Ask Julia to compile the call `object.name(args...; kwargs...)` of an indexed property of
 `T`, using only types. No `T` is constructed, the property's body does not run, and nothing
@@ -23,8 +23,11 @@ DynamicObjects.precompile_indexed_property!(Catalog, :item, Tuple{Int};
 ```
 
 - `args` and `kwargs` are the types of the call's positional and keyword arguments, as a
-  `Tuple` type and a `NamedTuple` type. Leave out a keyword the call leaves out. A memoized
-  call's own `fetch` and `retry_failed` keywords can be included.
+  `Tuple` type and a `NamedTuple` type. Leave out a keyword the call leaves out.
+- `options` are the types of the read options `fetch` and `retry_failed`, as a `NamedTuple`
+  type. It compiles [`memoize!`](@ref)`(object.name, `[`PropertyCall`](@ref)`(args...; kwargs...);
+  options...)` instead: `options=@NamedTuple{fetch::typeof(identity)}` for a poll. A call that
+  bypasses storage has no options.
 - `fresh=true` compiles [`fresh`](@ref)`(object.name, args...; kwargs...)` instead, which
   bypasses storage. A property declared with `@fresh` always does.
 - `owner_status` is the type of the object's `__status__` and `status` the type of the
@@ -62,17 +65,19 @@ Throws an `ArgumentError` when `T` has no indexed property `name` that accepts `
 """
 function precompile_indexed_property!(@nospecialize(T::Type), name::Symbol, @nospecialize(args::Type{<:Tuple});
         kwargs::Type{<:NamedTuple}=@NamedTuple{}, fresh::Bool=false,
+        options::Union{Nothing,Type{<:NamedTuple}}=nothing,
         owner_status::Union{Nothing,Type}=nothing, status::Union{Nothing,Type}=nothing,
         result_types=nothing)
-    @nospecialize kwargs owner_status status result_types
+    @nospecialize kwargs options owner_status status result_types
     info = _checked_indexed_property(T, name, args)
     memoized = !(fresh || info.fresh)
-    call = _IndexedCall(T, name, args, memoized ? _drop_keywords(kwargs, [:fetch, :retry_failed]) : kwargs)
+    _check_read_options(name, options, memoized)
+    call = _IndexedCall(T, name, args, kwargs)
     owner_status = _or_any(something(owner_status, _owner_status_type(T)))
     status = _or_any(something(status, _body_status_type(call, owner_status, memoized)))
     steps = OrderedDict{Symbol,Symbol}()
     if memoized
-        _request_memoized_call!(steps, call, kwargs, owner_status, status)
+        _request_memoized_call!(steps, call, options, owner_status, status)
     else
         _request_fresh_call!(steps, call, fresh)
     end
@@ -106,6 +111,15 @@ function _checked_indexed_property(@nospecialize(T), name, @nospecialize(args))
     flags
 end
 
+function _check_read_options(name, @nospecialize(options), memoized)
+    options === nothing && return nothing
+    memoized || throw(ArgumentError("a call of `$name` that bypasses storage has no read options"))
+    unknown = setdiff(fieldnames(options), (:fetch, :retry_failed))
+    isempty(unknown) || throw(ArgumentError(
+        "`memoize!` has no option $(join(unknown, ", ")): pass the types of the property's own keywords as `kwargs`"))
+    nothing
+end
+
 # --- Requests ---------------------------------------------------------------------------
 
 # A step with several requests is accepted when every one is; a declined request outranks a
@@ -130,18 +144,22 @@ function _drop_keywords(@nospecialize(K), dropped::Vector{Symbol})
     NamedTuple{Tuple(Symbol[fieldname(K, i) for i in kept]),Tuple{Any[fieldtype(K, i) for i in kept]...}}
 end
 
-function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(kwargs), @nospecialize(owner_status),
+function _request_memoized_call!(steps, c::_IndexedCall, @nospecialize(options), @nospecialize(owner_status),
                                  @nospecialize(status))
     args, K, key, cache = fieldtypes(c.args), c.kwargs, _key_type(c), ThreadsafeDict{Any,Any}
-    fetch = :fetch in fieldnames(kwargs) ? fieldtype(kwargs, :fetch) : typeof(Base.fetch)
-    _request!(steps, :call, _signature(kwargs, _property(c), args...))
-    # Julia widens `fetch` in this method's keyword body, so the call does not compile it.
-    linked = _signature(_add_keywords((; fetch, retry_failed=Bool), K),
-        typeof(_memoize_linked!), Nothing, _property(c), args...)
-    _request!(steps, :call, linked)
-    body = Base.bodyfunction(which(_memoize_linked!, Tuple{Nothing,_property(c),args...}))
-    _request!(steps, :call, Tuple{typeof(body),something(_inferred_arguments(linked, body), (Any,))...})
-    _request!(steps, :lookup, Tuple{typeof(_memo_key),c.args,K})
+    fetch = options !== nothing && :fetch in fieldnames(options) ? fieldtype(options, :fetch) : typeof(Base.fetch)
+    call = PropertyCall{c.args,K}
+    if options === nothing
+        # `_memoize_linked!` is inlined into this call, so it needs no request of its own.
+        _request!(steps, :call, _signature(K, _property(c), args...))
+    else
+        # With options given, Julia compiles its keyword method for them on the first call.
+        _request!(steps, :call, _signature(K, Type{PropertyCall}, args...))
+        _request!(steps, :call, _signature(options, typeof(memoize!), _property(c), call))
+        _request!(steps, :call, _signature(@NamedTuple{fetch::fetch, retry_failed::Bool},
+            typeof(_memoize_linked!), Nothing, _property(c), call))
+    end
+    _request!(steps, :lookup, Tuple{typeof(_memo_key),call})
     _request!(steps, :lookup, Tuple{typeof(_peek_hit),cache,key})
     substatus = Base.promote_op(_indexed_substatus_f, c.owner, Val{c.name}, key)
     compute = Base.promote_op(_indexed_compute, c.owner, Val{c.name}, key)
