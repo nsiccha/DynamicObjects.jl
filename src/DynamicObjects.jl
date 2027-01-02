@@ -1097,12 +1097,14 @@ getstatus(object.report, call)
 invalidate!(object.report, call)
 ```
 
-[`fresh`](@ref), [`getstatus`](@ref) and [`invalidate!`](@ref) have no options and accept one
-too, so a caller can use the same value for all of them. It addresses the entry that
+[`fresh`](@ref), [`getstatus`](@ref), [`invalidate!`](@ref) and [`DynamicObjects.clear_cache!`](@ref)
+also accept the same call. It addresses the entry that
 `object.report(args...; kwargs...)` does. All of the property's keywords belong inside the
 `PropertyCall`: one next to it that is not an option throws an `ArgumentError`.
 
 An ordinary call `object.report(call)` passes the `PropertyCall` itself as an argument.
+Clear that entry with `@clear_cache! object.report(call)` or
+`invalidate!(object.report, PropertyCall(call))`.
 """
 struct PropertyCall{A<:Tuple,K<:NamedTuple}
     args::A
@@ -1220,6 +1222,8 @@ end
 # Every argument is the property's own: a read option is given to a named function instead.
 (ip::IndexableProperty{name})(indices::Vararg{Any,N}; kwargs...) where {name,N} =
     _call_property(ip, _property_call_of(indices, (; kwargs...)))
+# A declaration without a body can hold any callable supplied at construction.
+_call_property(f, call::PropertyCall) = f(call.args...; call.kwargs...)
 _call_property(ip::IndexableProperty{name}, call::PropertyCall) where {name} =
     _never_cache(ip.o, Val(name)) ? _fresh(ip, call) : _memoize_linked!(nothing, ip, call)
 """
@@ -2360,16 +2364,22 @@ after `invalidate!`, and `force=true`, always serve a post-invalidation value.
 This holds wherever the invalidation is issued from, including the body of a
 computation of the same object.
 """
-function invalidate!(ip::IndexableProperty, indices...; kwargs...)
-    call = _property_call(indices, (; kwargs...))
-    _with_worker_invalidation(ip.o) do address
-        key = _memo_key(call)
+invalidate!(ip::IndexableProperty, indices...; kwargs...) =
+    _invalidate_entry!(ip.o, name(ip), _property_call(indices, (; kwargs...)), ip.cache)
+
+# An unread property may have files and worker entries but no local wrapper yet.
+function _invalidate_entry!(o, name, call::PropertyCall, cache)
+    _with_worker_invalidation(o) do address
         traced = _trace_scope() !== nothing
-        held = traced && lock(() -> haskey(ip.cache.cache, key) || haskey(ip.cache.errors, key), ip.cache.lock)
-        maybepop!(ip.cache, key)
-        on_disk = _remove_disk_entry!(ip.o, name(ip), call.args...; call.kwargs...)
-        traced && _trace_invalidation!(:invalidate!, ip.o, held || on_disk ? (name(ip),) : (), _plain_key(key))
-        _forward_entry_invalidation(address, name(ip), call.args, call.kwargs)
+        held = false
+        if cache !== nothing
+            key = _memo_key(call)
+            held = traced && lock(() -> haskey(cache.cache, key) || haskey(cache.errors, key), cache.lock)
+            maybepop!(cache, key)
+        end
+        on_disk = _remove_disk_entry!(o, name, call.args...; call.kwargs...)
+        traced && _trace_invalidation!(:invalidate!, o, held || on_disk ? (name,) : (), (call.args, call.kwargs))
+        _forward_entry_invalidation(address, name, call.args, call.kwargs)
         nothing
     end
 end
@@ -3695,8 +3705,9 @@ get_cache_status(cache_path::AbstractString) = begin
     filesize(cache_path) == 0 && return :started
     return :ready
 end
-cache_f_expr(x; f) = begin
+cache_f_expr(x; f, entry=f) = begin
     x, indices = if Meta.isexpr(x, (:ref, :call))
+        f = entry
         x.args[1], x.args[2:end]
     else
         x, []
@@ -4491,6 +4502,7 @@ persist(v, args...; kwargs...) = _persist_store(get_cache_path(args...; kwargs..
 """
     DynamicObjects.clear_cache!(o, name::Symbol) -> Vector{Symbol}
     DynamicObjects.clear_cache!(o, name::Symbol, indices...; kwargs...)
+    DynamicObjects.clear_cache!(o, name::Symbol, call::PropertyCall)
 
 The function behind [`@clear_cache!`](@ref), for a property name only known at
 run time (`DynamicObjects.clear_cache!(prep, stage_root)`). Not exported.
@@ -4504,11 +4516,14 @@ A recorded failure is dropped like a value, so a poll computes afresh instead of
 throwing it again. Returns the names that held a value (in memory or on disk) or
 a failure, sorted.
 
-With indices or kwargs it drops exactly that one entry, as
-[`invalidate!`](@ref) does, and returns `nothing`.
+With indices, kwargs or a [`PropertyCall`](@ref) it drops exactly that one entry,
+as [`invalidate!`](@ref) does, and returns `nothing`. Use `PropertyCall()` for
+the entry with no arguments.
 """
-clear_cache!(o, name::Symbol; kwargs...) =
-    isempty(kwargs) ? _clear_property!(o, name) : _clear_cache_entry!(o, name; kwargs...)
+function clear_cache!(o, name::Symbol, indices...; kwargs...)
+    isempty(indices) && isempty(kwargs) && return _clear_property!(o, name)
+    _invalidate_entry!(o, name, _property_call(indices, (; kwargs...)))
+end
 function _clear_property!(o, name::Symbol)
     _with_worker_invalidation(o) do address
         names = _invalidate_property!(o, name)
@@ -4516,23 +4531,14 @@ function _clear_property!(o, name::Symbol)
         names
     end
 end
-clear_cache!(o, name::Symbol, index, indices...; kwargs...) =
-    _clear_cache_entry!(o, name, index, indices...; kwargs...)
 
-# Clear one indexed entry — the shared per-entry primitive when the wrapper is
-# resident; disk files alone when it is not.
-function _clear_cache_entry!(o, name::Symbol, indices...; kwargs...)
+# The macro and worker messages already supply the property's exact arguments.
+# A single PropertyCall here is itself the index, even beside other keywords.
+_clear_cache_entry!(o, name::Symbol, indices...; kwargs...) =
+    _invalidate_entry!(o, name, _property_call_of(indices, (; kwargs...)))
+function _invalidate_entry!(o, name, call::PropertyCall)
     v = get(getfield(o, :cache).cache, name, nothing)
-    if v isa IndexableProperty
-        invalidate!(v, indices...; kwargs...)
-    else
-        _with_worker_invalidation(o) do address
-            on_disk = _remove_disk_entry!(o, name, indices...; kwargs...)
-            _trace_invalidation!(:invalidate!, o, on_disk ? (name,) : (), (indices, (;kwargs...)))
-            _forward_entry_invalidation(address, name, indices, (; kwargs...))
-        end
-    end
-    nothing
+    v isa IndexableProperty ? invalidate!(v, call) : _invalidate_entry!(o, name, call, nothing)
 end
 """
     @clear_cache! object.property
@@ -4540,8 +4546,9 @@ end
 
 The dot form clears the whole property and its transitive declared dependents,
 including memory values and disk files. The call form clears only the selected
-indexed entry, as [`invalidate!`](@ref) does. Inside a `@dynamicstruct` body the
-object prefix may be omitted.
+indexed entry, even for `@clear_cache! object.property()`. Arguments have the
+same meaning as in the original call, including a [`PropertyCall`](@ref) passed
+as an index. Inside a `@dynamicstruct` body the object prefix may be omitted.
 
 A clear retracts in-flight entries without cancelling their running bodies.
 Their original callers may still receive a result, but those computations cannot
@@ -4554,7 +4561,7 @@ and restores constructor inputs. Use [`prune_mem_caches!`](@ref) for memory
 reclamation that does not invalidate dependents.
 """
 macro clear_cache!(x)
-    cache_f_expr(x; f=clear_cache!) |> esc
+    cache_f_expr(x; f=_clear_property!, entry=_clear_cache_entry!) |> esc
 end
 
 isfixed(kv::Pair) = isfixed(kv[2])
@@ -7441,24 +7448,24 @@ function _with_materialization_owner(f::F, context::NamedTuple, root) where {F}
     end
 end
 
-function _execute_materialization_target(target, name::Symbol, descriptor,
-        args, kwargs::NamedTuple, fetch)
+function _execute_materialization_target(target, name::Symbol, descriptor, call::PropertyCall, fetch)
     if descriptor.indexed
-        property, call = getproperty(target, name), _property_call_of(Tuple(args), kwargs)
+        property = getproperty(target, name)
         fetch === Base.fetch && return _call_property(property, call)
+        descriptor.fixed && error(
+            "constructor input `$name` does not accept a fetch selector")
         _never_cache(target, Val(name)) && error(
             "property `$name` is declared `@fresh` and does not accept a fetch selector")
         return memoize!(property, call; fetch)
     end
     fetch === Base.fetch || error(
         "non-indexed property `$name` does not accept a fetch selector")
-    (isempty(args) && isempty(kwargs)) || error(
+    (isempty(call.args) && isempty(call.kwargs)) || error(
         "non-indexed property `$name` does not accept operation arguments")
     getproperty(target, name)
 end
 
-function _timed_materialization_target(target, name::Symbol, descriptor,
-        args, kwargs::NamedTuple, fetch)
+function _timed_materialization_target(target, name::Symbol, descriptor, call::PropertyCall, fetch)
     # This is the same compiler counter Base.@time uses. Its enable/disable
     # operations nest, so concurrent/nested governed executions do not turn
     # collection off underneath one another.
@@ -7466,8 +7473,7 @@ function _timed_materialization_target(target, name::Symbol, descriptor,
     compile_started = first(Base.cumulative_compile_time_ns())
     wall_started = time_ns()
     try
-        value = _execute_materialization_target(
-            target, name, descriptor, args, kwargs, fetch)
+        value = _execute_materialization_target(target, name, descriptor, call, fetch)
         wall_ns = time_ns() - wall_started
         compile_ns =
             first(Base.cumulative_compile_time_ns()) - compile_started
@@ -7771,8 +7777,10 @@ construct a store. `root` is the retained application root and `target` is the
 mounted object that owns `property`. Omit `target` to execute on the root itself.
 For example, `execute_materialization(context, root, :result, :draft)` executes
 `root.result(:draft)` under the same policy as the explicit root-and-target form.
-For indexed properties, `fetch` selects synchronous or deferred execution;
-it reaches the property cache without entering the application argument key
+An indexed constructor input such as `transform(i)` without a body calls the
+supplied function directly. Only memoized indexed properties accept a
+non-default `fetch` selector for deferred execution. The selector
+reaches the property cache without entering the application argument key
 or automatic storage path. Pass a [`PropertyCall`](@ref) when the property has a
 keyword of its own named `fetch`.
 
@@ -7831,15 +7839,13 @@ function _execute_materialization(context, root, target, name, args;
         automatic = _load_automatic_materialization!(
             owner, target, name, descriptor, args, property_kwargs)
         if automatic !== nothing
-            value = _execute_materialization_target(
-                target, name, descriptor, args, property_kwargs, fetch)
+            value = _execute_materialization_target(target, name, descriptor, call, fetch)
             automatic.tier === :serialized &&
                 _clear_automatic_materialization_cache!(
                     target, name, descriptor, args, property_kwargs)
             return value
         end
-        timed = _timed_materialization_target(
-            target, name, descriptor, args, property_kwargs, fetch)
+        timed = _timed_materialization_target(target, name, descriptor, call, fetch)
         _persist_automatic_materialization!(owner, root, target, name,
             descriptor, args, property_kwargs, timed.value,
             timed.elapsed_seconds)
