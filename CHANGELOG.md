@@ -14,6 +14,16 @@ DynamicObjects commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package DynamicObjects`, instead of
 failing or silently behaving differently at run time.
 
+## 0.5.93
+
+- `@clear_cache! obj.item()` now drops just the entry with no arguments, including
+  when a splat is empty. Use `@clear_cache! obj.item` to drop all keys and dependents.
+  If `c = PropertyCall(3)`, `@clear_cache! obj.item(c)` clears the call with `c` as
+  its index. `DynamicObjects.clear_cache!(obj, :item, c)` clears `obj.item(3)`
+  like `invalidate!(obj.item, c)`, even before the first read from disk.
+- `execute_materialization` again calls a function supplied for a constructor
+  input such as `transform(i)`. A fetch selector requires a memoized property.
+
 ## 0.5.92
 
 - A property's keyword named `transient` now reaches only the property. On an object with a

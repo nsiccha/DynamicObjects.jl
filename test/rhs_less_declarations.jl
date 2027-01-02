@@ -84,6 +84,11 @@ using DynamicObjects
 
 o = RhsLessFixture(i -> 2i, (key; fallback=0) -> fallback)
 @test compute_targets(o, [(; property=:transform, args=(3,)), :doubled]) == [6, 20]
+context = (; scope=:request, key="", retention=nothing)
+@test execute_materialization(context, o, :transform, 3) == 6
+@test execute_materialization(context, o, :lookup, :a; fallback=4) == 4
+@test execute_materialization(context, o, o, :lookup, PropertyCall(:b; fallback=5)) == 5
+@test_throws "constructor input" execute_materialization(context, o, :transform, 3; fetch=identity)
 @test sync!(o) == Symbol[]
 clear_mem_caches!(o)
 @test o.transform(1) == 2
